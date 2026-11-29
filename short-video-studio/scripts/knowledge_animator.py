@@ -49,9 +49,180 @@ import numpy as np
 
 CANVAS_RUNTIME_DIR = ASSETS_DIR / "canvas_runtime"
 _TRAILING_PUNCT_RE = re.compile(r"[。，、；：！？…—～.,;:!?]+$")
+_DANGLING_TAIL_CHARS = set("的得地了着过和与及并在是有把被给就只都而且但比让从对向将更很最太挺超")
+_DANGLING_TAIL_WORDS = (
+    "真的", "非常", "十分", "比较", "更加", "特别", "相当", "极其",
+    "已经", "正在", "能够", "可以", "关于", "对于", "通过",
+    "由于", "因为", "所以", "而且", "但是", "如果", "只要",
+    "虽然", "为什么",
+)
+_ZHEN_PROTECT_PREV = set("保逼传纯天失认写果当较求仿修返本童清归率")
+_NUM_UNIT_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?(?:[%％]|分钟|小时|块钱|[个步倍次招条点天年元块折层家套项款批组版万亿]?))"
+)
 _SELF_REVIEW_SECTION_RE = re.compile(
     r"(?ms)^##\s*(?:自评|自我评分|打分|修改记录|审片记录|复盘打分)[^\n]*\n.*?(?=^##\s|\Z)"
 )
+
+try:  # pragma: no cover - 可选分词器，无 jieba 时走标点/词块兜底
+    import jieba as _ka_jieba
+    try:
+        _ka_jieba.setLogLevel(60)
+    except Exception:
+        pass
+except Exception:
+    _ka_jieba = None
+
+
+def _strip_dangling_tail(text: str, min_len: int = 2) -> str:
+    """剥离行尾残余虚字、介词与程度副词（如'真的'/'非常'/'十分'/'比'/'让'）。"""
+    out = str(text or "")
+    while len(out) > min_len:
+        matched_w = next(
+            (w for w in _DANGLING_TAIL_WORDS if out.endswith(w) and len(out) - len(w) >= min_len),
+            None,
+        )
+        if matched_w:
+            out = out[: -len(matched_w)]
+            continue
+        if out[-1] in _DANGLING_TAIL_CHARS:
+            out = out[:-1]
+            continue
+        if out[-1] == "真" and len(out) >= 2 and out[-2] not in _ZHEN_PROTECT_PREV:
+            toks = _tokenize_zh_with_num_units(out)
+            if not toks or toks[-1] == "真":
+                out = out[:-1]
+                continue
+        break
+    return out
+
+
+def _tokenize_zh_with_num_units(text: str) -> List[str]:
+    """中文分词并整体保护'3步/3倍/78%'等数字+量词组合不被拆散。"""
+    toks: List[str] = []
+    for part in _NUM_UNIT_TOKEN_RE.split(str(text or "")):
+        if not part:
+            continue
+        if _NUM_UNIT_TOKEN_RE.fullmatch(part):
+            toks.append(part)
+            continue
+        if _ka_jieba is not None:
+            toks.extend(t for t in _ka_jieba.lcut(part, HMM=True) if t.strip())
+        else:
+            toks.extend(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,2}", part))
+    return toks
+
+
+def _semantic_trim(text: str, max_chars: int = 12, fallback: str = "") -> str:
+    """按语义边界裁剪中文短句，避免 [:10]/[-8:] 硬切出残词与结尾虚字/副词/介词。"""
+    raw = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]+", "", str(text or "")).strip()
+    raw = re.sub(r"^[。，、；：！？…—～·｜.,;:!?~\-|\s]+|[。，、；：！？…—～·｜.,;:!?~\-|\s]+$", "", raw)
+    if not raw or not re.sub(r"[。，、；：！？…—～·｜.,;:!?~\-|\s]+", "", raw):
+        return fallback
+    lim = max(2, int(max_chars))
+    if len(raw) <= lim:
+        return raw
+
+    clauses = [
+        c.strip()
+        for c in re.split(r"[，,、；;：:！？!?\n]+", raw)
+        if c.strip()
+    ]
+    if clauses:
+        acc = ""
+        for cl in clauses:
+            cand = f"{acc}，{cl}" if acc else cl
+            if len(cand) <= lim:
+                acc = cand
+            elif not acc:
+                acc = cl
+                break
+            else:
+                break
+        if 2 <= len(acc) <= lim:
+            return _strip_dangling_tail(acc, min_len=2)
+        target = acc if acc else raw
+    else:
+        target = raw
+
+    toks = _tokenize_zh_with_num_units(target)
+    if toks:
+        buf = ""
+        for tk in toks:
+            if len(buf) + len(tk) <= lim:
+                buf += tk
+            else:
+                break
+        if len(buf) >= 2:
+            return _strip_dangling_tail(buf, min_len=2)
+
+    out = target[:lim]
+    return _strip_dangling_tail(out, min_len=2) or fallback
+
+
+def _split_hero_lines(text: str, line_max: int = 8, max_chars: Optional[int] = None) -> List[str]:
+    """将封面主标题按词界拆分为 1-2 行均衡短句，保护数字+量词且拒绝停在虚词/副词/介词。"""
+    if max_chars is not None:
+        line_max = int(max_chars)
+    clean = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]", "", str(text or "")).strip()
+    clean = re.sub(r"^[，,、；;：:。！？!?…·—\-～~｜|.\s]+|[，,、；;：:。！？!?…·—\-～~｜|.\s]+$", "", clean).strip()
+    if not clean or not re.sub(r"[，,、；;：:。！？!?…·—\-～~｜|.\s]+", "", clean):
+        return ["核心拆解"]
+    clauses = [c.strip() for c in re.split(r"[，,；;：:·\s]+", clean) if c.strip()]
+    if len(clauses) >= 2:
+        l1 = _semantic_trim(clauses[0], line_max)
+        l2 = _semantic_trim(clauses[1], line_max)
+        res = [x for x in (l1, l2) if x]
+        return res or ["核心拆解"]
+    if len(clean) <= line_max:
+        return [clean]
+    toks = _tokenize_zh_with_num_units(clean)
+    if len(toks) >= 2:
+        best_split = 1
+        best_diff = 999
+        cur_len = 0
+        tot_len = sum(len(t) for t in toks)
+        for idx_t in range(1, len(toks)):
+            cur_len += len(toks[idx_t - 1])
+            rem_len = tot_len - cur_len
+            if cur_len > line_max + 2:
+                continue
+            diff = abs(cur_len - rem_len)
+            if rem_len > line_max + 2:
+                diff += (rem_len - (line_max + 2)) * 2
+            prev_t = toks[idx_t - 1]
+            if prev_t in _DANGLING_TAIL_CHARS or prev_t in _DANGLING_TAIL_WORDS or len(prev_t) == 1:
+                diff += 3
+            if diff < best_diff:
+                best_diff = diff
+                best_split = idx_t
+        l1 = _semantic_trim("".join(toks[:best_split]), line_max + 2)
+        l2 = _semantic_trim("".join(toks[best_split:]), line_max + 2)
+        if l1 and l2:
+            return [l1, l2]
+    mid = max(2, len(clean) // 2)
+    return [_semantic_trim(clean[:mid], line_max + 2), _semantic_trim(clean[mid:], line_max + 2)]
+
+
+def _extract_price_items_from_text(raw_txt: str) -> List[Dict[str, Any]]:
+    """仅从台词原文提取真实出现的规格与价格数字，绝不凭空编造价目。"""
+    matches = re.findall(
+        r"([\u4e00-\u9fffA-Za-z]{1,6})\s*(?:只要|只需|卖|定价|售价|为|是|约|仅)?\s*(\d+(?:\.\d+)?)\s*(元|块|块钱)",
+        raw_txt,
+    )
+    items: List[Dict[str, Any]] = []
+    if len(matches) >= 2:
+        vals = [float(m[1]) for m in matches[:3]]
+        max_v = max(vals)
+        min_v = min(vals)
+        for lbl, val_s, unit in matches[:3]:
+            lbl_clean = re.sub(r"^(?:只要|只需|卖|但是|其实|而|把)", "", lbl).strip() or "选项"
+            v_num = float(val_s)
+            is_hi = (v_num == max_v and max_v > min_v)
+            diff = round(v_num - min_v, 1)
+            tag = f"仅差 ¥{diff:g}" if (is_hi and diff > 0) else "参照项"
+            items.append({"name": lbl_clean, "price": f"¥{v_num:g}", "tag": tag, "highlight": is_hi})
+    return items
 
 
 def strip_trailing_subtitle_punct(text: str) -> str:
@@ -122,149 +293,244 @@ def build_content_scenes_from_lines(
         raw_txt = re.sub(r"[\[\]]", "", str(ln.get("text") or "")).strip()
 
         if ln.get("card"):
+            sub_lbl = str(compiled_payload.get("subtitle_en") or question_str or title_str)
+            sub_lbl = _semantic_trim(sub_lbl, 18, fallback=title_str)
             scenes.append({
                 "id": str(ln.get("id") or f"sc_{idx+1:02d}"),
                 "visual_type": "quote_poster",
                 "title": raw_txt or title_str,
                 "start": round(st, 3),
                 "end": round(en, 3),
-                "data": {"headline": raw_txt or title_str, "subline": question_str, "en": str(compiled_payload.get("subtitle_en") or "VISUAL EXPLAINER")},
+                "data": {"headline": raw_txt or title_str, "subline": question_str, "en": sub_lbl},
             })
             last_vtype = "quote_poster"
             continue
 
-        # 提取句中的全部数字+单位（用于价格对比/占比/巨型数字卡）
-        nums = re.findall(r"(\d+(?:\.\d+)?)\s*(%|％|元|块|块钱|倍|万|亿|折|分钟|小时|天|ml|毫升|克|g|斤)?", raw_txt)
-        nums = [(v, u) for v, u in nums if v]
+        # 提取句中的全部数字+单位（用于真实数值对比/占比/巨型数字卡）
+        num_unit_pat = r"(\d+(?:\.\d+)?)\s*(%|％|元|块|块钱|倍|万|亿|折|分钟|小时|天|秒|条|遍|次|步|张|年|月|日|周|组|款|家|个|项|ml|毫升|克|g|斤)?"
+        num_matches = [m for m in re.finditer(num_unit_pat, raw_txt) if m.group(1)]
+        nums = [(m.group(1), m.group(2) or "") for m in num_matches]
 
-        has_menu = any(w in raw_txt for w in ("大杯", "中杯", "小杯", "菜单", "定价", "售价", "套餐", "买单", "货架", "规格", "价目"))
-        has_pct = any(u in ("%", "％") for _, u in nums) or any(w in raw_txt for w in ("占比", "毛利", "利润率", "比例", "成本占"))
-        has_vs = any(w in raw_txt for w in ("对比", "反而", "其实", "真相", "以为", "不是", "而是", "差距", "便宜", "划算"))
-        has_flow = any(w in raw_txt for w in ("第一", "第二", "第三", "步骤", "先", "再", "最后", "机制", "原理", "本质", "流程", "因为"))
+        price_items = _extract_price_items_from_text(raw_txt)
+        has_menu = bool(price_items) or any(w in raw_txt for w in ("大杯", "中杯", "小杯", "菜单", "定价", "售价", "套餐", "买单", "货架", "规格", "价目"))
+        has_pct = any(u in ("%", "％") for _, u in nums) or any(w in raw_txt for w in ("占比", "毛利", "利润率", "比例", "占"))
+        has_vs = any(w in raw_txt for w in ("对比", "反而", "其实", "真相", "以为", "不是", "而是", "差距", "便宜", "划算", "不同"))
+        has_flow = any(w in raw_txt for w in ("第一", "第二", "第三", "步骤", "先", "再", "最后", "机制", "原理", "本质", "流程", "因为", "所以"))
         has_trend = any(w in raw_txt for w in ("增长", "翻倍", "飙升", "暴涨", "下降", "趋势", "越来越", "长期", "曲线", "复利"))
 
         vtype = "flow_mechanism"
         data: Dict[str, Any] = {}
 
-        if has_menu and last_vtype != "mockup_card":
+        def _extract_num_pair_labels() -> Tuple[str, str]:
+            clauses_n = [c.strip() for c in re.split(r"[，,；;：:。！？]+", raw_txt) if c.strip()]
+            out_lbls: List[str] = []
+            prev_end = 0
+            for mi, mm in enumerate(num_matches[:2]):
+                seg_before = raw_txt[prev_end:mm.start()].strip("，,；;：:、 ")
+                seg_after = raw_txt[mm.end():(num_matches[mi + 1].start() if mi == 0 and len(num_matches) > 1 else len(raw_txt))].strip("，,；;：:、 ")
+                prev_end = mm.end()
+                cand_l = ""
+                m_b = re.search(r"([\u4e00-\u9fffA-Za-z]{2,8})$", re.sub(r"(?:只有|大约|超过|不到|约|达|占|为|了|前|第)$", "", seg_before))
+                if m_b:
+                    cand_l = m_b.group(1)
+                elif seg_after:
+                    m_a = re.search(r"^([\u4e00-\u9fffA-Za-z]{2,8})", seg_after)
+                    if m_a:
+                        cand_l = m_a.group(1)
+                if not cand_l and mi < len(clauses_n):
+                    cand_l = re.sub(r"\d+(?:\.\d+)?\s*[%％元块钱倍万亿折分钟小时天秒条遍次步张年月日周组款家个项]*", "", clauses_n[mi]).strip("，,、 ")
+                lbl_c = _semantic_trim(cand_l, 8)
+                if lbl_c and lbl_c not in out_lbls:
+                    out_lbls.append(lbl_c)
+            if len(out_lbls) < 2 and len(clauses_n) >= 2:
+                for cl in clauses_n:
+                    cand_c = _semantic_trim(re.sub(r"\d+(?:\.\d+)?", "", cl).strip("，,、 "), 8)
+                    if cand_c and cand_c not in out_lbls:
+                        out_lbls.append(cand_c)
+                    if len(out_lbls) >= 2:
+                        break
+            l_a = out_lbls[0] if len(out_lbls) >= 1 else _semantic_trim(raw_txt, 8, fallback=title_str)
+            l_b = out_lbls[1] if len(out_lbls) >= 2 else _semantic_trim(question_str or title_str, 8, fallback="对照数据")
+            if l_b == l_a:
+                l_b = f"对比·{l_b}"[:8]
+            return l_a, l_b
+
+        def _parse_versus_sides() -> Tuple[str, str, str, str]:
+            m_neg = re.search(
+                r"^(.*?)?(?:而不是|不是)(.+?)(?:[，,；;]+(?:而是|反而是|其实是|是)(.+)|(?:而是)(.+))$",
+                raw_txt,
+            )
+            if m_neg:
+                pfx = str(m_neg.group(1) or "").strip("，,、 ")
+                neg = str(m_neg.group(2) or "").strip("，,、 ")
+                pos = str(m_neg.group(3) or m_neg.group(4) or "").strip("，,、 ")
+                if neg and pos:
+                    l_t = _semantic_trim(f"误区：{neg}" if len(neg) <= 6 else neg, 12, fallback="表层做法")
+                    r_t = _semantic_trim(pos, 12, fallback="核心关键")
+                    l_d = _semantic_trim(f"{pfx}不是{neg}".strip() if pfx else f"单看{neg}往往流于表面", 18)
+                    r_d = _semantic_trim(f"{pfx}重在{pos}".strip() if (pfx and pfx not in pos and len(pfx) <= 6) else "真正决定效果的关键", 18)
+                    if l_d == l_t:
+                        l_d = "容易只盯表象的误区"
+                    if r_d == r_t:
+                        r_d = _semantic_trim(question_str or title_str, 18, fallback="核心发力点")
+                        if r_d == r_t:
+                            r_d = "真正拉开差距的关键"
+                    return l_t, l_d, r_t, r_d
+            vs_clauses = [c.strip() for c in re.split(r"[，,；;：:]+", raw_txt) if c.strip() and len(c.strip()) >= 2]
+            if len(vs_clauses) < 2:
+                vs_clauses = [
+                    p.strip()
+                    for p in re.split(r"(?:反而|相比|但是|却)", raw_txt)
+                    if p.strip() and len(p.strip()) >= 2
+                ]
+            l_raw = vs_clauses[0] if vs_clauses else raw_txt
+            r_raw = vs_clauses[1] if len(vs_clauses) > 1 else (question_str or title_str or "核心结论")
+            l_t = _semantic_trim(l_raw, 12, fallback="常见直觉")
+            r_t = _semantic_trim(r_raw, 12, fallback="核心判断")
+            l_d = _semantic_trim(l_raw, 18)
+            r_d = _semantic_trim(r_raw, 18)
+            if not l_d or l_d == l_t:
+                l_d = "表层现象与直觉误区"
+            if not r_d or r_d == r_t:
+                r_d = _semantic_trim(question_str or title_str, 18, fallback="底层真实逻辑")
+                if r_d == r_t:
+                    r_d = "底层真实逻辑"
+            return l_t, l_d, r_t, r_d
+
+        distinct_bar_nums = (
+            len(nums) >= 2
+            and abs(float(nums[0][0]) - float(nums[1][0])) > 1e-6
+            and not (nums[0][1] and nums[1][1] and nums[0][1] != nums[1][1])
+        )
+
+        if has_menu and price_items and last_vtype != "mockup_card":
             vtype = "mockup_card"
-            # 提取真实价格或基于句意构造价目表
-            price_nums = [float(v) for v, u in nums if u in ("元", "块", "块钱", "")]
-            if len(price_nums) >= 2:
-                p1, p2 = min(price_nums[:2]), max(price_nums[:2])
-                diff = round(p2 - p1, 1)
+            data = {
+                "header": _semantic_trim(title_str, 14, fallback="结构清单"),
+                "items": price_items,
+            }
+        elif has_menu and last_vtype != "mockup_card":
+            clauses_m = [ _semantic_trim(c, 12) for c in re.split(r"[，,；;：:]+", raw_txt) if c.strip() ]
+            if len(clauses_m) >= 2:
+                vtype = "mockup_card"
                 data = {
-                    "header": title_str[:12],
+                    "header": _semantic_trim(title_str, 14, fallback="核心对照"),
                     "items": [
-                        {"name": "常规中杯", "price": f"¥{p1:g}", "tag": "锚点参照规格"},
-                        {"name": "升级大杯", "price": f"¥{p2:g}", "tag": f"仅多加 ¥{diff:g} · 最容易被选", "highlight": True},
-                    ],
-                }
-            elif len(price_nums) == 1 and price_nums[0] <= 10:
-                diff = price_nums[0]
-                base_p = 16
-                data = {
-                    "header": title_str[:12],
-                    "items": [
-                        {"name": "常规中杯", "price": f"¥{base_p}", "tag": "参照锚点"},
-                        {"name": "升级大杯", "price": f"¥{base_p + int(diff)}", "tag": f"只贵 {diff:g} 块 · 引导升级", "highlight": True},
+                        {"name": clauses_m[0], "price": str(nums[0][0]) + str(nums[0][1]) if nums else "参照", "tag": "前置对照"},
+                        {"name": clauses_m[1], "price": str(nums[1][0]) + str(nums[1][1]) if len(nums) > 1 else "关键项", "tag": _semantic_trim(raw_txt, 14), "highlight": True},
                     ],
                 }
             else:
-                data = {
-                    "header": title_str[:12],
-                    "items": [
-                        {"name": "基础规格", "price": "常规档", "tag": "拉高锚点对比"},
-                        {"name": "升级主推", "price": "高毛利", "tag": raw_txt[:14], "highlight": True},
-                    ],
-                }
-        elif len(nums) >= 2 and last_vtype != "bar_compare":
+                vtype = "big_stat" if nums else "quote_poster"
+                if nums:
+                    v0, u0 = nums[0]
+                    data = {"kicker": "关键数字", "numeric_value": float(v0), "unit": u0 or "", "value_text": f"{v0}{u0}", "caption": _semantic_trim(raw_txt, 18)}
+                else:
+                    data = {"headline": _semantic_trim(raw_txt, 16, fallback=title_str), "subline": question_str, "en": _semantic_trim(title_str, 16)}
+        elif distinct_bar_nums and last_vtype != "bar_compare":
             vtype = "bar_compare"
             v1, u1 = float(nums[0][0]), nums[0][1] or ""
             v2, u2 = float(nums[1][0]), nums[1][1] or u1
+            l1, l2 = _extract_num_pair_labels()
             data = {
-                "kicker": "数值落差对比",
+                "kicker": "数值对比",
                 "bars": [
-                    {"label": "对照项", "value": max(1.0, v1), "display": f"{v1:g}{u1}", "highlight": False},
-                    {"label": "核心项", "value": max(1.0, v2), "display": f"{v2:g}{u2}", "highlight": True},
+                    {"label": l1, "value": max(1.0, v1), "display": f"{v1:g}{u1}", "highlight": False},
+                    {"label": l2, "value": max(1.0, v2), "display": f"{v2:g}{u2}", "highlight": True},
                 ],
-                "delta_note": f"差值 {abs(v2 - v1):g}{u2 or u1}" if abs(v2 - v1) > 0 else raw_txt[:12],
+                "delta_note": f"差值 {abs(v2 - v1):g}{u2 or u1}" if abs(v2 - v1) > 0 else _semantic_trim(raw_txt, 14),
             }
         elif has_pct and last_vtype != "proportion_ring":
             vtype = "proportion_ring"
-            pct_val = next((float(v) for v, u in nums if u in ("%", "％")), 72.0)
-            pct_val = max(8.0, min(92.0, pct_val))
+            pct_val = next((float(v) for v, u in nums if u in ("%", "％")), None)
+            if pct_val is not None:
+                pct_val = max(5.0, min(95.0, pct_val))
+                pct_ctx = re.findall(r"([\u4e00-\u9fffA-Za-z]{2,8})\s*(?:占|达|为|约|了)?\s*\d+(?:\.\d+)?\s*[%％]", raw_txt)
+                p_lbl = _semantic_trim(pct_ctx[0], 10) if pct_ctx else _semantic_trim(raw_txt, 10, fallback="核心占比")
+                data = {
+                    "kicker": "占比结构",
+                    "percent": round(pct_val, 1),
+                    "primary_label": p_lbl,
+                    "secondary_label": "其余部分",
+                }
+            else:
+                vtype = "split_versus"
+                l_t, l_d, r_t, r_d = _parse_versus_sides()
+                data = {
+                    "left": {"tag": "重点 A", "title": l_t, "desc": l_d},
+                    "right": {"tag": "重点 B", "title": r_t, "desc": r_d},
+                }
+        elif has_vs and last_vtype != "split_versus":
+            vtype = "split_versus"
+            l_t, l_d, r_t, r_d = _parse_versus_sides()
             data = {
-                "kicker": "成本与价值结构",
-                "percent": round(pct_val, 1),
-                "primary_label": raw_txt[:10],
-                "secondary_label": "其余固定/边际成本",
+                "left": {"tag": "常见直觉", "title": l_t, "desc": l_d},
+                "right": {"tag": "真实逻辑", "title": r_t, "desc": r_d},
             }
         elif nums and last_vtype != "big_stat":
             vtype = "big_stat"
             v0, u0 = nums[0]
             data = {
-                "kicker": "关键数字信号",
+                "kicker": "关键数字",
                 "numeric_value": float(v0),
                 "unit": u0 or "",
                 "value_text": f"{v0}{u0}",
-                "caption": raw_txt[:18],
-            }
-        elif has_vs and last_vtype != "split_versus":
-            vtype = "split_versus"
-            parts = [p.strip() for p in re.split(r"[，,；;：:]", raw_txt) if p.strip()]
-            l_title = parts[0][:10] if parts else "表面直觉"
-            r_title = parts[1][:10] if len(parts) > 1 else raw_txt[-10:]
-            data = {
-                "left": {"tag": "直觉以为", "title": l_title, "desc": "第一眼看到的价格或表象"},
-                "right": {"tag": "底层逻辑", "title": r_title, "desc": "真正决定成交与利润的关键"},
+                "caption": _semantic_trim(raw_txt, 18),
             }
         elif has_trend and last_vtype != "timeline_curve":
             vtype = "timeline_curve"
+            segs_t = [_semantic_trim(p, 6) for p in re.split(r"[，,、；;]+", raw_txt) if p.strip()]
+            labels_t = [
+                segs_t[0] if len(segs_t) > 0 else "起步",
+                segs_t[1] if len(segs_t) > 1 else "推进",
+                segs_t[2] if len(segs_t) > 2 else "拐点",
+                segs_t[3] if len(segs_t) > 3 else "放大",
+            ]
             data = {
-                "kicker": raw_txt[:12],
+                "kicker": _semantic_trim(raw_txt, 14, fallback="变化趋势"),
                 "points": [
-                    {"label": "起步阶段", "y": 0.22},
-                    {"label": "心理锚定", "y": 0.44},
-                    {"label": "升级转化", "y": 0.78},
-                    {"label": "利润放大", "y": 0.94},
+                    {"label": labels_t[0], "y": 0.22},
+                    {"label": labels_t[1], "y": 0.44},
+                    {"label": labels_t[2], "y": 0.76},
+                    {"label": labels_t[3], "y": 0.92},
                 ],
             }
         elif has_flow or last_vtype in ("big_stat", "mockup_card", "split_versus"):
             vtype = "flow_mechanism"
-            segs = [p.strip() for p in re.split(r"[，,、；;]", raw_txt) if p.strip()]
-            s1 = segs[0][:8] if segs else "设定参照"
-            s2 = segs[1][:8] if len(segs) > 1 else "缩小差价"
-            s3 = segs[2][:8] if len(segs) > 2 else "抬高客单"
+            segs = [_semantic_trim(p, 10) for p in re.split(r"[，,、；;]+", raw_txt) if p.strip()]
+            steps_list = []
+            for s_idx, seg_txt in enumerate(segs[:3], start=1):
+                steps_list.append({"num": f"{s_idx:02d}", "title": seg_txt, "desc": f"第 {s_idx} 步要点"})
+            if len(steps_list) < 2:
+                main_pt = _semantic_trim(raw_txt, 12, fallback=title_str)
+                q_pt = _semantic_trim(question_str or title_str, 12, fallback="核心结论")
+                steps_list = [
+                    {"num": "01", "title": main_pt, "desc": "现状与现象"},
+                    {"num": "02", "title": q_pt, "desc": "核心拆解"},
+                ]
             data = {
-                "kicker": "机制拆解",
-                "steps": [
-                    {"num": "01", "title": s1, "desc": "先给参照锚点"},
-                    {"num": "02", "title": s2, "desc": "放大心理划算感"},
-                    {"num": "03", "title": s3, "desc": "顺理成章成交"},
-                ],
+                "kicker": "步骤拆解",
+                "steps": steps_list,
             }
         else:
-            vtype = "bar_compare" if last_vtype != "bar_compare" else "split_versus"
-            if vtype == "bar_compare":
+            vtype = "quote_poster" if last_vtype != "quote_poster" else "flow_mechanism"
+            if vtype == "quote_poster":
                 data = {
-                    "kicker": raw_txt[:12],
-                    "bars": [
-                        {"label": "边际成本增量", "value": 15, "display": "极低增量", "highlight": False},
-                        {"label": "额外利润空间", "value": 85, "display": "纯利放大", "highlight": True},
-                    ],
-                    "delta_note": "几乎全进纯利",
+                    "headline": _semantic_trim(raw_txt, 16, fallback=title_str),
+                    "subline": _semantic_trim(question_str or raw_txt, 22),
+                    "en": _semantic_trim(title_str, 16),
                 }
             else:
-                data = {
-                    "left": {"tag": "常规视角", "title": raw_txt[:8], "desc": "只看表面单价"},
-                    "right": {"tag": "本质视角", "title": raw_txt[-8:], "desc": "看懂隐藏杠杆"},
-                }
+                segs = [_semantic_trim(p, 10) for p in re.split(r"[，,、；;]+", raw_txt) if p.strip()]
+                steps_list = [{"num": f"{k+1:02d}", "title": seg, "desc": "关键节点"} for k, seg in enumerate(segs[:3])]
+                if not steps_list:
+                    steps_list = [{"num": "01", "title": _semantic_trim(raw_txt, 12, fallback=title_str), "desc": "核心内容"}]
+                data = {"kicker": "核心拆解", "steps": steps_list}
 
         scenes.append({
             "id": str(ln.get("id") or f"sc_{idx+1:02d}"),
             "visual_type": vtype,
-            "title": raw_txt[:14] or title_str,
+            "title": _semantic_trim(raw_txt, 14, fallback=title_str),
             "start": round(st, 3),
             "end": round(en, 3),
             "data": data,
@@ -291,9 +557,11 @@ def compile_animation_timeline(
     raw_lines = list(lines_cfg.get("lines") or [])
 
     audio_map: List[Dict[str, Any]] = []
+    ae_total_dur = 0.0
     if audio_events_path and Path(audio_events_path).is_file():
         ae = read_json(Path(audio_events_path))
         audio_map = list(ae.get("sentences") or [])
+        ae_total_dur = float(ae.get("total_duration_sec") or ae.get("locked_duration_sec") or 0.0)
 
     canvas_w = 1920 if ratio == "16x9" else 1080
     compiled: List[Dict[str, Any]] = []
@@ -313,7 +581,25 @@ def compile_animation_timeline(
         if not is_card and spoken_idx < len(audio_map):
             st = round(float(audio_map[spoken_idx]["start_sec"]), 3)
             en = round(float(audio_map[spoken_idx]["end_sec"]), 3)
+            if en <= st + 0.1:
+                en = round(st + max(0.8, base_hold + plain_len / cps), 3)
+            cursor = en + gap_sec
             spoken_idx += 1
+        elif is_card and audio_map:
+            # 配音同步模式下将片名卡置于静默间隙或句前/尾，绝不与口播人声正面撞车
+            prev_en = float(audio_map[spoken_idx - 1]["end_sec"]) if spoken_idx > 0 and spoken_idx - 1 < len(audio_map) else 0.0
+            next_st = float(audio_map[spoken_idx]["start_sec"]) if spoken_idx < len(audio_map) else (ae_total_dur or prev_en + 2.5)
+            gap_avail = next_st - prev_en
+            if gap_avail >= 0.85:
+                st = round(prev_en + 0.05, 3)
+                en = round(min(next_st - 0.05, st + float(item.get("hold") or 3.0)), 3)
+            elif spoken_idx == 0 and next_st >= 0.6:
+                st = 0.0
+                en = round(next_st, 3)
+            else:
+                # 连续口播无长空隙时跳过独立长静音片名卡，避免遮挡同期声内容场景
+                continue
+            cursor = max(cursor, en + 0.05)
         else:
             at_val = item.get("at")
             if at_val is not None:
@@ -367,16 +653,27 @@ def compile_animation_timeline(
                 f"开篇金句节奏偏慢：首句 {first_s:.2f}s、末句出完约 {last_finish:.2f}s（目标 <= 5.0s）"
             )
 
-    total_sec = round((compiled[-1]["end"] if compiled else 4.0) + tail_sec, 3)
+    last_line_end = compiled[-1]["end"] if compiled else 4.0
+    if audio_map:
+        total_sec = round(max(last_line_end + min(tail_sec, 0.8), ae_total_dur), 3)
+    else:
+        total_sec = round(last_line_end + tail_sec, 3)
+
+    title_clean = str(lines_cfg.get("title") or "知识讲解动画")
+    question_clean = str(lines_cfg.get("question") or "")
+    sub_label = str(lines_cfg.get("subtitle_en") or "").strip()
+    if not sub_label or sub_label.upper() in ("VISUAL EXPLAINER", "KNOWLEDGE EXPLAINER"):
+        sub_label = _semantic_trim(question_clean or title_clean, 16, fallback="核心图解")
+
     payload = {
-        "title": str(lines_cfg.get("title") or "知识讲解动画"),
-        "subtitle_en": str(lines_cfg.get("subtitle_en") or "VISUAL EXPLAINER"),
-        "question": str(lines_cfg.get("question") or ""),
+        "title": title_clean,
+        "subtitle_en": sub_label,
+        "question": question_clean,
         "font_mode": font_mode,
         "ratio": ratio,
         "voice_mode": "voice_synced" if audio_map else "subtitle_narration",
         "palette": lines_cfg.get("palette") or {
-            "bg": "#05070d",
+            "bg": "#161E32",
             "ink": "#f1f5f9",
             "sub": "#94a3b8",
             "accent": "#5ce1e6",
@@ -469,8 +766,21 @@ def mix_animation_audio(
     wd.mkdir(parents=True, exist_ok=True)
 
     meta = ffprobe_media(video_in)
-    dur_sec = max(1.0, float(meta.get("format", {}).get("duration") or compiled_timing.get("total_sec") or 8.0))
+    vid_dur_sec = max(1.0, float(meta.get("format", {}).get("duration") or compiled_timing.get("total_sec") or 8.0))
     sr = 48000
+
+    has_voice = bool(voice_wav and Path(voice_wav).is_file())
+    v_raw = np.zeros((0, 2), dtype=np.float32)
+    voice_dur_sec = 0.0
+    if has_voice and voice_wav is not None:
+        v_raw, _ = read_wav_as_48k_stereo(Path(voice_wav), target_sr=sr)
+        voice_dur_sec = len(v_raw) / float(sr)
+
+    dur_sec = max(
+        vid_dur_sec,
+        float(compiled_timing.get("total_sec") or 0.0),
+        (voice_dur_sec + 0.15) if has_voice else 0.0,
+    )
     n_samples = max(sr, int(round(dur_sec * sr)))
 
     # 1) 根据时间线节点生成峰值对齐动效拟音
@@ -507,17 +817,50 @@ def mix_animation_audio(
             bgm_arr = np.tile(b_raw, (rep, 1))[:n_samples].astype(np.float32)
             used_bgm_file = str(eff_bgm.resolve())
 
-    # 3) 可选配音轨（存在时压低 BGM，否则以音乐+拟音为主体叙事声场）
-    has_voice = bool(voice_wav and Path(voice_wav).is_file())
+    # 3) 完整保留配音轨（绝不截断），并基于人声短时包络计算动态 BGM 闪避 (ducking)
     voice_arr = np.zeros((n_samples, 2), dtype=np.float32)
-    if has_voice and voice_wav is not None:
-        v_raw, _ = read_wav_as_48k_stereo(Path(voice_wav), target_sr=sr)
+    ducking_applied = False
+    bgm_gain_active_mean = 0.56
+    bgm_gain_idle_mean = 0.56
+    if has_voice and len(v_raw) > 0:
         copy_n = min(n_samples, len(v_raw))
         voice_arr[:copy_n] = v_raw[:copy_n]
 
-    bgm_gain = 0.22 if has_voice else 0.56
-    sfx_gain = 0.42 if has_voice else 0.58
-    mix = voice_arr * (1.0 if has_voice else 0.0) + bgm_arr * bgm_gain + sfx_arr * sfx_gain
+        # 按 20ms 帧计算人声 RMS 包络并做非对称平滑（快速压低 60ms，柔和回升 320ms）
+        hop = max(1, int(0.02 * sr))
+        v_mono = np.mean(np.abs(voice_arr), axis=1)
+        n_frames = int(math.ceil(n_samples / float(hop)))
+        padded = np.pad(v_mono, (0, n_frames * hop - n_samples))
+        frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1))
+        nz = frame_rms[frame_rms > 1e-4]
+        ref_level = float(np.percentile(nz, 65)) if len(nz) > 0 else 0.02
+        thresh = max(0.008, ref_level * 0.28)
+        target_active = np.clip((frame_rms - thresh * 0.5) / max(1e-4, thresh), 0.0, 1.0).astype(np.float32)
+        env_frames = np.zeros(n_frames, dtype=np.float32)
+        cur = 0.0
+        alpha_att = 1.0 - math.exp(-0.02 / 0.06)
+        alpha_rel = 1.0 - math.exp(-0.02 / 0.32)
+        for fi in range(n_frames):
+            tv = float(target_active[fi])
+            cur += (alpha_att if tv > cur else alpha_rel) * (tv - cur)
+            env_frames[fi] = cur
+        duck_env = np.repeat(env_frames, hop)[:n_samples].astype(np.float32)
+        bgm_gain_curve = (0.42 - 0.28 * duck_env)[:, None]  # 人声时 ~0.14，停顿时回升至 0.42
+        sfx_gain_curve = (0.48 - 0.14 * duck_env)[:, None]
+        voice_stem_arr = voice_arr.copy()
+        bgm_ducked_arr = (bgm_arr * bgm_gain_curve).astype(np.float32)
+        sfx_stem_arr = (sfx_arr * sfx_gain_curve).astype(np.float32)
+        mix = voice_stem_arr + bgm_ducked_arr + sfx_stem_arr
+        ducking_applied = True
+        active_mask = env_frames > 0.5
+        idle_mask = env_frames < 0.2
+        bgm_gain_active_mean = round(float(np.mean(0.42 - 0.28 * env_frames[active_mask])) if np.any(active_mask) else 0.14, 3)
+        bgm_gain_idle_mean = round(float(np.mean(0.42 - 0.28 * env_frames[idle_mask])) if np.any(idle_mask) else 0.42, 3)
+    else:
+        voice_stem_arr = np.zeros((n_samples, 2), dtype=np.float32)
+        bgm_ducked_arr = (bgm_arr * 0.56).astype(np.float32)
+        sfx_stem_arr = (sfx_arr * 0.58).astype(np.float32)
+        mix = bgm_ducked_arr + sfx_stem_arr
 
     # 首尾 0.25s 平滑淡入淡出防爆音
     fn = min(n_samples // 6, int(0.25 * sr))
@@ -525,9 +868,15 @@ def mix_animation_audio(
         ramp = np.linspace(0.0, 1.0, fn, dtype=np.float32)[:, None]
         mix[:fn] *= ramp
         mix[-fn:] *= ramp[::-1]
+        for stem_a in (voice_stem_arr, bgm_ducked_arr, sfx_stem_arr):
+            stem_a[:fn] *= ramp
+            stem_a[-fn:] *= ramp[::-1]
 
     raw_mix_wav = wd / "anim_mix_raw.wav"
     master_wav = wd / "anim_master.wav"
+    voice_master_wav = wd / "anim_voice_master.wav"
+    bgm_ducked_wav = wd / "anim_bgm_ducked.wav"
+    sfx_master_wav = wd / "anim_sfx_master.wav"
     write_wav_48k_stereo(raw_mix_wav, mix, sr=sr, clip_limit=0.98)
 
     # 4) EBU R128 响度归一化 + 真峰值限幅 (TP <= -1.5 dBTP)
@@ -535,6 +884,10 @@ def mix_animation_audio(
     gain_db = 0.0
     if r128_pre.get("valid") and r128_pre["integrated_lufs"] > -70.0:
         gain_db = max(-14.0, min(18.0, float(TARGET_LUFS) - float(r128_pre["integrated_lufs"])))
+    stem_scale = float(10.0 ** (gain_db / 20.0))
+    write_wav_48k_stereo(voice_master_wav, voice_stem_arr * stem_scale, sr=sr, clip_limit=0.98)
+    write_wav_48k_stereo(bgm_ducked_wav, bgm_ducked_arr * stem_scale, sr=sr, clip_limit=0.98)
+    write_wav_48k_stereo(sfx_master_wav, sfx_stem_arr * stem_scale, sr=sr, clip_limit=0.98)
     subprocess.run(
         [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
@@ -547,10 +900,23 @@ def mix_animation_audio(
     )
     r128_post = measure_lufs_ebur128(master_wav, raise_on_error=False)
 
-    # 5) 将规范化音轨无损合入 MP4
+    # 5) 将规范化音轨无损合入 MP4（若人声长于原画面，定格尾帧顺延而非截断人声）
     tmp_mux = wd / "anim_muxed_tmp.mp4"
-    subprocess.run(
-        [
+    pad_sec = max(0.0, dur_sec - vid_dur_sec)
+    if pad_sec > 0.04:
+        mux_cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video_in),
+            "-i", str(master_wav),
+            "-filter_complex", f"[0:v:0]tpad=stop_mode=clone:stop_duration={pad_sec:.3f}[vpad]",
+            "-map", "[vpad]", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", str(sr), "-ac", "2",
+            "-movflags", "+faststart",
+            str(tmp_mux),
+        ]
+    else:
+        mux_cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(video_in),
             "-i", str(master_wav),
@@ -559,17 +925,25 @@ def mix_animation_audio(
             "-c:a", "aac", "-b:a", "192k", "-ar", str(sr), "-ac", "2",
             "-shortest", "-movflags", "+faststart",
             str(tmp_mux),
-        ],
-        check=True,
-    )
+        ]
+    subprocess.run(mux_cmd, check=True)
     video_out.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(tmp_mux), str(video_out))
     return {
         "has_audio": True,
         "voice_mode": "voice_synced" if has_voice else "bgm_and_motion_sfx",
+        "voice_duration_sec": round(voice_dur_sec, 3),
+        "video_padded_sec": round(pad_sec, 3),
+        "total_duration_sec": round(dur_sec, 3),
+        "ducking_applied": ducking_applied,
+        "bgm_gain_active_mean": bgm_gain_active_mean,
+        "bgm_gain_idle_mean": bgm_gain_idle_mean,
         "bgm_file": used_bgm_file,
         "sfx_wav": str(sfx_wav_p.resolve()),
         "master_wav": str(master_wav.resolve()),
+        "voice_master_wav": str(voice_master_wav.resolve()),
+        "bgm_ducked_wav": str(bgm_ducked_wav.resolve()),
+        "sfx_master_wav": str(sfx_master_wav.resolve()),
         "sfx_cue_count": len(cues),
         "integrated_lufs": r128_post.get("integrated_lufs"),
         "true_peak_dbtp": r128_post.get("true_peak_dbtp"),
@@ -606,18 +980,20 @@ def init_animation_project(
             encoding="utf-8",
         )
 
+    title_short = _semantic_trim(title, 12) or title
+    idea_short = _semantic_trim(one_idea, 14) or one_idea
     lines_list = lines_override or [
-        {"id": "h1", "text": f"{title[:12]}背后有个[反常识真相]", "hook": True},
-        {"id": "h2", "text": f"{one_idea[:14]}", "hook": True, "pause": 0.15},
+        {"id": "h1", "text": f"{title_short}背后有个[反常识真相]", "hook": True},
+        {"id": "h2", "text": idea_short, "hook": True, "pause": 0.15},
         {"id": "title_card", "text": title, "card": True, "hold": 3.0},
-        {"id": "s1", "text": "先看最直观的[日常现象]", "scene": True},
-        {"id": "s2", "text": "拆开底层规律后，答案其实很清楚", "scene": False},
-        {"id": "s3", "text": "回到开头再看一遍，[感受已经完全不同]", "scene": True},
+        {"id": "s1", "text": "先看最直观的[关键对比]", "scene": True},
+        {"id": "s2", "text": "拆开底层逻辑后，因果一目了然", "scene": False},
+        {"id": "s3", "text": "对照开头问题再看，[结论已经很清晰]", "scene": True},
     ]
 
     lines_cfg: Dict[str, Any] = {
         "title": title,
-        "subtitle_en": "VISUAL EXPLAINER",
+        "subtitle_en": _semantic_trim(one_idea, 16) or "核心原理拆解",
         "question": one_idea,
         "font_mode": font_mode,
         "start": 0.3,
@@ -626,7 +1002,7 @@ def init_animation_project(
         "base": 0.9,
         "gap": 0.3,
         "palette": palette or {
-            "bg": "#05070d",
+            "bg": "#161E32",
             "ink": "#f1f5f9",
             "sub": "#94a3b8",
             "accent": "#5ce1e6",
@@ -644,14 +1020,26 @@ def init_animation_project(
         ratio=ratio,
     )
 
-    # 写入封面数据文件供 cover_4k.html 读取
-    clean_hero = re.sub(r"[\[\]]", "", lines_list[0]["text"])[:8]
-    mid = max(2, len(clean_hero) // 2)
+    # 写入封面数据文件供 cover_4k.html 读取（按语义完整分拆主视觉词，不机械截词）
+    raw_hero = str(lines_list[0].get("text") or title)
+    brackets = re.findall(r"\[([^\]]+)\]", raw_hero)
+    hero_src = brackets[0] if brackets and len(re.sub(r"\s+", "", brackets[0])) >= 4 else re.sub(r"[\[\]]", "", raw_hero)
+    hero_lines = _split_hero_lines(hero_src, max_chars=8)
+    scene_types = [str(sc.get("visual_type") or "") for sc in (compiled.get("content_scenes") or [])]
+    if any(t in ("comparison_bars", "mockup_card") for t in scene_types):
+        visual_theme = "comparison"
+    elif "trend_chart" in scene_types:
+        visual_theme = "trend"
+    elif any(t in ("gauge_meter", "scorecard") for t in scene_types):
+        visual_theme = "gauge"
+    else:
+        visual_theme = "structure"
     cover_data = {
-        "kicker": one_idea[:14],
-        "hero_lines": [clean_hero[:mid], clean_hero[mid:]] if len(clean_hero) >= 5 else [clean_hero],
-        "title": title[:12],
+        "kicker": re.sub(r"[\[\]]", "", _semantic_trim(one_idea, 14)),
+        "hero_lines": hero_lines,
+        "title": re.sub(r"[\[\]]", "", _semantic_trim(title, 16)),
         "font_mode": font_mode,
+        "visual_theme": visual_theme,
         "palette": lines_cfg["palette"],
     }
     (stage_dir / "cover_data.js").write_text(
@@ -802,6 +1190,10 @@ def audit_animation_video(
 
     luma_ok = True
     luma_notes: List[str] = []
+    near_black_ok = near_black_ratio <= 0.25
+    if not near_black_ok:
+        luma_ok = False
+        luma_notes.append(f"近黑帧占比 {near_black_ratio:.1%} 过高（>25%）")
     if dark_style:
         if p99 < 130.0:
             luma_ok = False
@@ -814,6 +1206,7 @@ def audit_animation_video(
         if luma_mean > 32.0:
             luma_notes.append(f"整体均值 {luma_mean} 偏亮（暗底推荐 17–24）")
 
+    spikes_ok = len(spikes) == 0
     moving_ratio = round(float((act > 1.5).mean()), 3)
     sec_bins = [
         float(act[int(k * sfps) : int((k + 1) * sfps)].mean())
@@ -830,6 +1223,7 @@ def audit_animation_video(
         "duration_sec": round(dur, 3),
         "dead_zones": dead_zones,
         "single_frame_spikes": spikes[:12],
+        "single_frame_spike_count": len(spikes),
         "flash_frames": flashes[:10],
         "moving_ratio": moving_ratio,
         "activity_sparkline": sparkline,
@@ -841,7 +1235,7 @@ def audit_animation_video(
             "ok": luma_ok,
             "notes": luma_notes,
         },
-        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and luma_ok),
+        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and spikes_ok and luma_ok),
     }
 
 

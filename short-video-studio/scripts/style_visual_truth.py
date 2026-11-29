@@ -555,7 +555,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
             "mode": "s12_white_yellow_dual_top",
             "y": 162,
             "top_safe_y": 356,
-            "full_duration": True,
+            "full_duration": False,
             "fg_top": "#FFFFFF",
             "fg_bot": "#FFE135",
         },
@@ -1440,26 +1440,131 @@ def extract_top_bar_two_lines(
     director_plan: Optional[Dict[str, Any]] = None,
     fallback_hook: str = "核心实录",
 ) -> Tuple[str, str]:
-    """提取适合顶置双行大标的两行短标题（优先复用导演总谱 cover_copy，绝不拼乱码）。"""
+    """提取适合顶置双行大标的两行短标题（优先复用导演总谱 cover_copy；无总谱时从前 3 句非 CTA 语料按词界提炼，绝不机械拼接截词）。"""
     if isinstance(director_plan, dict):
         cc = director_plan.get("cover_copy") or {}
         l1 = str(cc.get("headline_top") or "").strip()
         l2 = str(cc.get("highlight_badge") or "").strip()
         if l1 and l2:
             return l1[:11], l2[:11]
-    texts = [
-        re.sub(r"[\s，。！？、,.!?\"“”‘’()（）]+", "", str(s.get("text") or ""))
-        for s in (sentences or [])[:6]
-        if str(s.get("text") or "").strip()
-    ]
-    joined = "".join(texts)
-    if len(joined) >= 10:
-        return joined[:8], joined[8:16]
-    clean = re.sub(r"[\s，。！？、,.!?]+", "", fallback_hook) or "深度实拍解析"
-    if len(clean) >= 7:
-        mid = len(clean) // 2
-        return clean[:mid], clean[mid:]
-    return clean, "一线真实复盘"
+
+    all_sents = [s for s in (sentences or []) if isinstance(s, dict) and str(s.get("text") or "").strip()]
+    _cta_re = re.compile(r"(?:点赞|关注|评论区|私信|转发|收藏|留言|点个赞|关注我)")
+    non_cta: List[Dict[str, Any]] = []
+    for idx, s in enumerate(all_sents):
+        emo = str(s.get("emotion_or_info") or "").strip().lower()
+        txt_s = str(s.get("text") or "").strip()
+        if emo in ("cta", "ending"):
+            continue
+        if len(all_sents) >= 4 and idx == len(all_sents) - 1:
+            continue
+        if _cta_re.search(txt_s) and len(all_sents) >= 2:
+            continue
+        non_cta.append(s)
+    pool_sents = (non_cta or all_sents)[:3]
+    if (
+        len(pool_sents) >= 2
+        and len(re.sub(r"[\s，。！？、,.!?]+", "", str(pool_sents[0].get("text") or ""))) <= 5
+        and re.match(r"^(?:我[系是]|大家好|哈喽)", str(pool_sents[0].get("text") or "").strip())
+    ):
+        pool_sents = pool_sents[1:]
+
+    _bad_tail_tb = set("的了呢吗吧啊呀么嘅啲喺在从跟比和与改是系係")
+    _lead_strip_re = re.compile(r"^(?:所以|但是|然后|就是|其实|我哋|我们|呢个|那个|这个|我系|我是|一个|还有|如果|不过|今天|现在|因为)")
+
+    def _clean_tb_phrase(raw_str: str, max_chars: int = 9) -> str:
+        s_clean = re.sub(r"[\s，。！？、,.!?\"“”‘’()（）]+", "", str(raw_str or ""))
+        s_clean = _lead_strip_re.sub("", s_clean)
+        while len(s_clean) > 2 and s_clean[0] in _PUNCH_BAD_HEAD:
+            s_clean = s_clean[1:]
+        if len(s_clean) > max_chars:
+            try:
+                import jieba  # type: ignore
+                jieba.setLogLevel(60)
+                toks = [t for t in jieba.lcut(s_clean) if t]
+                acc = ""
+                for tk in toks:
+                    if len(acc) + len(tk) <= max_chars:
+                        acc += tk
+                    else:
+                        break
+                if len(acc) >= 2:
+                    s_clean = acc
+                else:
+                    s_clean = s_clean[:max_chars]
+            except Exception:
+                s_clean = s_clean[:max_chars]
+        while len(s_clean) > 2 and s_clean[-1] in _bad_tail_tb and not s_clean.endswith("实事求是"):
+            s_clean = s_clean[:-1]
+        if len(s_clean) < 2 or s_clean in _PUNCH_STOP_WORDS or s_clean[-1] in _bad_tail_tb and not s_clean.endswith("实事求是"):
+            return ""
+        return s_clean
+
+    def _pick_from_sent(sent_obj: Dict[str, Any], max_chars: int = 9, avoid: str = "") -> str:
+        def _ok(cand: str) -> bool:
+            if not cand or len(cand) < 2 or len(cand) > max_chars:
+                return False
+            if avoid and (cand == avoid or cand in avoid or avoid in cand):
+                return False
+            return True
+
+        # 1) 优先从子句提取语义完整的主题短语（词界裁剪 <=9 字）
+        txt_raw = str(sent_obj.get("text") or "").strip()
+        for cl in re.split(r"[，。！？、；：,\.!?;:]+", txt_raw):
+            c = _clean_tb_phrase(cl, max_chars=max_chars)
+            if _ok(c) and len(c) >= 3:
+                return c
+        # 2) 其次消费 keywords / display_keywords
+        for field in ("display_keywords", "keywords"):
+            for kw in (sent_obj.get(field) or []):
+                c = _clean_tb_phrase(str(kw or ""), max_chars=max_chars)
+                if _ok(c):
+                    return c
+        # 3) 兜底词界冲击词
+        p = extract_sentence_punch(sent_obj, max_chars=min(6, max_chars), fallback="")
+        if _ok(p):
+            return p
+        return ""
+
+    l1 = ""
+    if pool_sents:
+        l1 = _pick_from_sent(pool_sents[0], max_chars=9)
+    if not l1:
+        l1 = _clean_tb_phrase(fallback_hook, max_chars=9) or "核心实拍拆解"
+
+    l2 = ""
+    # 优先从第 2~3 句中挑含数字或反转重点句作为第二行冲突/关键词
+    rest_sents = sorted(
+        pool_sents[1:],
+        key=lambda s: (
+            1 if re.search(r"\d|[两三四五六七八九十百千万]", str(s.get("text") or "")) else 0,
+            1 if str(s.get("emotion_or_info") or "") in ("twist", "hook", "proof") else 0,
+        ),
+        reverse=True,
+    )
+    for s_cand in rest_sents:
+        l2 = _pick_from_sent(s_cand, max_chars=9, avoid=l1)
+        if l2:
+            break
+    if not l2 and pool_sents:
+        # 尝试首句的第二关键词或后半子句
+        for cl in re.split(r"[，。！？、；：,\.!?;:]+", str(pool_sents[0].get("text") or ""))[1:]:
+            cand2 = _clean_tb_phrase(cl, max_chars=9)
+            if cand2 and cand2 != l1 and cand2 not in l1 and l1 not in cand2:
+                l2 = cand2
+                break
+        if not l2:
+            for field in ("display_keywords", "keywords"):
+                for kw in (pool_sents[0].get(field) or []):
+                    cand2 = _clean_tb_phrase(str(kw or ""), max_chars=9)
+                    if cand2 and cand2 != l1 and cand2 not in l1 and l1 not in cand2:
+                        l2 = cand2
+                        break
+                if l2:
+                    break
+    if not l2:
+        l2 = "关键冲突拆解" if ("核心" in l1) else "核心要点拆解"
+    return l1[:9], l2[:9]
 
 
 _PUNCH_STOP_WORDS = frozenset({

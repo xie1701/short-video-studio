@@ -1,35 +1,34 @@
 {
   "styles": {
     "style_01": {
-      "bgm_wav": "sound_vibe/bgm/style_01_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_01_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Food2",
-      "bgm_duration_sec": 109.667,
-      "bgm_med_vol_db": -5.5,
+      "bgm_name": "style_01_cc0_bright_pop",
+      "bgm_duration_sec": 64.9,
+      "bgm_med_vol_db": -11.0,
       "bgm_dual": true,
       "bgm_switch_sec": 2.833,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 120.0,
       "source_bgm_names": [
-        "喜剧幽默搞笑古风  eighteen",
-        "Food2"
+        "style_01_user_bgm"
       ],
-      "source_sfx_names": [
-        "一声响（敲锣）"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_01_transition.wav",
+        "accent": "sound_vibe/sfx/style_01_accent.wav",
+        "ui": "sound_vibe/sfx/style_01_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_01_transition.wav",
+        "sound_vibe/sfx/style_01_accent.wav",
+        "sound_vibe/sfx/style_01_ui.wav"
       ],
-      "sfx": {
-        "accent": "sound_vibe/sfx/style_01/misc_一声响（敲锣）.mp3",
-        "ui": "sound_vibe/sfx/style_01/misc_一声响（敲锣）.mp3",
-        "receipt": "sound_vibe/sfx/style_01/misc_一声响（敲锣）.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_01/misc_一声响（敲锣）.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_01",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 0.9,
       "sfx_min_gap_sec": 6.8,
       "sfx_gain_db": -10.0,
@@ -38,58 +37,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_01.json"
     },
     "style_02": {
-      "bgm_wav": "sound_vibe/bgm/style_02_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_02_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Sunrise",
-      "bgm_duration_sec": 31.224,
-      "bgm_med_vol_db": -7.3,
+      "bgm_name": "style_02_cc0_kinetic_groove",
+      "bgm_duration_sec": 21.28,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 90.0,
       "source_bgm_names": [
-        "Sunrise"
+        "style_02_user_bgm"
       ],
-      "source_sfx_names": [
-        "回忆-刷一下",
-        "打字（字幕专用）",
-        "叮~",
-        "纸张抖动声",
-        "气泡弹出",
-        "滴，提示音"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_02_transition.wav",
+        "accent": "sound_vibe/sfx/style_02_accent.wav",
+        "ui": "sound_vibe/sfx/style_02_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_02_transition.wav",
+        "sound_vibe/sfx/style_02_accent.wav",
+        "sound_vibe/sfx/style_02_ui.wav"
       ],
-      "sfx": {
-        "accent": "sound_vibe/sfx/style_02/misc_回忆-刷一下.mp3",
-        "ui": "sound_vibe/sfx/style_02/info_键盘空格声.mp3",
-        "receipt": "sound_vibe/sfx/style_02/misc_回忆-刷一下.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_02/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_02/misc_打字（字幕专用）.mp3",
-          "sound_vibe/sfx/style_02/misc_叮~.mp3",
-          "sound_vibe/sfx/style_02/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_02/misc_气泡弹出.mp3",
-          "sound_vibe/sfx/style_02/misc_滴，提示音.mp3",
-          "sound_vibe/sfx/style_02/misc_综艺开头-咚（空旷）.mp3",
-          "sound_vibe/sfx/style_02/misc_砰，拳击声.mp3",
-          "sound_vibe/sfx/style_02/misc_噗，短放屁声.mp3",
-          "sound_vibe/sfx/style_02/misc_综艺尴尬背景音.mp3",
-          "sound_vibe/sfx/style_02/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_02/misc_开门声.mp3",
-          "sound_vibe/sfx/style_02/misc_突然出现音效.mp3",
-          "sound_vibe/sfx/style_02/misc_综艺嘭字幕音效震撼出场.mp3",
-          "sound_vibe/sfx/style_02/misc_超市电子钱柜结账.mp3",
-          "sound_vibe/sfx/style_02/misc_综艺悬疑轻敲.mp3",
-          "sound_vibe/sfx/style_02/misc_叮3.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_02/info_键盘空格声.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_02",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 40.7,
       "sfx_min_gap_sec": 1.0,
       "sfx_gain_db": -9.0,
@@ -98,72 +73,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_02.json"
     },
     "style_03": {
-      "bgm_wav": "sound_vibe/bgm/style_03_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_03_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "IV (抖音原版) （剪辑版）",
-      "bgm_duration_sec": 176.823,
-      "bgm_med_vol_db": -9.1,
+      "bgm_name": "style_03_cc0_story_pulse",
+      "bgm_duration_sec": 59.78,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 110.0,
       "source_bgm_names": [
-        "IV (抖音原版) （剪辑版）"
+        "style_03_user_bgm"
       ],
-      "source_sfx_names": [
-        "一滴水滴声",
-        "叮，收银机提示音1",
-        "一声响铃",
-        "撞击光1",
-        "高音闪光 (3)",
-        "打字声"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_03_transition.wav",
+        "accent": "sound_vibe/sfx/style_03_accent.wav",
+        "ui": "sound_vibe/sfx/style_03_ui.wav",
+        "hook": "sound_vibe/sfx/style_03_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_03_transition.wav",
+        "sound_vibe/sfx/style_03_accent.wav",
+        "sound_vibe/sfx/style_03_ui.wav",
+        "sound_vibe/sfx/style_03_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_03/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_03/accent_发条旋钮转动齿轮.mp3",
-        "ui": "sound_vibe/sfx/style_03/misc_一滴水滴声.mp3",
-        "receipt": "sound_vibe/sfx/style_03/accent_发条旋钮转动齿轮.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_03/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_03/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_03/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_03/misc_高音闪光(3).mp3",
-          "sound_vibe/sfx/style_03/misc_打字声.mp3",
-          "sound_vibe/sfx/style_03/misc_玻璃碎了.mp3",
-          "sound_vibe/sfx/style_03/misc_综艺悬疑不对劲.mp3",
-          "sound_vibe/sfx/style_03/misc_综艺悬疑沙锤长.mp3",
-          "sound_vibe/sfx/style_03/misc_综艺影视紧张回响.mp3",
-          "sound_vibe/sfx/style_03/misc_空灵的水滴声.mp3",
-          "sound_vibe/sfx/style_03/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_03/misc_水滴回响声音效.mp3",
-          "sound_vibe/sfx/style_03/misc_亮一下.mp3",
-          "sound_vibe/sfx/style_03/misc_闪回.mp3",
-          "sound_vibe/sfx/style_03/misc_叮，提示音4.mp3",
-          "sound_vibe/sfx/style_03/misc_魔法音效.mp3",
-          "sound_vibe/sfx/style_03/misc_玻璃破碎声1.mp3",
-          "sound_vibe/sfx/style_03/misc_木鱼敲击回响音效.mp3",
-          "sound_vibe/sfx/style_03/misc_综艺沙锤.mp3",
-          "sound_vibe/sfx/style_03/misc_综艺悬疑轻敲.mp3",
-          "sound_vibe/sfx/style_03/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_03/misc_鼠标单击.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_03/hook_一声响铃.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_03/cut_呼2.mp3",
-          "sound_vibe/sfx/style_03/cut_whoosh-呼.mp3"
-        ],
-        "accent": [
-          "sound_vibe/sfx/style_03/accent_发条旋钮转动齿轮.mp3",
-          "sound_vibe/sfx/style_03/accent_发条转动.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_03",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 25.1,
       "sfx_min_gap_sec": 1.63,
       "sfx_gain_db": -10.0,
@@ -171,286 +110,35 @@
       "duck_depth_db": -10.0,
       "measured": "assets/sound_vibe/sfx_truth/style_03.json"
     },
-    "style_12": {
-      "bgm_wav": "sound_vibe/bgm/style_12_bgm.mp3",
-      "bgm_status": "source_extracted",
-      "bgm_is_silence_placeholder": false,
-      "bgm_name": "Abel Korzeniowski - Dance For Me Wallis.mp3",
-      "bgm_duration_sec": 190.695,
-      "bgm_med_vol_db": -9.6,
-      "bgm_dual": true,
-      "bgm_switch_sec": 13.3,
-      "bgm_license": "source_draft_local_only",
-      "bgm_disabled_reason": null,
-      "source_bgm_names": [
-        "Abel Korzeniowski - Dance For Me Wallis.mp3",
-        "Elegant"
-      ],
-      "source_sfx_names": [
-        "综艺 悬疑 轻敲",
-        "一滴水滴声",
-        "“呼”2",
-        "咚",
-        "综艺紧张噔噔",
-        "报纸报纸: 折叠或展开"
-      ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_12/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_12/hook_一声响铃.mp3",
-        "ui": "sound_vibe/sfx/style_12/info_键盘空格声.mp3",
-        "receipt": "sound_vibe/sfx/style_12/misc_综艺悬疑轻敲.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_12/misc_综艺悬疑轻敲.mp3",
-          "sound_vibe/sfx/style_12/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_12/misc_咚.mp3",
-          "sound_vibe/sfx/style_12/misc_综艺紧张噔噔.mp3",
-          "sound_vibe/sfx/style_12/misc_报纸报纸折叠或展开.mp3",
-          "sound_vibe/sfx/style_12/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_12/misc_综艺悬疑沙锤长.mp3",
-          "sound_vibe/sfx/style_12/misc_啵1.mp3",
-          "sound_vibe/sfx/style_12/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_12/misc_嘭！盖章音效素材.mp3",
-          "sound_vibe/sfx/style_12/misc_综艺咚.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_12/cut_呼2.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_12/hook_一声响铃.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_12/info_键盘空格声.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_12",
-      "sfx_status": "source_extracted",
-      "sfx_per_min_source": 36.5,
-      "sfx_min_gap_sec": 1.12,
-      "sfx_gain_db": -11.0,
-      "bgm_base_db": -11.0,
-      "duck_depth_db": -9.5,
-      "measured": "assets/sound_vibe/sfx_truth/style_12.json"
-    },
-    "style_06": {
-      "bgm_wav": "sound_vibe/bgm/style_06_bgm.mp3",
-      "bgm_status": "source_extracted",
-      "bgm_is_silence_placeholder": false,
-      "bgm_name": "美丽的神话 钢琴演奏",
-      "bgm_duration_sec": 223.422,
-      "bgm_med_vol_db": -6.0,
-      "bgm_dual": false,
-      "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
-      "bgm_disabled_reason": null,
-      "source_bgm_names": [
-        "美丽的神话 钢琴演奏"
-      ],
-      "source_sfx_names": [
-        "叮3",
-        "回忆-刷一下",
-        "纸张抖动声",
-        "啵，轻气泡音3",
-        "滴，提示音",
-        "气泡弹出"
-      ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_06/cut_星星闪耀转场声.mp3",
-        "accent": "sound_vibe/sfx/style_06/misc_叮3.mp3",
-        "ui": "sound_vibe/sfx/style_06/misc_叮3.mp3",
-        "receipt": "sound_vibe/sfx/style_06/misc_叮3.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_06/misc_叮3.mp3",
-          "sound_vibe/sfx/style_06/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_06/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_06/misc_啵，轻气泡音3.mp3",
-          "sound_vibe/sfx/style_06/misc_滴，提示音.mp3",
-          "sound_vibe/sfx/style_06/misc_气泡弹出.mp3",
-          "sound_vibe/sfx/style_06/misc_影视氛围发现咚.mp3",
-          "sound_vibe/sfx/style_06/misc_钱(money).mp3",
-          "sound_vibe/sfx/style_06/misc_哐，撞击轻响.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_06/cut_星星闪耀转场声.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_06",
-      "sfx_status": "source_extracted",
-      "sfx_per_min_source": 36.0,
-      "sfx_min_gap_sec": 1.13,
-      "sfx_gain_db": -13.5,
-      "bgm_base_db": -11.5,
-      "duck_depth_db": -11.0,
-      "measured": "assets/sound_vibe/sfx_truth/style_06.json"
-    },
-    "style_05": {
-      "bgm_wav": "sound_vibe/bgm/style_05_bgm.mp3",
-      "bgm_status": "source_extracted",
-      "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -11.0,
-      "bgm_dual": false,
-      "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
-      "bgm_disabled_reason": null,
-      "source_bgm_names": [
-        "Push Up（剪辑版）"
-      ],
-      "source_sfx_names": [
-        "青蛙呱叫音效",
-        "键盘空格声",
-        "Tom鼓",
-        "嗖",
-        "啵 综艺",
-        "waooe"
-      ],
-      "sfx": {
-        "accent": "sound_vibe/sfx/style_05/hook_一声亮铃清脆迷惑铃音铃铛.mp3",
-        "ui": "sound_vibe/sfx/style_05/info_键盘空格声.mp3",
-        "receipt": "sound_vibe/sfx/style_05/misc_青蛙呱叫音效.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_05/misc_青蛙呱叫音效.mp3",
-          "sound_vibe/sfx/style_05/misc_Tom鼓.mp3",
-          "sound_vibe/sfx/style_05/misc_嗖.mp3",
-          "sound_vibe/sfx/style_05/misc_啵综艺.mp3",
-          "sound_vibe/sfx/style_05/misc_waooe.mp3",
-          "sound_vibe/sfx/style_05/misc_魔法音效.mp3",
-          "sound_vibe/sfx/style_05/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_05/misc_叮叮.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_05/info_键盘空格声.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_05/hook_一声亮铃清脆迷惑铃音铃铛.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_05",
-      "sfx_status": "source_extracted",
-      "sfx_per_min_source": 26.7,
-      "sfx_min_gap_sec": 1.53,
-      "sfx_gain_db": -9.5,
-      "bgm_base_db": -11.0,
-      "duck_depth_db": -10.0,
-      "measured": "assets/sound_vibe/sfx_truth/style_05.json"
-    },
-    "style_15": {
-      "bgm_wav": "sound_vibe/bgm/style_15_bgm.mp3",
-      "bgm_status": "source_extracted",
-      "bgm_is_silence_placeholder": false,
-      "bgm_name": "Intro",
-      "bgm_duration_sec": 61.611,
-      "bgm_med_vol_db": -5.0,
-      "bgm_dual": true,
-      "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
-      "bgm_disabled_reason": null,
-      "source_bgm_names": [
-        "Intro",
-        "Sunrise"
-      ],
-      "source_sfx_names": [
-        "诡异的滴水声",
-        "回忆-刷一下",
-        "一滴水滴声",
-        "翻页",
-        "翻页",
-        "综艺紧张噔噔"
-      ],
-      "sfx": {
-        "accent": "sound_vibe/sfx/style_15/misc_诡异的滴水声.mp3",
-        "ui": "sound_vibe/sfx/style_15/info_翻页.mp3",
-        "receipt": "sound_vibe/sfx/style_15/misc_诡异的滴水声.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_15/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_15/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_15/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺紧张噔噔.mp3",
-          "sound_vibe/sfx/style_15/misc_打字声.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺开始系统音.mp3",
-          "sound_vibe/sfx/style_15/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺影视紧张回响.mp3",
-          "sound_vibe/sfx/style_15/misc_嘟咚，提示音1.mp3",
-          "sound_vibe/sfx/style_15/misc_硬币掉落.mp3",
-          "sound_vibe/sfx/style_15/misc_突然出现音效.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_15/misc_钱到账.mp3",
-          "sound_vibe/sfx/style_15/misc_格斗声~踢.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺嗖咻刷.mp3",
-          "sound_vibe/sfx/style_15/misc_啵1.mp3",
-          "sound_vibe/sfx/style_15/misc_秒钟嘀嗒.mp3",
-          "sound_vibe/sfx/style_15/misc_综艺拉扯.mp3",
-          "sound_vibe/sfx/style_15/misc_超市电子钱柜结账.mp3",
-          "sound_vibe/sfx/style_15/misc_拔刀游戏音效宝剑出鞘.mp3",
-          "sound_vibe/sfx/style_15/misc_哐，撞击轻响.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_15/info_翻页.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_15",
-      "sfx_status": "source_extracted",
-      "sfx_per_min_source": 64.8,
-      "sfx_min_gap_sec": 0.63,
-      "sfx_gain_db": -10.0,
-      "bgm_base_db": -11.5,
-      "duck_depth_db": -10.0,
-      "measured": "assets/sound_vibe/sfx_truth/style_15.json"
-    },
     "style_04": {
-      "bgm_wav": "sound_vibe/bgm/style_04_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_04_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Judgment Day.m4a",
-      "bgm_duration_sec": 194.653,
-      "bgm_med_vol_db": -8.0,
+      "bgm_name": "style_04_cc0_cream_epiano",
+      "bgm_duration_sec": 20.5,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 94.0,
       "source_bgm_names": [
-        "Judgment Day.m4a"
+        "style_04_user_bgm"
       ],
-      "source_sfx_names": [
-        "“呼”的转场音效",
-        "滴，提示音",
-        "回忆-刷一下",
-        "纸张抖动声",
-        "叮，提示音4",
-        "纸张抖动声"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_04_transition.wav",
+        "accent": "sound_vibe/sfx/style_04_accent.wav",
+        "ui": "sound_vibe/sfx/style_04_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_04_transition.wav",
+        "sound_vibe/sfx/style_04_accent.wav",
+        "sound_vibe/sfx/style_04_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_04/cut_呼的转场音效.mp3",
-        "accent": "sound_vibe/sfx/style_04/misc_滴，提示音.mp3",
-        "ui": "sound_vibe/sfx/style_04/misc_滴，提示音.mp3",
-        "receipt": "sound_vibe/sfx/style_04/misc_滴，提示音.mp3"
-      },
-      "sfx_roles": {
-        "cut": [
-          "sound_vibe/sfx/style_04/cut_呼的转场音效.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_04/misc_滴，提示音.mp3",
-          "sound_vibe/sfx/style_04/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_04/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_04/misc_叮，提示音4.mp3",
-          "sound_vibe/sfx/style_04/misc_哐，撞击轻响.mp3",
-          "sound_vibe/sfx/style_04/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_04/misc_综艺拉扯.mp3",
-          "sound_vibe/sfx/style_04/misc_综艺开头-咚（空旷）.mp3",
-          "sound_vibe/sfx/style_04/misc_打字声.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_04",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 40.0,
       "sfx_min_gap_sec": 1.02,
       "sfx_gain_db": -9.0,
@@ -458,60 +146,111 @@
       "duck_depth_db": -10.0,
       "measured": "assets/sound_vibe/sfx_truth/style_04.json"
     },
-    "style_07": {
-      "bgm_wav": "sound_vibe/bgm/style_07_bgm.mp3",
-      "bgm_status": "source_extracted",
+    "style_05": {
+      "bgm_wav": "sound_vibe/bgm/style_05_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -15.4,
+      "bgm_name": "style_05_cc0_paper_acoustic",
+      "bgm_duration_sec": 21.42,
+      "bgm_med_vol_db": -11.0,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 104.0,
       "source_bgm_names": [
-        "Push Up（剪辑版）"
+        "style_05_user_bgm"
       ],
-      "source_sfx_names": [
-        "“呼”2",
-        "一声响铃",
-        "“呼”2",
-        "“呼”2",
-        "“呼”的转场音效",
-        "综艺咚"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_05_transition.wav",
+        "accent": "sound_vibe/sfx/style_05_accent.wav",
+        "ui": "sound_vibe/sfx/style_05_ui.wav",
+        "hook": "sound_vibe/sfx/style_05_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_05_transition.wav",
+        "sound_vibe/sfx/style_05_accent.wav",
+        "sound_vibe/sfx/style_05_ui.wav",
+        "sound_vibe/sfx/style_05_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_07/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_07/accent_发条旋钮转动齿轮.mp3",
-        "ui": "sound_vibe/sfx/style_07/info_键盘空格声.mp3",
-        "receipt": "sound_vibe/sfx/style_07/accent_发条旋钮转动齿轮.mp3"
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
+      "sfx_per_min_source": 26.7,
+      "sfx_min_gap_sec": 1.53,
+      "sfx_gain_db": -9.5,
+      "bgm_base_db": -11.0,
+      "duck_depth_db": -10.0,
+      "measured": "assets/sound_vibe/sfx_truth/style_05.json"
+    },
+    "style_06": {
+      "bgm_wav": "sound_vibe/bgm/style_06_bgm.m4a",
+      "bgm_status": "cc0_bundled",
+      "bgm_is_silence_placeholder": false,
+      "bgm_name": "style_06_cc0_emotional_piano",
+      "bgm_duration_sec": 20.9,
+      "bgm_med_vol_db": -11.5,
+      "bgm_dual": false,
+      "bgm_switch_sec": null,
+      "bgm_license": "CC0-1.0",
+      "bgm_disabled_reason": null,
+      "bpm": 92.0,
+      "source_bgm_names": [
+        "style_06_user_bgm"
+      ],
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_06_transition.wav",
+        "accent": "sound_vibe/sfx/style_06_accent.wav",
+        "ui": "sound_vibe/sfx/style_06_ui.wav"
       },
-      "sfx_roles": {
-        "cut": [
-          "sound_vibe/sfx/style_07/cut_呼2.mp3",
-          "sound_vibe/sfx/style_07/cut_呼的转场音效.mp3",
-          "sound_vibe/sfx/style_07/cut_高音闪光转场.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_07/hook_一声响铃.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_07/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_07/misc_游戏点击音效.mp3",
-          "sound_vibe/sfx/style_07/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_07/misc_叮，提示音4.mp3",
-          "sound_vibe/sfx/style_07/misc_综艺影视紧张回响.mp3",
-          "sound_vibe/sfx/style_07/misc_叮叮.mp3"
-        ],
-        "accent": [
-          "sound_vibe/sfx/style_07/accent_发条旋钮转动齿轮.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_07/info_键盘空格声.mp3"
-        ]
+      "sfx_flat": [
+        "sound_vibe/sfx/style_06_transition.wav",
+        "sound_vibe/sfx/style_06_accent.wav",
+        "sound_vibe/sfx/style_06_ui.wav"
+      ],
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
+      "sfx_per_min_source": 36.0,
+      "sfx_min_gap_sec": 1.13,
+      "sfx_gain_db": -13.5,
+      "bgm_base_db": -11.5,
+      "duck_depth_db": -11.0,
+      "measured": "assets/sound_vibe/sfx_truth/style_06.json"
+    },
+    "style_07": {
+      "bgm_wav": "sound_vibe/bgm/style_07_bgm.m4a",
+      "bgm_status": "cc0_bundled",
+      "bgm_is_silence_placeholder": false,
+      "bgm_name": "style_07_cc0_bright_pluck",
+      "bgm_duration_sec": 17.2,
+      "bgm_med_vol_db": -11.5,
+      "bgm_dual": false,
+      "bgm_switch_sec": null,
+      "bgm_license": "CC0-1.0",
+      "bgm_disabled_reason": null,
+      "bpm": 112.0,
+      "source_bgm_names": [
+        "style_07_user_bgm"
+      ],
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_07_transition.wav",
+        "accent": "sound_vibe/sfx/style_07_accent.wav",
+        "ui": "sound_vibe/sfx/style_07_ui.wav",
+        "hook": "sound_vibe/sfx/style_07_hook.wav"
       },
-      "sfx_dir": "sound_vibe/sfx/style_07",
-      "sfx_status": "source_extracted",
+      "sfx_flat": [
+        "sound_vibe/sfx/style_07_transition.wav",
+        "sound_vibe/sfx/style_07_accent.wav",
+        "sound_vibe/sfx/style_07_ui.wav",
+        "sound_vibe/sfx/style_07_hook.wav"
+      ],
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 42.7,
       "sfx_min_gap_sec": 0.96,
       "sfx_gain_db": -9.0,
@@ -520,63 +259,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_07.json"
     },
     "style_08": {
-      "bgm_wav": "sound_vibe/bgm/style_08_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_08_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Void（Original ）",
-      "bgm_duration_sec": 213.211,
-      "bgm_med_vol_db": -10.0,
+      "bgm_name": "style_08_cc0_deep_expert",
+      "bgm_duration_sec": 21.9,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 88.0,
       "source_bgm_names": [
-        "Void（Original ）"
+        "style_08_user_bgm"
       ],
-      "source_sfx_names": [
-        "拔刀 游戏音效 宝剑出鞘",
-        "钱 到账",
-        "气泡弹出",
-        "诡异的滴水声",
-        "【情绪】弹簧长",
-        "综艺紧张噔噔"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_08_transition.wav",
+        "accent": "sound_vibe/sfx/style_08_accent.wav",
+        "ui": "sound_vibe/sfx/style_08_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_08_transition.wav",
+        "sound_vibe/sfx/style_08_accent.wav",
+        "sound_vibe/sfx/style_08_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_08/cut_高音闪光转场.mp3",
-        "accent": "sound_vibe/sfx/style_08/misc_拔刀游戏音效宝剑出鞘.mp3",
-        "ui": "sound_vibe/sfx/style_08/misc_拔刀游戏音效宝剑出鞘.mp3",
-        "receipt": "sound_vibe/sfx/style_08/misc_拔刀游戏音效宝剑出鞘.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_08/misc_拔刀游戏音效宝剑出鞘.mp3",
-          "sound_vibe/sfx/style_08/misc_钱到账.mp3",
-          "sound_vibe/sfx/style_08/misc_气泡弹出.mp3",
-          "sound_vibe/sfx/style_08/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_08/misc_【情绪】弹簧长.mp3",
-          "sound_vibe/sfx/style_08/misc_综艺紧张噔噔.mp3",
-          "sound_vibe/sfx/style_08/misc_啵，气泡音2.mp3",
-          "sound_vibe/sfx/style_08/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_08/misc_啵1.mp3",
-          "sound_vibe/sfx/style_08/misc_格斗声~踢.mp3",
-          "sound_vibe/sfx/style_08/misc_悬疑声.mp3",
-          "sound_vibe/sfx/style_08/misc_滴，提示音.mp3",
-          "sound_vibe/sfx/style_08/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_08/misc_综艺影视紧张回响.mp3",
-          "sound_vibe/sfx/style_08/misc_嗖，咻.mp3",
-          "sound_vibe/sfx/style_08/misc_打字声.mp3",
-          "sound_vibe/sfx/style_08/misc_哐，撞击轻响.mp3",
-          "sound_vibe/sfx/style_08/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_08/misc_综艺嗖咻刷.mp3",
-          "sound_vibe/sfx/style_08/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_08/misc_叮叮.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_08/cut_高音闪光转场.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_08",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 29.8,
       "sfx_min_gap_sec": 1.37,
       "sfx_gain_db": -9.0,
@@ -585,62 +295,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_08.json"
     },
     "style_09": {
-      "bgm_wav": "sound_vibe/bgm/style_09_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_09_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Abel Korzeniowski - Dance For Me Wallis.mp3",
-      "bgm_duration_sec": 190.695,
-      "bgm_med_vol_db": -9.7,
+      "bgm_name": "style_09_cc0_doc_pulse",
+      "bgm_duration_sec": 20.0,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 96.0,
       "source_bgm_names": [
-        "Abel Korzeniowski - Dance For Me Wallis.mp3"
+        "style_09_user_bgm"
       ],
-      "source_sfx_names": [
-        "一声金属咔哒声",
-        "撞击光1",
-        "“呼”2",
-        "综艺开头-咚（空旷）",
-        "综艺嘭字幕音效震撼出场",
-        "发条转动"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_09_transition.wav",
+        "accent": "sound_vibe/sfx/style_09_accent.wav",
+        "ui": "sound_vibe/sfx/style_09_ui.wav",
+        "hook": "sound_vibe/sfx/style_09_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_09_transition.wav",
+        "sound_vibe/sfx/style_09_accent.wav",
+        "sound_vibe/sfx/style_09_ui.wav",
+        "sound_vibe/sfx/style_09_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_09/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_09/accent_发条转动.mp3",
-        "ui": "sound_vibe/sfx/style_09/info_书本翻页声.mp3",
-        "receipt": "sound_vibe/sfx/style_09/accent_发条转动.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_09/misc_一声金属咔哒声.mp3",
-          "sound_vibe/sfx/style_09/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_09/misc_综艺开头-咚（空旷）.mp3",
-          "sound_vibe/sfx/style_09/misc_综艺嘭字幕音效震撼出场.mp3",
-          "sound_vibe/sfx/style_09/misc_钱(money).mp3",
-          "sound_vibe/sfx/style_09/misc_哐，撞击轻响.mp3",
-          "sound_vibe/sfx/style_09/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_09/misc_打字声.mp3",
-          "sound_vibe/sfx/style_09/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_09/misc_综艺悬疑沙锤长.mp3",
-          "sound_vibe/sfx/style_09/misc_叮，提示音4.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_09/cut_呼2.mp3"
-        ],
-        "accent": [
-          "sound_vibe/sfx/style_09/accent_发条转动.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_09/info_书本翻页声.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_09/hook_一声响铃.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_09",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 24.0,
       "sfx_min_gap_sec": 1.7,
       "sfx_gain_db": -9.0,
@@ -649,55 +333,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_09.json"
     },
     "style_10": {
-      "bgm_wav": "sound_vibe/bgm/style_10_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_10_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "20250604211833-15",
-      "bgm_duration_sec": 224.078,
-      "bgm_med_vol_db": -8.2,
+      "bgm_name": "style_10_cc0_tech_fast",
+      "bgm_duration_sec": 15.8,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 122.0,
       "source_bgm_names": [
-        "20250604211833-15"
+        "style_10_user_bgm"
       ],
-      "source_sfx_names": [
-        "综艺 悬疑 轻敲",
-        "综艺悬疑 沙锤长",
-        "Tom鼓",
-        "Q弹",
-        "撞击光1",
-        "旋风"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_10_transition.wav",
+        "accent": "sound_vibe/sfx/style_10_accent.wav",
+        "ui": "sound_vibe/sfx/style_10_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_10_transition.wav",
+        "sound_vibe/sfx/style_10_accent.wav",
+        "sound_vibe/sfx/style_10_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_10/cut_whoosh-呼.mp3",
-        "accent": "sound_vibe/sfx/style_10/misc_综艺悬疑轻敲.mp3",
-        "ui": "sound_vibe/sfx/style_10/misc_综艺悬疑轻敲.mp3",
-        "receipt": "sound_vibe/sfx/style_10/misc_综艺悬疑轻敲.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_10/misc_综艺悬疑轻敲.mp3",
-          "sound_vibe/sfx/style_10/misc_综艺悬疑沙锤长.mp3",
-          "sound_vibe/sfx/style_10/misc_Tom鼓.mp3",
-          "sound_vibe/sfx/style_10/misc_Q弹.mp3",
-          "sound_vibe/sfx/style_10/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_10/misc_旋风.mp3",
-          "sound_vibe/sfx/style_10/misc_综艺清脆敲声.mp3",
-          "sound_vibe/sfx/style_10/misc_综艺叮~~.mp3",
-          "sound_vibe/sfx/style_10/misc_枪拉栓.mp3",
-          "sound_vibe/sfx/style_10/misc_挤压玩具鸭.mp3",
-          "sound_vibe/sfx/style_10/misc_鼠标单击.mp3",
-          "sound_vibe/sfx/style_10/misc_闪回.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_10/cut_whoosh-呼.mp3",
-          "sound_vibe/sfx/style_10/cut_综艺咚咚两声鼓点转场音效.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_10",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 47.6,
       "sfx_min_gap_sec": 0.86,
       "sfx_gain_db": -9.0,
@@ -706,54 +369,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_10.json"
     },
     "style_11": {
-      "bgm_wav": "sound_vibe/bgm/style_11_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_11_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -6.3,
+      "bgm_name": "style_11_cc0_creator_lofi",
+      "bgm_duration_sec": 19.6,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": true,
       "bgm_switch_sec": 22.217,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 98.0,
       "source_bgm_names": [
-        "Push Up（剪辑版）",
-        "复合片段1"
+        "style_11_user_bgm"
       ],
-      "source_sfx_names": [
-        "“呼”2",
-        "一滴水滴声",
-        "“呼”2",
-        "嗖，咻",
-        "一声响铃",
-        "叮咚，提示音1"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_11_transition.wav",
+        "accent": "sound_vibe/sfx/style_11_accent.wav",
+        "ui": "sound_vibe/sfx/style_11_ui.wav",
+        "hook": "sound_vibe/sfx/style_11_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_11_transition.wav",
+        "sound_vibe/sfx/style_11_accent.wav",
+        "sound_vibe/sfx/style_11_ui.wav",
+        "sound_vibe/sfx/style_11_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_11/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_11/hook_一声响铃.mp3",
-        "ui": "sound_vibe/sfx/style_11/misc_一滴水滴声.mp3",
-        "receipt": "sound_vibe/sfx/style_11/misc_一滴水滴声.mp3"
-      },
-      "sfx_roles": {
-        "cut": [
-          "sound_vibe/sfx/style_11/cut_呼2.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_11/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_11/misc_嗖，咻.mp3",
-          "sound_vibe/sfx/style_11/misc_叮咚，提示音1.mp3",
-          "sound_vibe/sfx/style_11/misc_开门声.mp3",
-          "sound_vibe/sfx/style_11/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_11/misc_打字声.mp3",
-          "sound_vibe/sfx/style_11/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_11/misc_咚.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_11/hook_一声响铃.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_11",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 29.5,
       "sfx_min_gap_sec": 1.38,
       "sfx_gain_db": -9.0,
@@ -761,62 +406,75 @@
       "duck_depth_db": -10.0,
       "measured": "assets/sound_vibe/sfx_truth/style_11.json"
     },
-    "style_13": {
-      "bgm_wav": "sound_vibe/bgm/style_13_bgm.mp3",
-      "bgm_status": "source_extracted",
+    "style_12": {
+      "bgm_wav": "sound_vibe/bgm/style_12_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Abel Korzeniowski - Dance For Me Wallis.mp3",
-      "bgm_duration_sec": 190.695,
-      "bgm_med_vol_db": -10.4,
+      "bgm_name": "style_12_cc0_editorial_lofi",
+      "bgm_duration_sec": 49.48,
+      "bgm_med_vol_db": -11.0,
+      "bgm_dual": true,
+      "bgm_switch_sec": 13.3,
+      "bgm_license": "CC0-1.0",
+      "bgm_disabled_reason": null,
+      "bpm": 75.0,
+      "source_bgm_names": [
+        "style_12_user_bgm"
+      ],
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_12_transition.wav",
+        "accent": "sound_vibe/sfx/style_12_accent.wav",
+        "ui": "sound_vibe/sfx/style_12_ui.wav",
+        "hook": "sound_vibe/sfx/style_12_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_12_transition.wav",
+        "sound_vibe/sfx/style_12_accent.wav",
+        "sound_vibe/sfx/style_12_ui.wav",
+        "sound_vibe/sfx/style_12_hook.wav"
+      ],
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
+      "sfx_per_min_source": 36.5,
+      "sfx_min_gap_sec": 1.12,
+      "sfx_gain_db": -11.0,
+      "bgm_base_db": -11.0,
+      "duck_depth_db": -9.5,
+      "measured": "assets/sound_vibe/sfx_truth/style_12.json"
+    },
+    "style_13": {
+      "bgm_wav": "sound_vibe/bgm/style_13_bgm.m4a",
+      "bgm_status": "cc0_bundled",
+      "bgm_is_silence_placeholder": false,
+      "bgm_name": "style_13_cc0_cinema_piano",
+      "bgm_duration_sec": 23.5,
+      "bgm_med_vol_db": -11.0,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 82.0,
       "source_bgm_names": [
-        "Abel Korzeniowski - Dance For Me Wallis.mp3"
+        "style_13_user_bgm"
       ],
-      "source_sfx_names": [
-        "敲击碗 叮的一声",
-        "嗖一声转场",
-        "诡异的滴水声",
-        "枪拉栓",
-        "鼠标单击",
-        "发条转动"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_13_transition.wav",
+        "accent": "sound_vibe/sfx/style_13_accent.wav",
+        "ui": "sound_vibe/sfx/style_13_ui.wav",
+        "hook": "sound_vibe/sfx/style_13_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_13_transition.wav",
+        "sound_vibe/sfx/style_13_accent.wav",
+        "sound_vibe/sfx/style_13_ui.wav",
+        "sound_vibe/sfx/style_13_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_13/cut_嗖一声转场.mp3",
-        "accent": "sound_vibe/sfx/style_13/accent_发条转动.mp3",
-        "ui": "sound_vibe/sfx/style_13/misc_敲击碗叮的一声.mp3",
-        "receipt": "sound_vibe/sfx/style_13/accent_发条转动.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_13/misc_敲击碗叮的一声.mp3",
-          "sound_vibe/sfx/style_13/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_13/misc_枪拉栓.mp3",
-          "sound_vibe/sfx/style_13/misc_鼠标单击.mp3",
-          "sound_vibe/sfx/style_13/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_13/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_13/misc_小孩哭泣声.mp3",
-          "sound_vibe/sfx/style_13/misc_综艺拉扯.mp3",
-          "sound_vibe/sfx/style_13/misc_打字声.mp3",
-          "sound_vibe/sfx/style_13/misc_报纸报纸折叠或展开.mp3",
-          "sound_vibe/sfx/style_13/misc_叮叮.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_13/cut_嗖一声转场.mp3",
-          "sound_vibe/sfx/style_13/cut_呼的转场音效.mp3",
-          "sound_vibe/sfx/style_13/cut_呼2.mp3"
-        ],
-        "accent": [
-          "sound_vibe/sfx/style_13/accent_发条转动.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_13/hook_一声亮铃清脆迷惑铃音铃铛.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_13",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 33.8,
       "sfx_min_gap_sec": 1.21,
       "sfx_gain_db": -9.0,
@@ -825,50 +483,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_13.json"
     },
     "style_14": {
-      "bgm_wav": "sound_vibe/bgm/style_14_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_14_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Veil of Darkness - 黑暗之幕",
-      "bgm_duration_sec": 126.145,
-      "bgm_med_vol_db": -5.0,
+      "bgm_name": "style_14_cc0_spotlight_minimal",
+      "bgm_duration_sec": 21.4,
+      "bgm_med_vol_db": -11.0,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 90.0,
       "source_bgm_names": [
-        "Veil of Darkness - 黑暗之幕"
+        "style_14_user_bgm"
       ],
-      "source_sfx_names": [
-        "一滴水滴声",
-        "综艺悬疑 不对劲",
-        "综艺清脆敲声",
-        "“呼”的转场音效",
-        "拍照声2",
-        "叮咚，提示音2"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_14_transition.wav",
+        "accent": "sound_vibe/sfx/style_14_accent.wav",
+        "ui": "sound_vibe/sfx/style_14_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_14_transition.wav",
+        "sound_vibe/sfx/style_14_accent.wav",
+        "sound_vibe/sfx/style_14_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_14/cut_呼的转场音效.mp3",
-        "accent": "sound_vibe/sfx/style_14/misc_一滴水滴声.mp3",
-        "ui": "sound_vibe/sfx/style_14/misc_一滴水滴声.mp3",
-        "receipt": "sound_vibe/sfx/style_14/misc_一滴水滴声.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_14/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_14/misc_综艺悬疑不对劲.mp3",
-          "sound_vibe/sfx/style_14/misc_综艺清脆敲声.mp3",
-          "sound_vibe/sfx/style_14/misc_拍照声2.mp3",
-          "sound_vibe/sfx/style_14/misc_叮咚，提示音2.mp3",
-          "sound_vibe/sfx/style_14/misc_扫光音效4.mp3",
-          "sound_vibe/sfx/style_14/misc_鼠标单击.mp3",
-          "sound_vibe/sfx/style_14/misc_off.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_14/cut_呼的转场音效.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_14",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 28.7,
       "sfx_min_gap_sec": 1.42,
       "sfx_gain_db": -9.0,
@@ -876,55 +518,73 @@
       "duck_depth_db": -10.0,
       "measured": "assets/sound_vibe/sfx_truth/style_14.json"
     },
-    "style_16": {
-      "bgm_wav": "sound_vibe/bgm/style_16_bgm.mp3",
-      "bgm_status": "source_extracted",
+    "style_15": {
+      "bgm_wav": "sound_vibe/bgm/style_15_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Melody (Original Mix)",
-      "bgm_duration_sec": 227.424,
-      "bgm_med_vol_db": -9.6,
+      "bgm_name": "style_15_cc0_elastic_synth",
+      "bgm_duration_sec": 34.08,
+      "bgm_med_vol_db": -11.5,
+      "bgm_dual": true,
+      "bgm_switch_sec": 3.0,
+      "bgm_license": "CC0-1.0",
+      "bgm_disabled_reason": null,
+      "bpm": 120.0,
+      "source_bgm_names": [
+        "style_15_user_bgm"
+      ],
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_15_transition.wav",
+        "accent": "sound_vibe/sfx/style_15_accent.wav",
+        "ui": "sound_vibe/sfx/style_15_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_15_transition.wav",
+        "sound_vibe/sfx/style_15_accent.wav",
+        "sound_vibe/sfx/style_15_ui.wav"
+      ],
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
+      "sfx_per_min_source": 64.8,
+      "sfx_min_gap_sec": 0.63,
+      "sfx_gain_db": -10.0,
+      "bgm_base_db": -11.5,
+      "duck_depth_db": -10.0,
+      "measured": "assets/sound_vibe/sfx_truth/style_15.json"
+    },
+    "style_16": {
+      "bgm_wav": "sound_vibe/bgm/style_16_bgm.m4a",
+      "bgm_status": "cc0_bundled",
+      "bgm_is_silence_placeholder": false,
+      "bgm_name": "style_16_cc0_dark_split_pad",
+      "bgm_duration_sec": 22.4,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 86.0,
       "source_bgm_names": [
-        "Melody (Original Mix)"
+        "style_16_user_bgm"
       ],
-      "source_sfx_names": [
-        "一声响铃",
-        "雷元素-电光一闪",
-        "超市电子钱柜 结账",
-        "报纸报纸: 折叠或展开",
-        "打字声",
-        "“呼”2"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_16_transition.wav",
+        "accent": "sound_vibe/sfx/style_16_accent.wav",
+        "ui": "sound_vibe/sfx/style_16_ui.wav",
+        "hook": "sound_vibe/sfx/style_16_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_16_transition.wav",
+        "sound_vibe/sfx/style_16_accent.wav",
+        "sound_vibe/sfx/style_16_ui.wav",
+        "sound_vibe/sfx/style_16_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_16/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_16/hook_一声响铃.mp3",
-        "ui": "sound_vibe/sfx/style_16/misc_雷元素-电光一闪.mp3",
-        "receipt": "sound_vibe/sfx/style_16/misc_雷元素-电光一闪.mp3"
-      },
-      "sfx_roles": {
-        "hook": [
-          "sound_vibe/sfx/style_16/hook_一声响铃.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_16/misc_雷元素-电光一闪.mp3",
-          "sound_vibe/sfx/style_16/misc_超市电子钱柜结账.mp3",
-          "sound_vibe/sfx/style_16/misc_报纸报纸折叠或展开.mp3",
-          "sound_vibe/sfx/style_16/misc_打字声.mp3",
-          "sound_vibe/sfx/style_16/misc_敲锣声.mp3",
-          "sound_vibe/sfx/style_16/misc_旋风.mp3",
-          "sound_vibe/sfx/style_16/misc_金币到账叮咚声.mp3",
-          "sound_vibe/sfx/style_16/misc_扫光音效4.mp3",
-          "sound_vibe/sfx/style_16/misc_综艺影视紧张回响.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_16/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_16",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 27.5,
       "sfx_min_gap_sec": 1.48,
       "sfx_gain_db": -9.0,
@@ -933,54 +593,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_16.json"
     },
     "style_17": {
-      "bgm_wav": "sound_vibe/bgm/style_17_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_17_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Judgment Day.m4a",
-      "bgm_duration_sec": 194.653,
-      "bgm_med_vol_db": -12.1,
+      "bgm_name": "style_17_cc0_warm_funk",
+      "bgm_duration_sec": 16.3,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 118.0,
       "source_bgm_names": [
-        "Judgment Day.m4a"
+        "style_17_user_bgm"
       ],
-      "source_sfx_names": [
-        "诡异的滴水声",
-        "叮，收银机提示音1",
-        "纸张抖动声",
-        "综艺开头-咚（空旷）",
-        "撕开 拉扯开胶布的声音音效",
-        "综艺嘭字幕音效震撼出场"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_17_transition.wav",
+        "accent": "sound_vibe/sfx/style_17_accent.wav",
+        "ui": "sound_vibe/sfx/style_17_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_17_transition.wav",
+        "sound_vibe/sfx/style_17_accent.wav",
+        "sound_vibe/sfx/style_17_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_17/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_17/misc_诡异的滴水声.mp3",
-        "ui": "sound_vibe/sfx/style_17/misc_诡异的滴水声.mp3",
-        "receipt": "sound_vibe/sfx/style_17/misc_诡异的滴水声.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_17/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_17/misc_叮，收银机提示音1.mp3",
-          "sound_vibe/sfx/style_17/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_17/misc_综艺开头-咚（空旷）.mp3",
-          "sound_vibe/sfx/style_17/misc_撕开拉扯开胶布的声音音效.mp3",
-          "sound_vibe/sfx/style_17/misc_综艺嘭字幕音效震撼出场.mp3",
-          "sound_vibe/sfx/style_17/misc_叮3.mp3",
-          "sound_vibe/sfx/style_17/misc_打字声.mp3",
-          "sound_vibe/sfx/style_17/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_17/misc_嗖，咻.mp3",
-          "sound_vibe/sfx/style_17/misc_仙尘音效.mp3",
-          "sound_vibe/sfx/style_17/misc_叮叮.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_17/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_17",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 56.2,
       "sfx_min_gap_sec": 0.73,
       "sfx_gain_db": -9.0,
@@ -989,59 +629,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_17.json"
     },
     "style_18": {
-      "bgm_wav": "sound_vibe/bgm/style_18_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_18_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -12.4,
+      "bgm_name": "style_18_cc0_outdoor_guitar",
+      "bgm_duration_sec": 17.5,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 110.0,
       "source_bgm_names": [
-        "Push Up（剪辑版）"
+        "style_18_user_bgm"
       ],
-      "source_sfx_names": [
-        "发条旋钮转动齿轮",
-        "叮，提示音4",
-        "一声响铃",
-        "撞击光1",
-        "“呼”2",
-        "“呼”的转场音效"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_18_transition.wav",
+        "accent": "sound_vibe/sfx/style_18_accent.wav",
+        "ui": "sound_vibe/sfx/style_18_ui.wav",
+        "hook": "sound_vibe/sfx/style_18_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_18_transition.wav",
+        "sound_vibe/sfx/style_18_accent.wav",
+        "sound_vibe/sfx/style_18_ui.wav",
+        "sound_vibe/sfx/style_18_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_18/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_18/accent_发条旋钮转动齿轮.mp3",
-        "ui": "sound_vibe/sfx/style_18/misc_叮，提示音4.mp3",
-        "receipt": "sound_vibe/sfx/style_18/accent_发条旋钮转动齿轮.mp3"
-      },
-      "sfx_roles": {
-        "accent": [
-          "sound_vibe/sfx/style_18/accent_发条旋钮转动齿轮.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_18/misc_叮，提示音4.mp3",
-          "sound_vibe/sfx/style_18/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_18/misc_打字声.mp3",
-          "sound_vibe/sfx/style_18/misc_综艺悬疑不对劲.mp3",
-          "sound_vibe/sfx/style_18/misc_单反相机快速拍照快门声音音效.mp3",
-          "sound_vibe/sfx/style_18/misc_滴，提示音.mp3",
-          "sound_vibe/sfx/style_18/misc_报纸报纸折叠或展开.mp3",
-          "sound_vibe/sfx/style_18/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_18/misc_综艺拉扯.mp3",
-          "sound_vibe/sfx/style_18/misc_叮叮.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_18/hook_一声响铃.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_18/cut_呼2.mp3",
-          "sound_vibe/sfx/style_18/cut_呼的转场音效.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_18",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 33.0,
       "sfx_min_gap_sec": 1.24,
       "sfx_gain_db": -9.0,
@@ -1050,61 +667,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_18.json"
     },
     "style_19": {
-      "bgm_wav": "sound_vibe/bgm/style_19_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_19_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -14.6,
+      "bgm_name": "style_19_cc0_news_precision",
+      "bgm_duration_sec": 18.9,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 102.0,
       "source_bgm_names": [
-        "Push Up（剪辑版）"
+        "style_19_user_bgm"
       ],
-      "source_sfx_names": [
-        "一声响铃",
-        "撞击光1",
-        "单反相机快速拍照快门声音音效",
-        "发条转动",
-        "突然敲的木质铃铛响一下，诡异气氛用",
-        "综艺咚"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_19_transition.wav",
+        "accent": "sound_vibe/sfx/style_19_accent.wav",
+        "ui": "sound_vibe/sfx/style_19_ui.wav",
+        "hook": "sound_vibe/sfx/style_19_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_19_transition.wav",
+        "sound_vibe/sfx/style_19_accent.wav",
+        "sound_vibe/sfx/style_19_ui.wav",
+        "sound_vibe/sfx/style_19_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_19/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_19/accent_发条转动.mp3",
-        "ui": "sound_vibe/sfx/style_19/info_键盘空格声.mp3",
-        "receipt": "sound_vibe/sfx/style_19/accent_发条转动.mp3"
-      },
-      "sfx_roles": {
-        "hook": [
-          "sound_vibe/sfx/style_19/hook_一声响铃.mp3",
-          "sound_vibe/sfx/style_19/hook_突然敲的木质铃铛响一下，诡异气氛用.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_19/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_19/misc_单反相机快速拍照快门声音音效.mp3",
-          "sound_vibe/sfx/style_19/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_19/misc_咚，晕倒效果音.mp3",
-          "sound_vibe/sfx/style_19/misc_综艺嘭字幕音效震撼出场.mp3",
-          "sound_vibe/sfx/style_19/misc_综艺沙锤.mp3",
-          "sound_vibe/sfx/style_19/misc_刀刺进身体的.mp3",
-          "sound_vibe/sfx/style_19/misc_叮叮.mp3"
-        ],
-        "accent": [
-          "sound_vibe/sfx/style_19/accent_发条转动.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_19/info_键盘空格声.mp3",
-          "sound_vibe/sfx/style_19/info_键盘打字长音效2.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_19/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_19",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 22.0,
       "sfx_min_gap_sec": 1.85,
       "sfx_gain_db": -9.0,
@@ -1113,63 +705,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_19.json"
     },
     "style_20": {
-      "bgm_wav": "sound_vibe/bgm/style_20_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_20_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "千山",
-      "bgm_duration_sec": 118.518,
-      "bgm_med_vol_db": -5.0,
+      "bgm_name": "style_20_cc0_pentatonic_warm",
+      "bgm_duration_sec": 22.9,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": true,
       "bgm_switch_sec": 13.9,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 84.0,
       "source_bgm_names": [
-        "SoCold臭味相投(DJ版)",
-        "Movie-style piano and attack peen(942566)",
-        "千山"
+        "style_20_user_bgm"
       ],
-      "source_sfx_names": [
-        "一滴水滴声",
-        "诡异的滴水声",
-        "啵1",
-        "超市电子钱柜 结账",
-        "回忆-刷一下",
-        "综艺 悬疑 轻敲"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_20_transition.wav",
+        "accent": "sound_vibe/sfx/style_20_accent.wav",
+        "ui": "sound_vibe/sfx/style_20_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_20_transition.wav",
+        "sound_vibe/sfx/style_20_accent.wav",
+        "sound_vibe/sfx/style_20_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_20/cut_呼的转场音效.mp3",
-        "accent": "sound_vibe/sfx/style_20/misc_一滴水滴声.mp3",
-        "ui": "sound_vibe/sfx/style_20/misc_一滴水滴声.mp3",
-        "receipt": "sound_vibe/sfx/style_20/misc_一滴水滴声.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_20/misc_一滴水滴声.mp3",
-          "sound_vibe/sfx/style_20/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_20/misc_啵1.mp3",
-          "sound_vibe/sfx/style_20/misc_超市电子钱柜结账.mp3",
-          "sound_vibe/sfx/style_20/misc_回忆-刷一下.mp3",
-          "sound_vibe/sfx/style_20/misc_综艺悬疑轻敲.mp3",
-          "sound_vibe/sfx/style_20/misc_高音闪光(3).mp3",
-          "sound_vibe/sfx/style_20/misc_咔嚓，拍照声1.mp3",
-          "sound_vibe/sfx/style_20/misc_嘟咚，提示音1.mp3",
-          "sound_vibe/sfx/style_20/misc_气泡弹出.mp3",
-          "sound_vibe/sfx/style_20/misc_综艺嗖咻刷.mp3",
-          "sound_vibe/sfx/style_20/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_20/misc_大明王朝悬疑.mp3",
-          "sound_vibe/sfx/style_20/misc_打字声.mp3",
-          "sound_vibe/sfx/style_20/misc_仙尘音效.mp3",
-          "sound_vibe/sfx/style_20/misc_钱(money).mp3",
-          "sound_vibe/sfx/style_20/misc_悬疑声.mp3",
-          "sound_vibe/sfx/style_20/misc_综艺开头-咚（空旷）.mp3",
-          "sound_vibe/sfx/style_20/misc_突然出现音效.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_20/cut_呼的转场音效.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_20",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 46.9,
       "sfx_min_gap_sec": 0.87,
       "sfx_gain_db": -9.0,
@@ -1178,55 +741,36 @@
       "measured": "assets/sound_vibe/sfx_truth/style_20.json"
     },
     "style_21": {
-      "bgm_wav": "sound_vibe/bgm/style_21_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_21_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "It is All in Your Imagination",
-      "bgm_duration_sec": 141.6,
-      "bgm_med_vol_db": -5.0,
+      "bgm_name": "style_21_cc0_craft_rhythm",
+      "bgm_duration_sec": 16.6,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": true,
       "bgm_switch_sec": 1.733,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 116.0,
       "source_bgm_names": [
-        "It is All in Your Imagination",
-        "复合片段5"
+        "style_21_user_bgm"
       ],
-      "source_sfx_names": [
-        "风铃声",
-        "“呼”的转场音效",
-        "哇呜",
-        "“呼”2",
-        "快速翻页声",
-        "风铃声"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_21_transition.wav",
+        "accent": "sound_vibe/sfx/style_21_accent.wav",
+        "ui": "sound_vibe/sfx/style_21_ui.wav",
+        "hook": "sound_vibe/sfx/style_21_hook.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_21_transition.wav",
+        "sound_vibe/sfx/style_21_accent.wav",
+        "sound_vibe/sfx/style_21_ui.wav",
+        "sound_vibe/sfx/style_21_hook.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_21/cut_呼的转场音效.mp3",
-        "accent": "sound_vibe/sfx/style_21/accent_风铃声.mp3",
-        "ui": "sound_vibe/sfx/style_21/info_快速翻页声.mp3",
-        "receipt": "sound_vibe/sfx/style_21/accent_风铃声.mp3"
-      },
-      "sfx_roles": {
-        "accent": [
-          "sound_vibe/sfx/style_21/accent_风铃声.mp3",
-          "sound_vibe/sfx/style_21/accent_哇呜.mp3",
-          "sound_vibe/sfx/style_21/accent_发条转动.mp3",
-          "sound_vibe/sfx/style_21/accent_开瓶塞.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_21/cut_呼的转场音效.mp3",
-          "sound_vibe/sfx/style_21/cut_呼2.mp3"
-        ],
-        "info": [
-          "sound_vibe/sfx/style_21/info_快速翻页声.mp3",
-          "sound_vibe/sfx/style_21/info_键盘空格声.mp3"
-        ],
-        "hook": [
-          "sound_vibe/sfx/style_21/hook_一声响铃.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_21",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 46.1,
       "sfx_min_gap_sec": 0.89,
       "sfx_gain_db": -9.0,
@@ -1235,54 +779,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_21.json"
     },
     "style_22": {
-      "bgm_wav": "sound_vibe/bgm/style_22_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_22_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Push Up（剪辑版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -11.1,
+      "bgm_name": "style_22_cc0_marimba_clean",
+      "bgm_duration_sec": 17.8,
+      "bgm_med_vol_db": -11.5,
       "bgm_dual": false,
       "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 108.0,
       "source_bgm_names": [
-        "Push Up（剪辑版）"
+        "style_22_user_bgm"
       ],
-      "source_sfx_names": [
-        "风铃声",
-        "撞击光1",
-        "综艺咚",
-        "打字声",
-        "发条转动",
-        "“呼”2"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_22_transition.wav",
+        "accent": "sound_vibe/sfx/style_22_accent.wav",
+        "ui": "sound_vibe/sfx/style_22_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_22_transition.wav",
+        "sound_vibe/sfx/style_22_accent.wav",
+        "sound_vibe/sfx/style_22_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_22/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_22/accent_风铃声.mp3",
-        "ui": "sound_vibe/sfx/style_22/misc_撞击光1.mp3",
-        "receipt": "sound_vibe/sfx/style_22/accent_风铃声.mp3"
-      },
-      "sfx_roles": {
-        "accent": [
-          "sound_vibe/sfx/style_22/accent_风铃声.mp3",
-          "sound_vibe/sfx/style_22/accent_发条转动.mp3"
-        ],
-        "misc": [
-          "sound_vibe/sfx/style_22/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_22/misc_综艺咚.mp3",
-          "sound_vibe/sfx/style_22/misc_打字声.mp3",
-          "sound_vibe/sfx/style_22/misc_扫光.mp3",
-          "sound_vibe/sfx/style_22/misc_啵1.mp3",
-          "sound_vibe/sfx/style_22/misc_敲击碗叮的一声.mp3",
-          "sound_vibe/sfx/style_22/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_22/misc_叮叮.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_22/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_22",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 33.2,
       "sfx_min_gap_sec": 1.23,
       "sfx_gain_db": -9.0,
@@ -1291,46 +815,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_22.json"
     },
     "style_23": {
-      "bgm_wav": "sound_vibe/bgm/style_23_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_23_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "柔和的光（柚仔版）",
-      "bgm_duration_sec": 60.0,
-      "bgm_med_vol_db": -17.5,
-      "bgm_dual": false,
-      "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_name": "style_23_cc0_brand_doc_piano",
+      "bgm_duration_sec": 24.7,
+      "bgm_med_vol_db": -11.5,
+      "bgm_dual": true,
+      "bgm_switch_sec": 3.0,
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 78.0,
       "source_bgm_names": [
-        "柔和的光（柚仔版）"
+        "style_23_user_bgm"
       ],
-      "source_sfx_names": [
-        "气泡弹出",
-        "纸张抖动声",
-        "“呼”2",
-        "“呼”2",
-        "“呼”2",
-        "纸张抖动声"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_23_transition.wav",
+        "accent": "sound_vibe/sfx/style_23_accent.wav",
+        "ui": "sound_vibe/sfx/style_23_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_23_transition.wav",
+        "sound_vibe/sfx/style_23_accent.wav",
+        "sound_vibe/sfx/style_23_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_23/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_23/misc_气泡弹出.mp3",
-        "ui": "sound_vibe/sfx/style_23/misc_气泡弹出.mp3",
-        "receipt": "sound_vibe/sfx/style_23/misc_气泡弹出.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_23/misc_气泡弹出.mp3",
-          "sound_vibe/sfx/style_23/misc_纸张抖动声.mp3",
-          "sound_vibe/sfx/style_23/misc_报纸报纸折叠或展开.mp3",
-          "sound_vibe/sfx/style_23/misc_叮，提示音4.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_23/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_23",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 17.2,
       "sfx_min_gap_sec": 2.37,
       "sfx_gain_db": -9.0,
@@ -1339,55 +851,34 @@
       "measured": "assets/sound_vibe/sfx_truth/style_23.json"
     },
     "style_24": {
-      "bgm_wav": "sound_vibe/bgm/style_24_bgm.mp3",
-      "bgm_status": "source_extracted",
+      "bgm_wav": "sound_vibe/bgm/style_24_bgm.m4a",
+      "bgm_status": "cc0_bundled",
       "bgm_is_silence_placeholder": false,
-      "bgm_name": "Dark_Model_-_Judgment_Day.mp3",
-      "bgm_duration_sec": 195.641,
-      "bgm_med_vol_db": -13.3,
-      "bgm_dual": false,
-      "bgm_switch_sec": null,
-      "bgm_license": "source_draft_local_only",
+      "bgm_name": "style_24_cc0_high_impact_beat",
+      "bgm_duration_sec": 15.5,
+      "bgm_med_vol_db": -11.5,
+      "bgm_dual": true,
+      "bgm_switch_sec": 3.0,
+      "bgm_license": "CC0-1.0",
       "bgm_disabled_reason": null,
+      "bpm": 124.0,
       "source_bgm_names": [
-        "Dark_Model_-_Judgment_Day.mp3"
+        "style_24_user_bgm"
       ],
-      "source_sfx_names": [
-        "影视 咚",
-        "空灵的水滴声",
-        "单反相机快速拍照快门声音音效",
-        "相机快门声",
-        "综艺清脆敲声",
-        "嗖，咻"
+      "sfx": {},
+      "sfx_roles": {},
+      "cc0_sfx": {
+        "transition": "sound_vibe/sfx/style_24_transition.wav",
+        "accent": "sound_vibe/sfx/style_24_accent.wav",
+        "ui": "sound_vibe/sfx/style_24_ui.wav"
+      },
+      "sfx_flat": [
+        "sound_vibe/sfx/style_24_transition.wav",
+        "sound_vibe/sfx/style_24_accent.wav",
+        "sound_vibe/sfx/style_24_ui.wav"
       ],
-      "sfx": {
-        "transition": "sound_vibe/sfx/style_24/cut_呼2.mp3",
-        "accent": "sound_vibe/sfx/style_24/misc_影视咚.mp3",
-        "ui": "sound_vibe/sfx/style_24/misc_影视咚.mp3",
-        "receipt": "sound_vibe/sfx/style_24/misc_影视咚.mp3"
-      },
-      "sfx_roles": {
-        "misc": [
-          "sound_vibe/sfx/style_24/misc_影视咚.mp3",
-          "sound_vibe/sfx/style_24/misc_空灵的水滴声.mp3",
-          "sound_vibe/sfx/style_24/misc_单反相机快速拍照快门声音音效.mp3",
-          "sound_vibe/sfx/style_24/misc_相机快门声.mp3",
-          "sound_vibe/sfx/style_24/misc_综艺清脆敲声.mp3",
-          "sound_vibe/sfx/style_24/misc_嗖，咻.mp3",
-          "sound_vibe/sfx/style_24/misc_鼠标单击.mp3",
-          "sound_vibe/sfx/style_24/misc_off.mp3",
-          "sound_vibe/sfx/style_24/misc_诡异的滴水声.mp3",
-          "sound_vibe/sfx/style_24/misc_扫光.mp3",
-          "sound_vibe/sfx/style_24/misc_撞击光1.mp3",
-          "sound_vibe/sfx/style_24/misc_综艺悬疑沙锤长.mp3",
-          "sound_vibe/sfx/style_24/misc_综艺咚.mp3"
-        ],
-        "cut": [
-          "sound_vibe/sfx/style_24/cut_呼2.mp3"
-        ]
-      },
-      "sfx_dir": "sound_vibe/sfx/style_24",
-      "sfx_status": "source_extracted",
+      "sfx_dir": "sound_vibe/sfx",
+      "sfx_status": "cc0_bundled",
       "sfx_per_min_source": 31.3,
       "sfx_min_gap_sec": 1.3,
       "sfx_gain_db": -9.0,
@@ -1404,12 +895,12 @@
     "arch_05_cinema_slow_space": "style_06",
     "arch_06_paper_stopmotion": "style_05"
   },
-  "version": "5.1.0",
+  "version": "6.0.0",
   "policy": {
-    "bgm": "每套风格只用从它自己源草稿里抽出的原曲（bgm/<style_id>_bgm.<ext>）；源草稿没有就标记 no_source_bgm 并静音，绝不回落到别的风格",
-    "sfx": "全部取自源草稿 materials/audio 里真实用过的音效（sfx_truth/<style>.json 为实测表），不再合成",
-    "min_gap": "由实测 sfx_per_min 反算，不再统一 48 次/分上限",
-    "license": "BGM 为剪映曲库原曲，仅限本机/本人项目使用（bgm_license=source_draft_local_only），不随包分发",
-    "dual_bgm": "step3_lock_audio 的双段引子写死了 style_06 的 BGM（跨风格），本仓已把 style_06_bgm.m4a 移出 sound_vibe/bgm（留档在 ~/cola/outputs/deprecated_bgm/），双段引子因此停用；实测切点记在 sfx_truth/<style>.json 的 bgm.switch_sec（style_21=1.733s，不是拍脑袋的 3.0s），待 step3 改成读每风格自己的引子曲后可恢复"
+    "bgm": "全部 24 套风格随仓自带合法 CC0 1.0 配乐（bgm/<style_id>_bgm.m4a + _bgm.json）；严禁跨风格借曲",
+    "sfx": "随仓平铺 CC0 1.0 物理材质音效（sfx/<style_id>_<role>.wav）；同时支持 local_assets/sound_vibe/sfx/<style_id>/ 与 user/<style_id>/ 覆盖",
+    "min_gap": "由实测 sfx_per_min 反算，密度与预算尊重各自风格真值",
+    "license": "随仓全部 24 套 BGM 与物理 SFX 均采用 CC0 1.0 公共领域免版税可商用授权（详见 references/assets-attribution.md）",
+    "dual_bgm": "step3_lock_audio 按本风格专属引子曲或 CC0 和声律动引子程序化生成，不再跨风格写死借曲；切点遵循 style_spectrum 与 sfx_truth/<style>.json"
   }
 }

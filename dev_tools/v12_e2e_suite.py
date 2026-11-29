@@ -300,6 +300,34 @@ def _write_wav_tone(path: Path, seconds: float = 2.0, sr: int = 16000) -> Path:
 # ---------------------------------------------------------------------------
 # G1 核心黑盒检测器：通用语义断句 & style_02 舞台
 # ---------------------------------------------------------------------------
+_SUBORD_CLAUSE_PREFIX_RE = re.compile(
+    r"^(?:因为|由于|既然|如果|假如|要是|倘若|只要|只有|除非|虽然|尽管|即使|即便|哪怕|就算|无论|不管|不但|不仅|而且|并且|不过|但是|但|可是|然而|所以|因此|于是|然后|接着|就|也|还|都|才)"
+)
+_COPULA_DIR_COMPLEMENT_RE = re.compile(
+    r"^.+?(?:出来|下来|起来|进去|出去|过来|过去|回来|上来|下去)$"
+)
+_COPULA_VO_VERB_RE = re.compile(
+    r"^(?:做|搞|开|卖|学|拍|剪|写|练|买|用|建|修|吃|喝|打|跑|试|住|玩|穿|唱|画)"
+)
+_VO_NON_OBJECT_HEADS = set("了咗着过的嘅呀啊呢吗吧得")
+
+
+def _is_valid_copula_de_sentence(stripped: str) -> bool:
+    if len(stripped) < 4 or stripped[-1] not in ("的", "嘅"):
+        return False
+    m = re.search(r"^(.*?)([是系係])(.+)[的嘅]$", stripped)
+    if not m:
+        return False
+    prefix, body = m.group(1).strip(), m.group(3).strip()
+    if not prefix or _SUBORD_CLAUSE_PREFIX_RE.match(prefix):
+        return False
+    if _COPULA_DIR_COMPLEMENT_RE.match(body):
+        return True
+    if len(body) >= 2 and _COPULA_VO_VERB_RE.match(body) and body[1] not in _VO_NON_OBJECT_HEADS:
+        return True
+    return False
+
+
 def detect_dangling_particles(
     chunks: Sequence[str],
     *,
@@ -316,6 +344,8 @@ def detect_dangling_particles(
         has_terminal_punct = len(s) > len(stripped) and any(p in s[len(stripped):] for p in "。！？!?")
         final_flag = bool(is_sentence_final[idx]) if is_sentence_final is not None else (idx == len(chunks) - 1)
         if last_ch in DANGLING_HARD_PARTICLES:
+            if final_flag and _is_valid_copula_de_sentence(stripped):
+                continue
             issues.append(f"trailing_particle({idx}): '{s}'")
         elif last_ch in DANGLING_ASPECT_PARTICLES and (
             not final_flag or (require_terminal_punct_on_final and not has_terminal_punct)
@@ -3110,7 +3140,9 @@ def _validate_single_project_artifacts(
         if not hf_p.is_file():
             errs.append("missing_09_gbro_cover_handoff.json")
         else:
-            cov_res = validate_gbro_handoff_and_covers(_read_json(hf_p), c34_p, cf_p)
+            hf = _read_json(hf_p)
+            req_fig2 = bool(hf.get("has_broll_content_refs")) or (hf.get("recommended_style_id") == "style-03")
+            cov_res = validate_gbro_handoff_and_covers(hf, c34_p, cf_p, require_nonempty_fig2=req_fig2)
             if not cov_res["ok"]:
                 errs.extend([f"cover:{e}" for e in cov_res["errors"][:3]])
 

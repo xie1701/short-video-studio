@@ -29,6 +29,7 @@ from common import (
     SUBTITLE_CENTER_X,
     SUBTITLE_SAFE_ZONE,
     SUBTITLE_SYMMETRIC_MAX_W,
+    build_subtitle_cache_payload,
     compute_segment_cache_key,
     ffprobe_media,
     find_bin,
@@ -44,6 +45,7 @@ from common import (
     place_bbox_in_zone,
     read_json,
     resolve_audio_stems,
+    resolve_render_subtitle_template,
     run_cmd,
     sec_to_frames,
     sha256_file,
@@ -133,17 +135,21 @@ def _prepare_static_overlay_layers(
     fps: int,
     total_frames: int,
 ) -> List[Dict[str, Any]]:
-    del edl
     overlays_dir.mkdir(parents=True, exist_ok=True)
     for stale in overlays_dir.glob("*.png"):
         stale.unlink(missing_ok=True)
 
     templates = load_subtitle_templates()
-    tpl_id = subs.get("template_id") or "style_01"
-    base_tpl = templates.get(tpl_id) or next(iter(templates.values()))
-    tpl = {**base_tpl, **subs["template_config"]} if isinstance(subs.get("template_config"), dict) else dict(base_tpl)
+    style_id = (
+        pkg.get("style_id")
+        or load_style_applied(pipeline_dir)
+        or (edl.get("style_id") if isinstance(edl, dict) else None)
+        or subs.get("template_id")
+        or "style_01"
+    )
+    exact_dur = frames_to_sec(total_frames, fps)
+    tpl = resolve_render_subtitle_template(subs, pkg, templates, style_id, exact_dur)
     font_path = subs.get("font_path") or find_commercial_font(tpl.get("font_candidates"))
-    style_id = pkg.get("style_id") or load_style_applied(pipeline_dir) or "style_01"
 
     layers: List[Dict[str, Any]] = []
 
@@ -187,14 +193,34 @@ def _prepare_static_overlay_layers(
         ef = min(total_frames, sec_to_frames(float(sub.get("end_sec", 0.0)), fps))
         if ef <= sf:
             continue
-        sub_cache_key = compute_segment_cache_key({
-            "text": sub.get("text"),
-            "words": sub.get("words"),
-            "tpl": tpl,
-            "font_path": font_path,
-        })
         pre_sub_png = work_tmp / f"sub_{idx - 1:03d}.png"
         pre_sub_flag = work_tmp / f"sub_{idx - 1:03d}.key"
+        pre_sub_meta = work_tmp / f"sub_{idx - 1:03d}.meta.json"
+        meta_shadow_boost = 1.0
+        meta_stroke_extra = 0
+        meta_bg_pill = False
+        if pre_sub_meta.is_file():
+            try:
+                meta_obj = read_json(pre_sub_meta)
+                if isinstance(meta_obj, dict):
+                    if meta_obj.get("shadow_boost") is not None:
+                        meta_shadow_boost = float(meta_obj["shadow_boost"])
+                    if meta_obj.get("stroke_extra") is not None:
+                        meta_stroke_extra = int(meta_obj["stroke_extra"])
+                    meta_bg_pill = bool(meta_obj.get("bg_pill_applied"))
+            except Exception:
+                pass
+        sub_cache_key = compute_segment_cache_key(
+            build_subtitle_cache_payload(
+                sub.get("text"),
+                sub.get("words"),
+                tpl,
+                font_path,
+                shadow_boost=meta_shadow_boost,
+                stroke_extra=meta_stroke_extra,
+                bg_pill_applied=meta_bg_pill,
+            )
+        )
         if (pre_sub_png.is_file() and pre_sub_flag.is_file()
                 and pre_sub_flag.read_text(encoding="utf-8").strip() == sub_cache_key):
             with Image.open(pre_sub_png) as im_s:
@@ -421,6 +447,8 @@ def build_fcpxml_tree(
     clip_media_map: Dict[str, Dict[str, Any]],
     audio_map: Dict[str, Dict[str, Any]],
     subs: Dict[str, Any],
+    pkg: Optional[Dict[str, Any]] = None,
+    exact_dur: Optional[float] = None,
 ) -> str:
     """构建全相对路径 FCPXML 1.10 XML 树（独立调色片段 + 按时间归属精准挂载子层 + 可编辑 <title> 字幕 + 3 轨音频）。"""
     edl = read_json(pipeline_dir / "04_edl.json")
@@ -602,7 +630,22 @@ def build_fcpxml_tree(
 
         # 追加可编辑字幕 <title> 备用轨（放在最高 lane，导入 NLE 后可直接双击微调文本）
         title_lane = max([int(l["lane"]) for l in overlay_layers] or [0]) + 1
-        tpl_cfg = subs.get("template_config") or {}
+        pkg_resolved = pkg if isinstance(pkg, dict) else (
+            read_json(pipeline_dir / "06_packaging.json")
+            if (pipeline_dir / "06_packaging.json").is_file()
+            else {}
+        )
+        resolved_dur = float(exact_dur) if exact_dur is not None else frames_to_sec(total_frames, fps)
+        style_id = (
+            pkg_resolved.get("style_id")
+            or load_style_applied(pipeline_dir)
+            or edl.get("style_id")
+            or subs.get("template_id")
+            or "style_01"
+        )
+        tpl_cfg = resolve_render_subtitle_template(
+            subs, pkg_resolved, load_subtitle_templates(), style_id, resolved_dur,
+        )
         font_stem = Path(str(subs.get("font_path") or "AlimamaShuHeiTi-Bold.otf")).stem
         _FCP_FONT_FAMILIES = {
             "AlimamaShuHeiTi-Bold": "Alimama ShuHeiTi",
@@ -706,7 +749,10 @@ def export_jianying_draft(pipeline_dir: Path, simulate_failure: bool = False) ->
             pipeline_dir, draft_dir, edl, color_plan, mix_metrics, audio_events, fps,
         )
 
-        fcpxml_text = build_fcpxml_tree(pipeline_dir, safe_name, overlay_layers, clip_media_map, audio_map, subs)
+        fcpxml_text = build_fcpxml_tree(
+            pipeline_dir, safe_name, overlay_layers, clip_media_map, audio_map, subs,
+            pkg=pkg, exact_dur=frames_to_sec(total_frames, fps),
+        )
         fcpxml_path = draft_dir / "timeline.fcpxml"
         fcpxml_path.write_text(fcpxml_text, encoding="utf-8")
 

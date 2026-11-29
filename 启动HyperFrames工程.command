@@ -16,6 +16,9 @@ if [ -d "${HOME}/.nvm/versions/node" ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -d "${SCRIPT_DIR}/short-video-studio/vendor/bin" ]; then
+  export PATH="${SCRIPT_DIR}/short-video-studio/vendor/bin:${PATH}"
+fi
 
 pause_on_exit() {
   echo ""
@@ -195,9 +198,9 @@ create_style_spectrum_project() {
   fi
 
   echo ""
-  echo "常用风格推荐：style_14 (门店实景默认) / style_11 (个人知识默认) / style_21 (85%门店特写) / style_24 (100%纯画面无出镜)"
-  read -r -p "请输入风格编号 [直接回车默认 style_14]: " style_id
-  style_id="${style_id:-style_14}"
+  echo "常用风格推荐：style_01 (门店实景默认) / style_11 (个人知识默认) / style_21 (85%门店特写) / style_24 (100%纯画面无出镜)"
+  read -r -p "请输入风格编号 [直接回车默认 style_01]: " style_id
+  style_id="${style_id:-style_01}"
 
   local default_dir="${SCRIPT_DIR}/hyperframes_${style_id}"
   read -r -p "新工程保存路径 [直接回车默认 ${default_dir}]: " target_dir

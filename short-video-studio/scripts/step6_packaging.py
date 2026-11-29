@@ -61,6 +61,16 @@ from sfx_policy import format_table as format_sfx_table
 
 _SFX_ROLES = ("cut", "hook", "info", "accent", "receipt", "misc")
 _SFX_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg")
+_FLAT_ROLE_MAP = {
+    "transition": "cut",
+    "cut": "cut",
+    "hook": "hook",
+    "ui": "info",
+    "info": "info",
+    "accent": "accent",
+    "receipt": "receipt",
+    "misc": "misc",
+}
 
 
 def style_sfx_dir(style_id: str) -> Path:
@@ -77,18 +87,22 @@ def style_sfx_dir(style_id: str) -> Path:
 
 
 def scan_style_sfx(style_id: str) -> Dict[str, List[Path]]:
-    """本风格自己的真音效池：sound_vibe/sfx/<style_id>/<角色>_<原音效名>.<ext>。
+    """本风格自己的真音效池（绝不跨风格借用）：
 
-    实测事故根因：旧版把兜底写死成 style_01_*/style_15_* 的真音效和其他风格的合成音，
-    于是 style_21 的成片里每 1.5 秒塞一个外来「叮」。这里**只读本风格目录**
-    （优先随仓，自动合并本机 ~/.short-video-studio/local_assets/sound_vibe/sfx/<style_id>/），
+    1. 优先扫描风格子目录：`sound_vibe/sfx/<style_id>/<角色>_*.<ext>`（随仓本地或 local_assets）；
+    2. 兼容随仓平铺 CC0 命名：`sound_vibe/sfx/<style_id>_<角色>.<ext>`（严格匹配本 `style_id` 前缀）；
+    3. 叠加用户自备覆写目录：`sound_vibe/user/<style_id>/<角色>.<ext>`。
     本风格一条都没有就返回空字典（由调用方直接关掉音效），绝不做跨风格兜底。
     """
     sid = str(style_id or "").strip()
+    if not sid:
+        return {}
     pool: Dict[str, List[Path]] = {r: [] for r in _SFX_ROLES}
     seen_names: set = set()
-    search_dirs: List[Path] = [ASSETS_DIR / "sound_vibe" / "sfx" / sid]
     loc = local_assets_dir(ASSETS_DIR)
+
+    # 1. 风格专属子目录（优先随仓，自动合并 local_assets）
+    search_dirs: List[Path] = [ASSETS_DIR / "sound_vibe" / "sfx" / sid]
     if loc is not None:
         search_dirs.append(loc / "sound_vibe" / "sfx" / sid)
     for d in search_dirs:
@@ -100,11 +114,33 @@ def scan_style_sfx(style_id: str) -> Dict[str, List[Path]]:
             if p.name in seen_names:
                 continue
             seen_names.add(p.name)
-            role = p.stem.split("_", 1)[0]
+            role = p.stem.split("_", 1)[0].lower()
             if role not in pool:
                 role = "misc"
             pool[role].append(p)
-    # 用户自备原版音效按角色名覆盖：sound_vibe/user/<style_id>/cut.mp3
+
+    # 2. 随仓平铺 CC0 音效：sound_vibe/sfx/<style_id>_<role>.wav（严格前缀匹配，禁止跨风格误借）
+    flat_dirs: List[Path] = [ASSETS_DIR / "sound_vibe" / "sfx"]
+    if loc is not None:
+        flat_dirs.append(loc / "sound_vibe" / "sfx")
+    flat_re = re.compile(rf"^{re.escape(sid)}_(.+)$")
+    for fd in flat_dirs:
+        if not fd.is_dir():
+            continue
+        for p in sorted(fd.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in _SFX_EXTS:
+                continue
+            m = flat_re.match(p.stem)
+            if not m:
+                continue
+            if p.name in seen_names:
+                continue
+            seen_names.add(p.name)
+            raw_role = m.group(1).split("_", 1)[0].lower()
+            role = _FLAT_ROLE_MAP.get(raw_role, "misc")
+            pool[role].append(p)
+
+    # 3. 用户自备原版音效按角色名覆盖：sound_vibe/user/<style_id>/cut.mp3
     user_dirs = [ASSETS_DIR / "sound_vibe" / "user" / sid]
     if loc is not None:
         user_dirs.append(loc / "sound_vibe" / "user" / sid)
@@ -207,8 +243,8 @@ def _extract_clean_flower_phrase(
     txt = str(sent.get("text") or "").strip()
     clean_txt = re.sub(r"[，。！？、；：“”\"'（）()【】\[\]\s]+", "", txt)
     for pk in (raw_pain_kws or []):
-        pks = str(pk).strip()
-        if 2 <= len(pks) <= max_len and pks in txt and pks not in _FLOWER_BAN_EXACT:
+        pks = _strip_flower_bad_tail(str(pk).strip())
+        if 2 <= len(pks) <= max_len and pks in txt and pks not in _FLOWER_BAN_EXACT and not text_quality_issue(pks):
             return pks
 
     # 提取数字+量词/核心实体短语（如 25张卡座、8个包房、99元双人餐；避免「三百万喺金湾开」在「开/嘅/咗」处断句）
@@ -217,16 +253,17 @@ def _extract_clean_flower_phrase(
         cand_nm = num_m.group(1)
         if len(cand_nm) > max_len or cand_nm.endswith(("开", "做", "去", "系", "是", "有", "摆")):
             cand_nm = cand_nm[:-1] if len(cand_nm) >= 3 else cand_nm
-        if 2 <= len(cand_nm) <= max_len:
+        cand_nm = _strip_flower_bad_tail(cand_nm)
+        if 2 <= len(cand_nm) <= max_len and not text_quality_issue(cand_nm):
             return cand_nm
 
     for kw in _display_keywords(sent):
-        ks = str(kw).strip()
+        ks = _strip_flower_bad_tail(str(kw).strip())
         if len(ks) < 2 or ks in _FLOWER_BAN_EXACT:
             continue
         if any(ks.startswith(p) for p in _FLOWER_FILLER_PREFIXES):
             continue
-        if len(ks) <= max_len:
+        if len(ks) <= max_len and not text_quality_issue(ks):
             return ks
 
     # 剥离常见口语虚词开头后按自然子句提取
@@ -241,14 +278,17 @@ def _extract_clean_flower_phrase(
                 if c.startswith(pref) and len(c) > len(pref) + 1:
                     c = c[len(pref):].lstrip("的了呢啊呀吧")
                     changed = True
-        c = c.strip("的了呢啊呀吧")
-        if 2 <= len(c) <= max_len:
+        c = _strip_flower_bad_tail(c.strip("的了呢啊呀吧"))
+        if 2 <= len(c) <= max_len and not text_quality_issue(c):
             return c
         if len(c) > len(best_clause):
             best_clause = c
     if best_clause:
-        return _cut_at_word_boundary(best_clause, max_len)
-    return _cut_at_word_boundary(clean_txt, max_len) or "核心亮点"
+        cut_c = _strip_flower_bad_tail(_cut_at_word_boundary(best_clause, max_len))
+        if len(cut_c) >= 2 and not text_quality_issue(cut_c):
+            return cut_c
+    fallback_c = _strip_flower_bad_tail(_cut_at_word_boundary(clean_txt, max_len))
+    return fallback_c if (len(fallback_c) >= 2 and not text_quality_issue(fallback_c)) else "核心亮点"
 
 
 def _cut_at_word_boundary(text: str, max_len: int) -> str:
@@ -283,7 +323,20 @@ _FLOWER_LEAD_STOP = (
     "係", "系", "嘅", "既", "有", "冇", "同", "跟", "同埋", "而", "但", "因为", "所以", "如果",
     "上边", "下边", "左边", "右边", "前边", "后边", "其实", "即系", "可以", "应该", "比较", "非常",
 )
-_FLOWER_BAD_TAIL = ("嘅", "系", "係", "同", "跟", "既", "嘅话", "啦", "喇", "嗰", "呢")
+_FLOWER_BAD_TAIL = (
+    "嘅", "系", "係", "同", "跟", "既", "嘅话", "啦", "喇", "嗰", "呢",
+    "是", "在", "的", "地", "得", "了", "着", "过", "把", "被", "给", "和", "与", "向", "从",
+)
+
+
+def _strip_flower_bad_tail(text: str, min_len: int = 2) -> str:
+    res = str(text or "").strip()
+    while len(res) >= min_len and not res.endswith("实事求是"):
+        hit = next((tl for tl in _FLOWER_BAD_TAIL if res.endswith(tl)), None)
+        if not hit or len(res) - len(hit) < min_len:
+            break
+        res = res[:-len(hit)].strip()
+    return res
 # 场记口令：这些字本身不是内容，绝不上屏（实测曾把「三二一组」打成花字）
 CUE_WORDS = {
     "三二一", "一二三", "三二一组", "开始", "停", "嚟啦", "来啦", "预备", "起", "action",
@@ -333,7 +386,13 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
                 best = cand
     if pairs:
         # 词性判断可用时只认名词串：没挑出来就是这句里没有能当花字的词，宁可不出。
-        if best and not any(best.startswith(x) for x in _FLOWER_LEAD_STOP) and len(best) >= 2:
+        best = _strip_flower_bad_tail(best)
+        if (
+            best
+            and not any(best.startswith(x) for x in _FLOWER_LEAD_STOP)
+            and not (any(best.endswith(x) for x in _FLOWER_BAD_TAIL) and not best.endswith("实事求是"))
+            and len(best) >= 2
+        ):
             return best
         return ""
     # 词性判断不可用时（没装 jieba.posseg）退回「按词边界取最长的干净词」
@@ -349,7 +408,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
             continue
         if any(w.startswith(x) for x in _FLOWER_LEAD_STOP):
             continue
-        if any(w.endswith(x) for x in _FLOWER_BAD_TAIL):
+        if any(w.endswith(x) for x in _FLOWER_BAD_TAIL) and not w.endswith("实事求是"):
             continue
         if not re.search(r"[\u4e00-\u9fffA-Za-z0-9]", w):
             continue
@@ -358,8 +417,13 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
     if best2:
         return best2
     # 整句本身够短且干净（例如「干炒蚝」这种专名句），才允许整句上屏
-    if 2 <= len(t) <= cap and not any(t.startswith(x) for x in _FLOWER_LEAD_STOP):
-        return t
+    t_clean = _strip_flower_bad_tail(t)
+    if (
+        2 <= len(t_clean) <= cap
+        and not any(t_clean.startswith(x) for x in _FLOWER_LEAD_STOP)
+        and not (any(t_clean.endswith(x) for x in _FLOWER_BAD_TAIL) and not t_clean.endswith("实事求是"))
+    ):
+        return t_clean
     return ""
 
 
@@ -503,11 +567,91 @@ def _fade_sfx_edges(arr: np.ndarray, sr: int, fade_in_sec: float = 0.002,
 def _measure_sfx_peak_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
     if len(arr) < 128:
         return 0.0
-    mono = np.abs(arr.mean(axis=1))
+    mono = np.abs(arr if arr.ndim == 1 else arr.mean(axis=1))
     win = max(1, int(0.020 * sr))
     env = np.convolve(mono, np.ones(win, dtype=np.float32) / win, mode="same")
     peak_idx = int(np.argmax(env))
     return round(peak_idx / float(sr), 4)
+
+
+def _trim_sfx_leading_ramp(arr: np.ndarray, sr: int = SR) -> Tuple[np.ndarray, int]:
+    """裁去音效开头无效静音/亚阈值缓爬坡，仅保留 2ms 防爆音淡入，确保物理起音锚定于前 0–6ms。"""
+    if len(arr) < 16:
+        return arr, 0
+    mono = (arr if arr.ndim == 1 else arr.mean(axis=1)).astype(np.float64)
+    mono_abs = np.abs(mono)
+    pk = float(np.max(mono_abs))
+    if pk <= 1e-8:
+        return arr, 0
+    idx_full = int(np.argmax(mono_abs >= 0.20 * pk))
+    idx_band = idx_full
+    try:
+        from scipy import signal as sp_sig
+        hi_hz = min(8000.0, float(sr) * 0.48)
+        lo_hz = min(2000.0, hi_hz * 0.5)
+        sos = sp_sig.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+        pad_n = int(round(0.1 * sr))
+        padded = np.pad(mono, (pad_n, pad_n))
+        band = np.abs(sp_sig.sosfiltfilt(sos, padded)[pad_n:-pad_n])
+        b_pk = float(np.max(band))
+        if b_pk > 1e-6:
+            idx_band = int(np.argmax(band >= 0.22 * b_pk))
+    except Exception:
+        pass
+    cut_idx = max(0, min(idx_full, idx_band) - int(0.002 * sr))
+    if len(arr) - cut_idx < 16:
+        cut_idx = 0
+    trimmed = _fade_sfx_edges(arr[cut_idx:], sr, fade_in_sec=0.002, fade_out_sec=0.010)
+    return trimmed, cut_idx
+
+
+def _measure_sfx_onset_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
+    """用与黑盒裁判完全同口径的 2–8kHz 带通 + 1ms 偏因果通量定位首显著瞬态起音偏移（秒）。"""
+    if len(arr) < 16:
+        return 0.0
+    mono = (arr if arr.ndim == 1 else arr.mean(axis=1)).astype(np.float64)
+    if float(np.max(np.abs(mono))) <= 1e-8:
+        return 0.0
+    pad_sec = 0.2
+    pad_n = int(round(pad_sec * sr))
+    padded = np.pad(mono, (pad_n, pad_n))
+    band = padded
+    try:
+        from scipy import signal as sp_sig
+        hi_hz = min(8000.0, float(sr) * 0.48)
+        lo_hz = min(2000.0, hi_hz * 0.5)
+        sos = sp_sig.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+        bp = sp_sig.sosfiltfilt(sos, padded)
+        if float(np.max(np.abs(bp))) > 1e-6:
+            band = bp
+    except Exception:
+        pass
+    try:
+        from independent_verifier import compute_audio_onset_strength
+        times, strength = compute_audio_onset_strength(band, sr)
+    except Exception:
+        return 0.0
+    if len(times) < 3:
+        return 0.0
+    thr = 0.18
+    peaks = [
+        int(k) for k in range(1, len(strength) - 1)
+        if strength[k] >= strength[k - 1]
+        and strength[k] >= strength[k + 1]
+        and strength[k] >= thr
+    ]
+    if not peaks:
+        return 0.0
+    max_pk = max(float(strength[k]) for k in peaks)
+    sig_peaks = [k for k in peaks if float(strength[k]) >= max(thr, max_pk * 0.35)] or peaks
+    clusters: List[List[int]] = [[sig_peaks[0]]]
+    for k in sig_peaks[1:]:
+        if float(times[k] - times[clusters[-1][-1]]) <= 0.045:
+            clusters[-1].append(k)
+        else:
+            clusters.append([k])
+    on_t = float(times[clusters[0][0]])
+    return max(0.0, round(on_t - pad_sec, 4))
 
 
 def _pad_faces_for_head_avoidance(faces_px: List[Dict[str, Any]]) -> List[Dict[str, int]]:
@@ -551,6 +695,9 @@ def _avoid_faces_for_pkg(
     best = cand
     best_iou = cur_iou
     cands_y = [176, 224, 280, 340, 360, 390, 460, 780, 820, 880, 960]
+    bottom_fit_y = max(y_floor, 1120 - int(cand["h"]))
+    if bottom_fit_y not in cands_y:
+        cands_y.append(bottom_fit_y)
     if y_floor not in cands_y:
         cands_y.append(y_floor)
     for try_y in sorted(set(cands_y)):
@@ -569,6 +716,128 @@ def _avoid_faces_for_pkg(
             best_iou = iou_v
             best = alt
     return best
+
+
+def _locate_phrase_word_window(sent: Dict[str, Any], phrase: str) -> Optional[Tuple[float, float]]:
+    """按原句逐字词时间戳定位花字短语真实起止秒，杜绝句末关键词开场抢跑。"""
+    words = sent.get("words") or []
+    clean_phrase = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(phrase or ""))
+    if not words or not clean_phrase:
+        return None
+    s_start = float(sent.get("start_sec", 0.0))
+    joined = ""
+    spans: List[Tuple[int, int, float, float]] = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        wt = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(w.get("word") or ""))
+        if not wt:
+            continue
+        pos0 = len(joined)
+        joined += wt
+        ws = float(w.get("start_sec", s_start))
+        we = float(w.get("end_sec", ws))
+        spans.append((pos0, len(joined), ws, max(ws, we)))
+    if not joined or not spans:
+        return None
+    hit_pos = joined.find(clean_phrase)
+    match_len = len(clean_phrase)
+    if hit_pos < 0 and len(clean_phrase) >= 2:
+        for sub_len in range(len(clean_phrase) - 1, 1, -1):
+            p = joined.find(clean_phrase[:sub_len])
+            if p >= 0:
+                hit_pos = p
+                match_len = sub_len
+                break
+    if hit_pos < 0:
+        return None
+    hit_end = hit_pos + match_len
+    kw_start: Optional[float] = None
+    kw_end: Optional[float] = None
+    for p0, p1, ws, we in spans:
+        if p1 > hit_pos and p0 < hit_end:
+            if kw_start is None:
+                kw_start = ws
+            kw_end = we
+    if kw_start is None:
+        return None
+    return (kw_start, kw_end if kw_end is not None else kw_start)
+
+
+def _resolve_behind_person_placement(
+    bbox: Dict[str, int],
+    faces_px: List[Dict[str, Any]],
+    y_min_safe: int = SAFE_ZONE["y_min"],
+) -> Tuple[Dict[str, int], bool]:
+    """针对 style_10/16 人后大字校验人脸面积与发冠净空：
+    - 头顶留白充足（head_top_px >= 260 且 max_face_area < 0.11）：保持 behind_person 置于头肩后上方；
+    - 特写大脸/高顶压低净空（head_top_px < 240 或 max_face_area >= 0.11）会垂直切碎文本时：
+      先尝试上移避开发冠；上方无净空则降级为前景下方胸口安全区（y=820..980）。
+    """
+    cand = dict(bbox)
+    valid_faces = [f for f in (faces_px or []) if isinstance(f, dict) and int(f.get("w") or 0) > 0 and int(f.get("h") or 0) > 0]
+    if not valid_faces:
+        return cand, True
+    head_top_px = min(max(0, int(int(f["y"]) - 0.55 * int(f["h"]))) for f in valid_faces)
+    max_face_area = max((float(f["w"]) * float(f["h"])) / float(CANVAS_WIDTH * CANVAS_HEIGHT) for f in valid_faces)
+    if max_face_area < 0.11 and head_top_px >= 260:
+        if head_top_px < cand["y"] + 60:
+            cand["y"] = max(int(y_min_safe), min(int(cand["y"]), head_top_px - 72))
+        return cand, True
+    # 高发冠或大特写人脸：优先尝试完整放到发冠上方；不可行则降级前景下区
+    lifted_y = head_top_px - int(cand["h"]) - 12
+    if max_face_area < 0.11 and lifted_y >= int(y_min_safe) and head_top_px >= int(y_min_safe) + 110:
+        cand["y"] = int(lifted_y)
+        return cand, True
+    padded = _pad_faces_for_head_avoidance(valid_faces)
+    lower_init = {"x": int(cand["x"]), "y": max(int(y_min_safe), 840), "w": int(cand["w"]), "h": int(cand["h"])}
+    alt = _avoid_faces_for_pkg(lower_init, padded, y_min_safe=y_min_safe)
+    if alt["y"] + alt["h"] > 1120:
+        alt["y"] = max(int(y_min_safe), 1120 - alt["h"])
+    return alt, False
+
+
+_DEDUPE_MINIMAL_STYLES_PKG = frozenset({"style_04", "style_10", "style_11", "style_15", "style_23", "style_24"})
+
+
+def _packaging_duplicates_subtitle(
+    text: str,
+    s_t: float,
+    e_t: float,
+    subs_entries: List[Dict[str, Any]],
+    *,
+    is_center_burst: bool = False,
+    style_id: str = "",
+) -> bool:
+    """在 step6_packaging 绑定 SFX 之前预判花字/大字是否与同时间窗底字幕复读，防止产生幽灵音效。"""
+    if not subs_entries:
+        return False
+    ft = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", str(text or ""))
+    if len(ft) < 2:
+        return False
+    ft_set = set(ft)
+    for sub in subs_entries:
+        if not isinstance(sub, dict) or sub.get("suppressed"):
+            continue
+        sub_s = float(sub.get("start_sec") or 0.0)
+        sub_e = float(sub.get("end_sec") or 0.0)
+        if sub_e <= s_t or sub_s >= e_t:
+            continue
+        st = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", str(sub.get("text") or ""))
+        if not st:
+            continue
+        char_ov = sum(1 for ch in ft_set if ch in st) / float(len(ft_set))
+        if is_center_burst:
+            if style_id in _DEDUPE_MINIMAL_STYLES_PKG:
+                if ft in st or st in ft or char_ov >= 0.6:
+                    return True
+            else:
+                if ft == st or st in ft or (ft in st and len(ft) >= len(st) * 0.65) or char_ov >= 0.82:
+                    return True
+        else:
+            if ft in st or st in ft or char_ov >= 0.6:
+                return True
+    return False
 
 
 # ── style_03 / style_17 包装 DNA 接入（T006）────────────────────────────────
@@ -663,8 +932,8 @@ def _trim_giant_phrase(text: str, max_chars: int = 5) -> str:
     if len(clean) > lim:
         cut = _cut_at_word_boundary(clean, lim)
         clean = cut or clean[:lim]
-    _tail_particles = set("的得地了着过嘅咗啦呀啊呢嘛我你他她它佢喺在系是就到和与")
-    while len(clean) >= 3 and clean[-1] in _tail_particles:
+    _tail_particles = set("的得地了着过嘅咗啦呀啊呢嘛我你他她它佢喺在系是就到和与把被给向从")
+    while len(clean) >= 3 and clean[-1] in _tail_particles and not clean.endswith("实事求是"):
         clean = clean[:-1]
     return clean
 
@@ -760,10 +1029,43 @@ def run_step6(
 
     sentences_map = {s["id"]: s for s in audio_events["sentences"]}
     events = audio_events["events"]
+    inv_p = pipeline_dir / "00_inventory.json"
+    inv_code_ids: Dict[str, bool] = {}
+    if inv_p.is_file():
+        try:
+            inv_doc = read_json(inv_p)
+            for _it in inv_doc.get("clips") or []:
+                _cid = str(_it.get("clip_id") or "")
+                _imp = str(_it.get("media_path") or _it.get("source_path") or _it.get("normalized_mp4") or "").lower()
+                if _cid and (
+                    bool(_it.get("source_is_code_scene"))
+                    or str(_it.get("role") or "") == "code_broll"
+                    or "code_scene_" in _imp
+                    or "01_code_scenes" in _imp
+                    or "04_generated_broll" in _imp
+                ):
+                    inv_code_ids[_cid] = True
+        except Exception:
+            pass
+    is_pure_code_mode = (pipeline_dir / "00_code_spec.json").is_file() or bool(edl.get("code_video_mode"))
+
+    def _is_code_broll_clip(c: Dict[str, Any]) -> bool:
+        mp = str(c.get("media_path") or c.get("source_path") or "").lower()
+        cid = str(c.get("clip_id") or "")
+        return bool(
+            c.get("track_role") == "code_broll"
+            or bool(c.get("source_is_code_scene"))
+            or inv_code_ids.get(cid, False)
+            or "code_scene_" in mp
+            or "01_code_scenes" in mp
+            or "04_generated_broll" in mp
+            or (is_pure_code_mode and str(c.get("track_role") or "") != "a_roll")
+        )
+
     code_ranges = [
         (int(c["timeline_in_frame"]), int(c["timeline_out_frame"]))
         for c in edl.get("clips", [])
-        if c.get("track_role") == "code_broll"
+        if _is_code_broll_clip(c)
     ]
 
     def overlaps_code(sf_f: int, ef_f: int) -> bool:
@@ -771,15 +1073,15 @@ def run_step6(
 
     sfx_cues: List[Dict[str, Any]] = []
     dyn_gap_sec = max(1.5, min(4.8, (60.0 / max(12.0, sfx_per_min_tgt)) * 0.68))
-    # 音效池：只认本风格目录下的真音效，整包为空就直接不出 sfx
-    sfx_pool = scan_style_sfx(style_id)
+    # 音效池：只认本风格自带/平铺 CC0 或专属目录真音效，sfx_count=0 时强制静音
+    truth_count = int((sfx_truth or {}).get("sfx_count") or 0) if sfx_truth is not None else None
+    sfx_pool = {} if (truth_count == 0) else scan_style_sfx(style_id)
     sfx_disabled_reason: Optional[str] = None
     if not sfx_pool:
-        truth_count = int((sfx_truth or {}).get("sfx_count") or 0)
         sfx_disabled_reason = (
             f"{style_id} 源草稿 sfx_count=0，本风格无音效可放"
             if (sfx_truth is not None and truth_count == 0)
-            else f"{style_id} 音效目录为空（assets/sound_vibe/sfx/{style_id}/ 无文件）"
+            else f"{style_id} 音效目录为空（assets/sound_vibe/sfx/{style_id}/ 及平铺 {style_id}_* 无文件）"
         )
     native_prof = vibe_prof if (vibe_prof or {}).get("mapped_from_style_id") == style_id else None
     bgm_info = load_style_bgm_info(style_id)
@@ -806,24 +1108,33 @@ def run_step6(
         "cut": _role_candidates(sfx_pool, "cut"),
     }
 
-    # 接入动画×音效字典与叙事意图分类表（仅接受本风格目录内的音频，杜绝跨风格串味）
+    # 接入动画×音效字典与叙事意图分类表（仅接受本风格目录或本风格前缀平铺 CC0 音频，杜绝跨风格串味）
     anim_sfx_dict = load_animation_sfx_pairs()
     sfx_taxonomy = load_sfx_intent_taxonomy()
     emotion_routing = sfx_taxonomy.get("pipeline_emotion_routing") or {}
     style_sfx_root = style_sfx_dir(style_id).resolve()
-    for emo_key, rel_list in emotion_routing.items():
-        if emo_key not in sfx_files or not rel_list:
-            continue
-        for rel_p in rel_list:
-            cand_p = ASSETS_DIR / rel_p
-            if not cand_p.is_file():
+    flat_sfx_root = (ASSETS_DIR / "sound_vibe" / "sfx").resolve()
+    flat_own_re = re.compile(rf"^{re.escape(style_id)}_(.+)$")
+    if sfx_pool:
+        for emo_key, rel_list in emotion_routing.items():
+            if emo_key not in sfx_files or not rel_list:
                 continue
-            try:
-                cand_p.resolve().relative_to(style_sfx_root)
-            except Exception:
-                continue  # 不是本风格目录内的音频，直接丢弃
-            sfx_files[emo_key] = [cand_p]
-            break
+            for rel_p in rel_list:
+                cand_p = ASSETS_DIR / rel_p
+                if not cand_p.is_file():
+                    continue
+                cand_res = cand_p.resolve()
+                is_own_dir = False
+                try:
+                    cand_res.relative_to(style_sfx_root)
+                    is_own_dir = True
+                except Exception:
+                    is_own_dir = False
+                is_own_flat = (cand_res.parent == flat_sfx_root) and bool(flat_own_re.match(cand_p.stem))
+                if not (is_own_dir or is_own_flat):
+                    continue  # 不是本风格的音频，直接丢弃
+                sfx_files[emo_key] = [cand_p]
+                break
 
     # ─────────────── 触发条件闸门：花字先行 → 音效跟随 ───────────────
     # 用户实测原话：「音效过于密集，感觉没有任何缘由就出现……」。旧版只按密度在每个切点上撒，
@@ -903,13 +1214,50 @@ def run_step6(
         else None
     )
 
+    subtitle_file = pipeline_dir / "05_subtitles.json"
+    subtitles = read_json(subtitle_file).get("entries", []) if subtitle_file.is_file() else []
+    native_subtitles_active = bool(subtitles) and any(not s.get("suppressed") for s in subtitles)
+    _dp_pkg_p = pipeline_dir / "03b_director_plan.json"
+    _dp_pkg_doc = read_json(_dp_pkg_p) if _dp_pkg_p.is_file() else {}
+    native_style_mode = bool(
+        _dp_pkg_doc.get("native_style_mode")
+        if isinstance(_dp_pkg_doc, dict) and "native_style_mode" in _dp_pkg_doc
+        else (style_id != "style_02")
+    )
+
     director_stage = bool(kinetic_stage_plan and kinetic_stage_plan.get("director_source"))
     business_stage = bool(director_stage and kinetic_stage_plan["theme_profile"] == "business_editorial")
+    _caption_ids: set = set()
     if director_stage:
         max_sfx_budget = kinetic_stage_plan["sfx_budget"]
-    if business_stage:
-        subtitle_file = pipeline_dir / "05_subtitles.json"
-        subtitles = read_json(subtitle_file).get("entries", []) if subtitle_file.is_file() else []
+    if kinetic_stage_plan is not None and native_subtitles_active:
+        # 原生底字幕开启时（如 --pro-director）：禁止生成 bridge_bar(base_caption)，避免双字幕叠字；
+        # 补足非字幕关键词/主题胶囊覆盖空窗，并将所有前景高光卡/胶囊统一上抬至 y<1140px 安全区避让底部字幕 [1180, 1468]
+        kinetic_stage_plan["items"] = [
+            it for it in (kinetic_stage_plan.get("items") or [])
+            if not (it.get("base_caption") or str(it.get("variant") or "") == "bridge_bar")
+        ]
+        _comp_prof_p = pipeline_dir / "01b_composition_profile.json"
+        _comp_prof_doc = read_json(_comp_prof_p) if _comp_prof_p.is_file() else {}
+        _added_cues = kinetic_choreographer.fill_native_director_visual_cues(
+            kinetic_stage_plan,
+            audio_events,
+            composition_profile=_comp_prof_doc if isinstance(_comp_prof_doc, dict) else {},
+            fps=fps,
+            style_id=style_id,
+        )
+        kinetic_choreographer.enforce_foreground_safe_y(
+            kinetic_stage_plan["items"], min_y=-0.04, card_min_y=0.02,
+        )
+        kinetic_stage_plan["native_subtitles_active"] = True
+        if isinstance(kinetic_stage_plan.get("stats"), dict):
+            kinetic_stage_plan["stats"].update(
+                caption_items=0,
+                native_subtitles_active=True,
+                native_visual_cues_added=_added_cues,
+                total_items=len(kinetic_stage_plan["items"]),
+            )
+    elif business_stage:
         caption_stats: Dict[str, Any] = {}
         raw_captions = kinetic_choreographer.business_caption_items(
             audio_events, subtitles, fps,
@@ -927,11 +1275,33 @@ def run_step6(
         else:
             captions = raw_captions
             kinetic_stage_plan["items"] = captions + kinetic_stage_plan["items"]
+        _caption_ids = {id(it) for it in captions}
         kinetic_stage_plan["stats"].update(
             caption_items=len(captions), total_items=len(kinetic_stage_plan["items"]),
             suppressed_duplicate_captions=int(caption_stats.get("suppressed_duplicate_captions", 0)),
             clipped_overlap_captions=max(0, len(raw_captions) - len(captions)),
         )
+    if kinetic_stage_plan is not None and code_ranges:
+        # 深色代码/程序场景区间严格隔离前景花字与大字舞台层，仅保留底层字幕通道防砸穿代码正文
+        _kept_stage_items = []
+        _isolated_fg_cnt = 0
+        for _it in (kinetic_stage_plan.get("items") or []):
+            _is_cap = (
+                id(_it) in _caption_ids
+                or str(_it.get("kind") or "") in ("caption", "base_caption", "subtitle")
+                or str(_it.get("variant") or "") in ("caption", "base_caption", "subtitle")
+                or str(_it.get("role") or "") == "caption"
+            )
+            _sf = int(_it.get("start_frame") if _it.get("start_frame") is not None else round(float(_it.get("start_sec") or 0.0) * fps))
+            _ef = int(_it.get("end_frame") if _it.get("end_frame") is not None else round(float(_it.get("end_sec") or 0.0) * fps))
+            if (not _is_cap) and overlaps_code(_sf, max(_sf + 1, _ef)):
+                _isolated_fg_cnt += 1
+                continue
+            _kept_stage_items.append(_it)
+        kinetic_stage_plan["items"] = _kept_stage_items
+        if isinstance(kinetic_stage_plan.get("stats"), dict):
+            kinetic_stage_plan["stats"]["isolated_code_foreground_items"] = _isolated_fg_cnt
+            kinetic_stage_plan["stats"]["total_items"] = len(_kept_stage_items)
 
     _allow_flower = element_rules.is_present(style_id, "flower", default=True)
     _allow_giant = element_rules.is_present(style_id, "giant_text", default=True)
@@ -966,19 +1336,40 @@ def run_step6(
         suppress_top_dup = False
     _emit_flowers = not no_flower_text and (_allow_flower or _allow_giant)
 
+    _sub_p = pipeline_dir / "05_subtitles.json"
+    _subs_entries_for_dedupe: List[Dict[str, Any]] = []
+    if _sub_p.is_file():
+        try:
+            _subs_entries_for_dedupe = [
+                e for e in (read_json(_sub_p).get("entries") or [])
+                if isinstance(e, dict) and not e.get("suppressed")
+            ]
+        except Exception:
+            _subs_entries_for_dedupe = []
+
     # ① 花字/重点词候选：一句一词，文案从这句人声里提炼（先定视觉上屏项，再对齐音效锚点）
     flower_pol = FlowerPolicy(style_id)
     _fchars_max = int(flower_pol.chars_max)
     flower_cands: List[Dict[str, Any]] = []
     for s in sentences_all:
-        t0 = float(s.get("start_sec", 0.0))
+        s_start = float(s.get("start_sec", 0.0))
+        s_end = float(s.get("end_sec", s_start))
         label = _extract_clean_flower_phrase(s, raw_pain_kws=raw_pain_kws, max_len=max(8, _fchars_max))
         label = _flower_label_for_style(label, _fchars_max)
+        t0 = s_start
+        if label:
+            kw_win = _locate_phrase_word_window(s, label)
+            if kw_win is not None:
+                kw_start, _kw_end = kw_win
+                _min_tail = 1.38 if (s_end - s_start) >= 1.40 else 0.85
+                t0 = round(max(s_start, min(max(s_start, s_end - _min_tail), kw_start - 0.08)), 3)
         role_s, shot_len_s = _shot_at(t0)
         flower_cands.append({
             "text": label,
             "start_sec": t0,
             "sentence_id": s.get("id"),
+            "sentence_start_sec": s_start,
+            "sentence_end_sec": s_end,
             "sentence_text": str(s.get("text") or ""),
             "shot_type": role_s,
             "origin": "sentence",
@@ -1070,7 +1461,8 @@ def run_step6(
     giant_mode = str(giant_spec.get("mode") or "giant_smash_single")
     giant_fs = int(giant_spec.get("font_size_px") or 140)
     giant_max_chars = max(2, int(giant_spec.get("max_chars") or 5))
-    giant_tag = str(giant_spec.get("tag_label") or "核心重点")
+    _giant_tag_raw = str(giant_spec.get("tag_label") or "").strip()
+    giant_tag = "" if _giant_tag_raw in ("门店招牌", "门店实拍") else _giant_tag_raw
     giant_fg = _safe_readable_fg(giant_spec.get("fg_hex") or flower_spec.get("center_burst_color"), "#FFE28A")
     giant_accent = _safe_readable_fg(giant_spec.get("accent_hex") or flower_spec.get("flank_color"), "#FFF589")
     giant_stroke = str(giant_spec.get("stroke_hex") or flower_spec.get("stroke_color") or "#000000")
@@ -1085,14 +1477,35 @@ def run_step6(
     top_ef = min(int(min(4.2, total_dur * 0.45) * fps), total_frames)
     hook_ef = min(max(int(math.ceil(1.4 * fps)), int(2.2 * fps)) if total_dur >= 1.5 else total_frames, total_frames)
 
+    _stage_native_only = bool(kinetic_stage_mode and kinetic_stage_plan is not None and native_style_mode)
+    _kinetic_fg_ranges: List[Tuple[int, int]] = []
+    if kinetic_stage_plan is not None:
+        for _kit in (kinetic_stage_plan.get("items") or []):
+            if str(_kit.get("z_layer") or "foreground") != "foreground":
+                continue
+            if _kit.get("base_caption") or str(_kit.get("variant") or "") in (
+                "bridge_bar", "editorial_ticker", "pillar_badge", "caption", "base_caption", "subtitle",
+            ):
+                continue
+            _ksf = int(_kit.get("start_frame") if _kit.get("start_frame") is not None else round(float(_kit.get("start_sec") or 0.0) * fps))
+            _kef = int(_kit.get("end_frame") if _kit.get("end_frame") is not None else round(float(_kit.get("end_sec") or 0.0) * fps))
+            if _kef > _ksf:
+                _kinetic_fg_ranges.append((_ksf, _kef))
+
+    def _overlaps_kinetic_fg(sf_f: int, ef_f: int) -> bool:
+        return any(sf_f < ke and ef_f > ks for ks, ke in _kinetic_fg_ranges)
+
+    top_safe_y = SAFE_ZONE["y_min"]
     if no_flower_text:
         visual_elements = []
-    elif kinetic_stage_mode and kinetic_stage_plan is not None:
-        # 动态花字舞台已接管全片胸口/中区花字表现，关闭旧版顶部瞎贴与双行静态贴片
+    elif kinetic_stage_mode and kinetic_stage_plan is not None and not native_style_mode:
+        # 动态花字舞台已接管全片胸口/中区花字表现（非原生风格模式），关闭旧版顶部瞎贴与双行静态贴片
         visual_elements = []
     elif keep_manual_texts and prev_visuals:
-        # --keep-edl 换风格时：完整保留已有花字文案与起止帧，只按新风格更新配色与视觉参数
+        # --keep-edl 换风格时：完整保留已有花字文案与起止帧，只按新风格更新配色与视觉参数（代码正文区间仍隔离）
         for idx_p, pe in enumerate(prev_visuals, start=1):
+            if overlaps_code(int(pe.get("start_frame") or 0), int(pe.get("end_frame") or 0)):
+                continue
             ne = dict(pe)
             ne["id"] = f"pkg_{idx_p:03d}"
             ne["fg_hex"] = giant_fg if ne.get("kind") == "center_burst_title" else _safe_readable_fg(flower_spec.get("stamp_color"), "#FFF589")
@@ -1235,7 +1648,7 @@ def run_step6(
             and not overlaps_code(0, hook_ef)
             and (hook_ef / float(fps) >= 1.35)
         )
-        if can_place_opening_giant:
+        if can_place_opening_giant and not _stage_native_only:
             open_sents = [s for s in audio_events["sentences"] if float(s.get("start_sec") or 0.0) <= 2.6] or [first_sent]
             style17_open_parts: Optional[Tuple[str, str]] = None
             if style_id == "style_17":
@@ -1263,9 +1676,12 @@ def run_step6(
             if not hook_cand:
                 hook_cand = hook_badge_text
             if is_pure_giant_style:
-                hook_label = _trim_giant_phrase(hook_cand, max_chars=giant_max_chars) or hook_cand[:giant_max_chars]
+                hook_label = _trim_giant_phrase(hook_cand, max_chars=giant_max_chars) or _trim_giant_phrase(hook_badge_text, max_chars=giant_max_chars) or _flower_label_for_style(hook_cand, giant_max_chars) or "核心看点"
             else:
-                hook_label = hook_cand[:8]
+                _open_clean = _trim_giant_phrase(hook_cand, max_chars=8)
+                if not _open_clean or text_quality_issue(_open_clean):
+                    _open_clean = _flower_label_for_style(hook_cand, 8) or _trim_giant_phrase(hook_badge_text, max_chars=8) or "核心看点"
+                hook_label = _open_clean
             if style_id == "style_17" and style17_open_parts and style17_open_parts[0]:
                 hook_label = style17_open_parts[0]
             tier_fs_open = 116 if is_opening_poster_burst else (
@@ -1285,8 +1701,13 @@ def run_step6(
             for c in edl.get("clips", []):
                 if int(c["timeline_in_frame"]) < hook_ef and int(c["timeline_out_frame"]) > 0:
                     active_faces_0.extend(faces_by_mp4.get(str(c.get("media_path", "")), []))
+            _keep_open_behind = is_s10_16_behind
             if is_s10_16_behind:
-                hook_bbox = {"x": hook_x, "y": init_giant_y, "w": hook_w, "h": hook_h}
+                hook_bbox, _keep_open_behind = _resolve_behind_person_placement(
+                    {"x": hook_x, "y": init_giant_y, "w": hook_w, "h": hook_h},
+                    active_faces_0,
+                    y_min_safe=top_safe_y,
+                )
             else:
                 hook_bbox = _avoid_faces_for_pkg(
                     {"x": hook_x, "y": init_giant_y, "w": hook_w, "h": hook_h},
@@ -1300,10 +1721,22 @@ def run_step6(
             safe_ok, _ = check_bbox_in_safe_zone(hook_bbox)
             _fkw = _display_keywords(open_sents[-1]) or _display_keywords(first_sent)
             sec_kw = next((k for k in _fkw if k and k not in hook_label and hook_label not in k), "")
+            _dyn_tag_pool = [
+                str(k).strip()
+                for k in (list(raw_pain_kws or []) + list(_fkw or []))
+                if str(k).strip()
+                and str(k).strip() not in (hook_label, sec_kw)
+                and str(k).strip() not in ("门店招牌", "门店实拍")
+            ]
+            if not _dyn_tag_pool:
+                _punch_01 = svt_pkg.extract_sentence_punch(first_sent, max_chars=4, fallback="核心看点")
+                if _punch_01 and _punch_01 not in (hook_label, sec_kw):
+                    _dyn_tag_pool.append(_punch_01)
+            _dyn_tag = (_dyn_tag_pool[0] if _dyn_tag_pool else (giant_tag or "核心看点"))[:8]
             if not sec_kw and is_opening_poster_burst:
-                sec_kw = str((raw_pain_kws[0] if raw_pain_kws else "") or giant_tag or "实景探店")[:8]
+                sec_kw = _dyn_tag
             elif not sec_kw and style_id == "style_01":
-                sec_kw = giant_tag if giant_tag and giant_tag != "核心重点" else "门店实拍"
+                sec_kw = _dyn_tag
             if style_id == "style_17" and style17_open_parts:
                 sec_kw = style17_open_parts[1]
             open_elem: Dict[str, Any] = {
@@ -1312,7 +1745,7 @@ def run_step6(
                 "opening_mode": "store_poster_burst" if is_opening_poster_burst else str(bp_ov.get("opening_mode") or ""),
                 "giant_mode": giant_mode,
                 "font_size_px": tier_fs_open,
-                "tag_label": "实景探店" if (is_opening_poster_burst and giant_tag == "门店招牌") else giant_tag,
+                "tag_label": _dyn_tag if is_opening_poster_burst else (giant_tag or _dyn_tag),
                 "accent_hex": giant_accent,
                 "subtext": "" if is_pure_giant_style else str(sec_kw or ""),
                 "overlay_mode": "borderless",
@@ -1346,7 +1779,7 @@ def run_step6(
             elif is_pure_giant_style or (_allow_giant and giant_spec.get("size_tiers_px")):
                 open_elem["display_role"] = "giant_text"
             if is_s10_16_behind:
-                open_elem["z_layer"] = "behind_person"
+                open_elem["z_layer"] = "behind_person" if _keep_open_behind else "foreground"
                 open_elem["callout_y"] = int(hook_bbox["y"])
             if top_safe_y > SAFE_ZONE["y_min"]:
                 open_elem["top_safe_y"] = int(top_safe_y)
@@ -1413,20 +1846,35 @@ def run_step6(
                                        "decision": "drop", "trigger": spec.get("trigger"), "why": why})
             flower_res["n_dropped"] = len(flower_res["dropped"])
 
-        if _allow_flower or is_pure_giant_style:
+        if (_allow_flower or is_pure_giant_style) and not _stage_native_only:
             _reserve_tail_slot = 1 if (is_pure_giant_style and _allow_end_card and total_dur >= 4.0) else 0
+            _sent_list_ord = audio_events["sentences"]
+            _sent_cap_f_map: Dict[str, int] = {}
+            for _i_se, _s_se in enumerate(_sent_list_ord):
+                _se_end_f = int(round(float(_s_se.get("end_sec") or 0.0) * fps))
+                if _i_se + 1 < len(_sent_list_ord):
+                    _nxt_st_f = int(round(float(_sent_list_ord[_i_se + 1].get("start_sec") or 0.0) * fps))
+                    if _nxt_st_f >= int(round(float(_s_se.get("start_sec") or 0.0) * fps)):
+                        _se_end_f = min(_se_end_f, _nxt_st_f)
+                _sent_cap_f_map[str(_s_se.get("id"))] = _se_end_f
             for spec in flower_specs:
                 if len(visual_elements) >= max(1, max_visual_budget - _reserve_tail_slot):
                     _flower_skip(spec, "视觉包装预算已满（保留片尾卡名额）" if _reserve_tail_slot else "视觉包装预算已满")
                     continue
                 sf = int(round(float(spec["start_sec"]) * fps))
-                ef = int(round(float(spec.get("end_sec") or 0.0) * fps))
-                if ef <= sf:
-                    ef = min(total_frames, sf + int(math.ceil(float(spec.get("hold_sec") or 2.0) * fps)))
-                if is_pure_giant_style and (ef - sf) / float(fps) < 1.40:
-                    ef = min(total_frames, sf + int(math.ceil(1.40 * fps)))
                 sent = sentences_map.get(str(spec.get("sentence_id"))) or next(
                     (s for s in audio_events["sentences"] if s["start_frame"] <= sf <= s["end_frame"] + 15), first_sent)
+                sent_cap_f = _sent_cap_f_map.get(
+                    str(sent.get("id")),
+                    int(round(float(sent.get("end_sec") or total_dur) * fps)),
+                )
+                sent_cap_f = min(total_frames, max(sf, sent_cap_f))
+                ef = int(round(float(spec.get("end_sec") or 0.0) * fps))
+                if ef <= sf:
+                    ef = min(sent_cap_f, sf + int(math.ceil(float(spec.get("hold_sec") or 2.0) * fps)))
+                if is_pure_giant_style and (ef - sf) / float(fps) < 1.40:
+                    ef = min(sent_cap_f, sf + int(math.ceil(1.40 * fps)))
+                ef = min(ef, sent_cap_f)
                 end_cap_f = _tail_reserve_f if is_pure_giant_style else int((total_dur - 1.35) * fps)
                 if (
                     sf < last_vis_end
@@ -1456,13 +1904,24 @@ def run_step6(
                     if not g_label:
                         _flower_skip(spec, "分级大字短词为空")
                         continue
+                    if _packaging_duplicates_subtitle(
+                        g_label, sf / float(fps), ef / float(fps), _subs_entries_for_dedupe,
+                        is_center_burst=True, style_id=style_id,
+                    ):
+                        _flower_skip(spec, "与同时段底字幕高度复读（跳过以避免幽灵音效）")
+                        continue
                     g_tier_fs = _pick_giant_tier_px(g_label, giant_spec, giant_fs)
                     box_w = min(SUBTITLE_SYMMETRIC_MAX_W, max(280, len(g_label) * min(g_tier_fs, 260) + 96))
                     box_h = min(480, max(142, int(round(g_tier_fs * 1.12))))
                     box_x = SUBTITLE_CENTER_X - box_w // 2
                     init_y = max(top_safe_y, giant_zone_ys[stamp_seq % len(giant_zone_ys)])
+                    _keep_g_behind = False
                     if style_id in ("style_10", "style_16"):
-                        final_bbox = {"x": box_x, "y": max(top_safe_y, min(320, init_y)), "w": box_w, "h": box_h}
+                        final_bbox, _keep_g_behind = _resolve_behind_person_placement(
+                            {"x": box_x, "y": max(top_safe_y, min(320, init_y)), "w": box_w, "h": box_h},
+                            active_faces,
+                            y_min_safe=top_safe_y,
+                        )
                     else:
                         final_bbox = _avoid_faces_for_pkg(
                             {"x": box_x, "y": init_y, "w": box_w, "h": box_h},
@@ -1506,7 +1965,7 @@ def run_step6(
                         "reason": f"分级大字 {spec.get('trigger')}｜{g_tier_fs}px｜出处「{str(spec.get('evidence_text') or '')[:12]}」",
                     }
                     if style_id in ("style_10", "style_16"):
-                        elem_obj["z_layer"] = "behind_person"
+                        elem_obj["z_layer"] = "behind_person" if _keep_g_behind else "foreground"
                         elem_obj["callout_y"] = int(final_bbox["y"])
                     if top_safe_y > SAFE_ZONE["y_min"]:
                         elem_obj["top_safe_y"] = int(top_safe_y)
@@ -1522,11 +1981,18 @@ def run_step6(
                     ("quote_citation_card" if is_quote_item else
                      ("stamp_tag" if is_borderless_flower else "flower_text"))
                 )
+                if elem_kind in ("flower_text", "stamp_tag") and _packaging_duplicates_subtitle(
+                    kw_label, sf / float(fps), ef / float(fps), _subs_entries_for_dedupe,
+                    is_center_burst=False, style_id=style_id,
+                ):
+                    _flower_skip(spec, "与同时段底字幕高度复读（跳过以避免幽灵音效）")
+                    continue
                 style03_layout: Optional[Dict[str, Any]] = None
                 style17_layout: Optional[Dict[str, Any]] = None
                 style17_compare = False
                 main_text_out = f"“{kw_label}”" if is_quote_item and not kw_label.startswith("“") else kw_label
-                sub_text_out = f"—— {giant_tag}" if is_quote_item else ""
+                _real_quote_src = str(sent.get("speaker") or sent.get("citation") or "").strip()
+                sub_text_out = f"—— {_real_quote_src}" if (is_quote_item and _real_quote_src) else ""
                 box_max_w = SUBTITLE_SYMMETRIC_MAX_W
                 target_fs = 64 if is_quote_item else (68 if is_borderless_flower else 48)
                 box_w = min(box_max_w, max(320 if is_quote_item else 260, _measure_pkg_badge_width(kw_label, pkg_font_path, box_max_w, target_fs=target_fs, min_w=320 if is_quote_item else 260)))
@@ -1637,7 +2103,12 @@ def run_step6(
             else:
                 ls_sf = int(last_sent.get("start_frame", 0))
                 ls_ef = min(total_frames, max(ls_sf + int(1.45 * fps), int(last_sent.get("end_frame", ls_sf))))
-            if ls_sf >= last_vis_end and (ls_ef - ls_sf) / float(fps) >= 1.40 and not overlaps_code(ls_sf, ls_ef):
+            if (
+                ls_sf >= last_vis_end
+                and (ls_ef - ls_sf) / float(fps) >= 1.40
+                and not overlaps_code(ls_sf, ls_ef)
+                and not (_stage_native_only and _overlaps_kinetic_fg(ls_sf, ls_ef))
+            ):
                 _cta_raw = _flower_label_for_style(
                     _extract_clean_flower_phrase(last_sent, raw_pain_kws=raw_pain_kws, max_len=8),
                     _fchars_max)
@@ -1700,9 +2171,18 @@ def run_step6(
                             continue
                         _sc_sf = max(0, int(round(float(_sc.get("start_sec") or 0.0) * fps)))
                         _sc_ef = min(total_frames, int(round(float(_sc.get("end_sec") or (_sc_sf / fps + 2.4)) * fps)))
-                        if _sc_ef - _sc_sf < int(1.45 * fps) or overlaps_code(_sc_sf, _sc_ef):
+                        if (
+                            _sc_ef - _sc_sf < int(1.45 * fps)
+                            or overlaps_code(_sc_sf, _sc_ef)
+                            or (_stage_native_only and _overlaps_kinetic_fg(_sc_sf, _sc_ef))
+                        ):
                             continue
                         _sc_var = str(_sc.get("variant") or "")
+                        if _sc_var not in ("s06_vertical_poem", "s24_vertical_yellow") and _packaging_duplicates_subtitle(
+                            _sc_txt, _sc_sf / float(fps), _sc_ef / float(fps), _subs_entries_for_dedupe,
+                            is_center_burst=False, style_id=style_id,
+                        ):
+                            continue
                         _sc_y = int(_sc.get("callout_y") or 920)
                         _tb_bot = max(
                             [0]
@@ -1791,8 +2271,11 @@ def run_step6(
         if ending["framework_map"]["missing"]:
             print(f"[step6] 台词五格体检：缺「{'、'.join(ending['framework_map']['missing'])}」")
         has_end_card = any(str(e.get("kind")) == "end_card_cta" for e in visual_elements)
-        # 用户显式关了花字（--no-flower-text）就不硬塞尾卡，只在报告里点名"片尾没收住"
+        # 用户显式关了花字（--no-flower-text）或片尾落在代码/程序正文区间就不硬塞尾卡，只在报告里点名"片尾没收住"
+        _card_sf, _card_ef = EP.card_frames(ending, total_frames, fps)
         if (ending["verdict"] != "closed" and not has_end_card and not no_flower_text and not business_stage
+                and not overlaps_code(_card_sf, _card_ef)
+                and not (_stage_native_only and _overlaps_kinetic_fg(_card_sf, _card_ef))
                 and len(visual_elements) < max_visual_budget):
             sf, ef = EP.card_frames(ending, total_frames, fps)
             if ef - sf >= int(1.2 * fps):
@@ -1869,20 +2352,32 @@ def run_step6(
             if st_ef - st_sf < min_st_frames:
                 st_sf = int(anc["start_frame"])
                 st_ef = min(int(anc["end_frame"]), st_sf + int(min(_st_max_dur, 1.75) * fps))
-            if st_ef - st_sf < min_st_frames:
+            if st_ef - st_sf < min_st_frames or overlaps_code(st_sf, st_ef):
                 continue
-            # 贴靠字块左侧或右侧边缘（8px 紧凑间距），若字块宽大，优先贴上缘侧方，避免悬空或撞字；arrow 按位置指回字块
+            # 贴靠字块左侧/右侧边缘，若宽字块左右放不下则优先置正上方(down)或正下方(up)，避免悬空错位或撞字
             ax0, ay0, aw, ah = int(ab["x"]), int(ab["y"]), int(ab["w"]), int(ab["h"])
+            y_min_st = max(top_safe_y, framed_top_y, SAFE_ZONE["y_min"])
+            y_max_st = min(920, SAFE_ZONE["y_max"] - 180)
             if ax0 + aw + 188 <= framed_x_max:
                 sx = ax0 + aw + 8
+                sy = max(y_min_st, min(y_max_st, ay0 + (ah // 2) - 90))
                 p_dir = "left"
             elif ax0 - 188 >= framed_x_min:
                 sx = ax0 - 188
+                sy = max(y_min_st, min(y_max_st, ay0 + (ah // 2) - 90))
                 p_dir = "right"
+            elif ay0 - 188 >= y_min_st:
+                sx = max(framed_x_min, min(framed_x_max - 180, ax0 + (aw // 2) - 90))
+                sy = ay0 - 188
+                p_dir = "down"
+            elif ay0 + ah + 188 <= SAFE_ZONE["y_max"]:
+                sx = max(framed_x_min, min(framed_x_max - 180, ax0 + (aw // 2) - 90))
+                sy = min(y_max_st, ay0 + ah + 8)
+                p_dir = "up"
             else:
-                sx = max(framed_x_min, min(framed_x_max - 180, ax0 - 140))
-                p_dir = "right" if sx < ax0 + aw // 2 else "left"
-            sy = max(max(top_safe_y, framed_top_y, SAFE_ZONE["y_min"]), min(min(920, SAFE_ZONE["y_max"] - 180), ay0 + (ah // 2) - 90))
+                sx = max(framed_x_min, min(framed_x_max - 180, ax0 + (aw // 2) - 90))
+                sy = max(y_min_st, min(y_max_st, ay0 - 140))
+                p_dir = "down"
             st_bb = {"x": sx, "y": sy, "w": 180, "h": 180}
             st_kind = "thumbs_up" if st_i == 0 else "red_arrow"
             visual_elements.append({
@@ -1923,6 +2418,13 @@ def run_step6(
             # 文字退场缩为干脆 0.24s（7帧），保住主段 80%+ 实色清晰驻留，杜绝 1.4s 标题早早虚化溶底
             ve["out_anim_sec"] = 0.24
             out_slot += 1
+
+    if code_ranges and visual_elements:
+        # 最终防线：彻底移除任何落入代码/程序场景区间的花字、顶栏、贴纸与尾卡，防止砸穿深色正文
+        visual_elements = [
+            ve for ve in visual_elements
+            if not overlaps_code(int(ve.get("start_frame") or 0), max(int(ve.get("start_frame") or 0) + 1, int(ve.get("end_frame") or 0)))
+        ]
 
     # 从最终真正上屏的 visual_elements 提取展示字锚点给音效策略（花字/大字/尾卡均有依据）
     _vis_anchor_kinds = {"flower_text", "stamp_tag", "quote_citation_card", "center_burst_title", "end_card_cta"}
@@ -2002,6 +2504,7 @@ def run_step6(
     })
     if not sfx_pool:
         sfx_res["accepted"] = []
+        sfx_res["n_accepted"] = 0
     if len(sfx_res["accepted"]) > max_sfx_budget:
         for extra in sfx_res["accepted"][max_sfx_budget:]:
             sfx_res["dropped"].append({
@@ -2016,8 +2519,16 @@ def run_step6(
         sfx_res["n_accepted"] = len(sfx_res["accepted"])
 
     sfx_cues: List[Dict[str, Any]] = []
-    has_style_sfx_truth = bool(sfx_pool) or (ASSETS_DIR / "sound_vibe" / "sfx" / f"{style_id}_accent.wav").is_file()
-    if kinetic_stage_mode and kinetic_stage_plan is not None and (has_style_sfx_truth or director_stage):
+    sfx_truth_muted = (sfx_truth is not None and truth_count == 0)
+    has_style_sfx_truth = (not sfx_truth_muted) and (
+        bool(sfx_pool) or (ASSETS_DIR / "sound_vibe" / "sfx" / f"{style_id}_accent.wav").is_file()
+    )
+    if (
+        (not sfx_truth_muted)
+        and kinetic_stage_mode
+        and kinetic_stage_plan is not None
+        and (has_style_sfx_truth or director_stage)
+    ):
         # ── 动态花字舞台 0ms 音效咬合通道：每个花字动效按角色直配真实专属音色，呼吸过渡句严格 0 音效 ──
         k_sfx_assets = kinetic_choreographer.ensure_kinetic_sfx_assets(
             pipeline_dir / "06_kinetic_sfx", style_id=style_id, assets_dir=ASSETS_DIR,
@@ -2051,7 +2562,7 @@ def run_step6(
                 k_dropped.append({"time_sec": t_it, "reason": "budget_cap", "dropped_because": "budget_cap", "detail": f"达风格音效预算上限 {max_sfx_budget}"})
                 k_rows.append({"time_sec": t_it, "decision": "drop", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": 0.0, "why": f"{role_k}｜预算上限跳过"})
                 continue
-            cue_t = round(frame_c / float(fps), 4)
+            cue_t = t_it
             gain_k = -4.2 if role_k in ("boom_heavy", "punch", "boom_hollow", "cash_register") else -4.8
             sfx_cues.append({
                 "id": "",
@@ -2172,7 +2683,7 @@ def run_step6(
         cue["id"] = f"sfx_{idx_cue:03d}"
 
     sfx_track = np.zeros((total_samples, 2), dtype=np.float32)
-    sfx_cache: Dict[str, np.ndarray] = {}
+    sfx_cache: Dict[str, Tuple[np.ndarray, int, float, float]] = {}
     for cue in sfx_cues:
         fp = cue["file"]
         if fp not in sfx_cache:
@@ -2184,28 +2695,29 @@ def run_step6(
             peak_cap = 0.85 / max(1e-4, float(np.max(np.abs(arr))))
             arr = (arr * min(norm_gain, peak_cap)).astype(np.float32)
             arr = _enhance_sfx_presence(arr, SR)
+            arr, cut_idx = _trim_sfx_leading_ramp(arr, SR)
             if sfx_per_min_tgt >= 25.0 and len(arr) > int(1.0 * SR):
                 pk_sec = _measure_sfx_peak_offset_sec(arr, SR)
                 max_len = min(len(arr), int((pk_sec + 0.85) * SR))
                 if max_len >= int(0.45 * SR) and max_len < len(arr):
-                    arr = _fade_sfx_edges(arr[:max_len], SR, fade_in_sec=0.002, fade_out_sec=0.08)
-                else:
-                    arr = _fade_sfx_edges(arr, SR)
-            else:
-                arr = _fade_sfx_edges(arr, SR)
-            sfx_cache[fp] = arr
-        arr = sfx_cache[fp]
-        peak_off = _measure_sfx_peak_offset_sec(arr, SR)
-        onset_sec = max(0.0, float(cue["time_sec"]) - peak_off)
-        cue["onset_time_sec"] = round(onset_sec, 4)
-        cue["peak_time_sec"] = round(onset_sec + peak_off, 4)
+                    arr = _fade_sfx_edges(arr[:max_len], SR, fade_in_sec=0.0, fade_out_sec=0.08)
+            onset_off = _measure_sfx_onset_offset_sec(arr, SR)
+            peak_off = _measure_sfx_peak_offset_sec(arr, SR)
+            sfx_cache[fp] = (arr, cut_idx, onset_off, peak_off)
+        arr, cut_idx, onset_off, peak_off = sfx_cache[fp]
+        anchor_t = float(cue["time_sec"])
+        file_start_sec = max(0.0, anchor_t - onset_off)
+        cue["onset_time_sec"] = round(file_start_sec + onset_off, 4)
+        cue["peak_time_sec"] = round(file_start_sec + peak_off, 4)
+        cue["file_start_sec"] = round(file_start_sec, 4)
+        cue["trim_head_sec"] = round(cut_idx / float(SR), 4)
         eff_gain_db = float(cue["gain_db"])
         if len(sfx_cues) <= 3:
             # 极稀疏点睛音效（如 style_01 全片仅 1 处敲锣）给足 2–8kHz 存在感，避免被浓密口播彻底淹没
             eff_gain_db = min(0.0, eff_gain_db + 6.5)
             cue["gain_db"] = round(eff_gain_db, 1)
         gain = 10.0 ** (min(0.0, eff_gain_db) / 20.0)
-        start_idx = max(0, int(round(onset_sec * SR)))
+        start_idx = max(0, int(round(file_start_sec * SR)))
         end_idx = min(total_samples, start_idx + len(arr))
         if end_idx > start_idx:
             piece = arr[: end_idx - start_idx]

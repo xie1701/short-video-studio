@@ -652,7 +652,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(whitebox_cnt, 24)
         self.assertEqual(
             high_broll_targets,
-            {"style_21": 0.76, "style_22": 0.41, "style_23": 0.46, "style_24": 0.55},
+            {"style_21": 0.86, "style_22": 0.85, "style_23": 0.88, "style_24": 0.92},
         )
 
     def test_pip_giant_text_and_template_packaging_rendering(self):
@@ -801,20 +801,20 @@ class StudioTests(unittest.TestCase):
             {"id": "br2", "role": "b_roll", "normalized_mp4": str(br2_mp4), "duration_sec": 6.0, "video_grade": "usable", "semantic_tags": ["细节", "现场"], "sharpness_score": 48.0, "stability_score": 0.9, "best_in_sec": 0.4},
         ]
 
-        # style_21 (源实测 75.6% 覆盖，动态带 ±15pp)
+        # style_21 (高空镜校准 86%，动态带 75%~98%)
         p21 = self.root / "p21"
         p21.mkdir()
         write_json(p21 / "01_manifest.json", {"items": manifest_items})
         write_json(p21 / "03_audio_events.json", {"locked_duration_sec": 9.6, "locked_duration_frames": 288, "sentences": sents, "events": evts})
         edl21 = run_step4(p21, track="store", style_id="style_21", edit_profile="documentary")
-        self.assertAlmostEqual(edl21["broll_ratio_prior"], 0.756, places=3)
-        self.assertEqual(edl21["broll_ratio_band"], [0.606, 0.906])
+        self.assertAlmostEqual(edl21["broll_ratio_prior"], 0.86, places=3)
+        self.assertEqual(edl21["broll_ratio_band"], [0.75, 0.98])
         # 口径：真实插入画面单独统计（自制图卡不计入与源一致的覆盖率）
         self.assertGreaterEqual(edl21["broll_ratio_with_cards"], 0.60)
         self.assertLessEqual(edl21["broll_ratio_with_cards"], 0.95)
         self.assertTrue(all(float(c["duration_sec"]) >= 0.30 for c in edl21["clips"]))
 
-        # style_24 (源实测 54.8%，非 100%) + TTS source mismatch must block a_roll binding
+        # style_24 (高空镜校准 92%，动态带 80%~100%) + TTS source mismatch must block a_roll binding
         p24 = self.root / "p24"
         p24.mkdir()
         tts_sents = [{**s, "source_media": str(self.root / "tts_fake.wav")} for s in sents]
@@ -822,8 +822,8 @@ class StudioTests(unittest.TestCase):
         write_json(p24 / "03_audio_events.json", {"locked_duration_sec": 9.6, "locked_duration_frames": 288, "sentences": tts_sents, "events": evts})
         edl24 = run_step4(p24, track="creator", style_id="style_24", edit_profile="documentary")
         # 本 fixture 的 A-roll 全部被 TTS 源不匹配挡掉，B-roll 只能吃满 —— 这正是动态配比应有的结果
-        self.assertAlmostEqual(edl24["broll_ratio_prior"], 0.548, places=3)
-        self.assertEqual(edl24["broll_ratio_band"], [0.398, 0.698])
+        self.assertAlmostEqual(edl24["broll_ratio_prior"], 0.92, places=3)
+        self.assertEqual(edl24["broll_ratio_band"], [0.8, 1.0])
         self.assertEqual(edl24["broll_target_hard"], False)
         self.assertGreaterEqual(edl24["broll_ratio_actual"], 0.40)
         self.assertFalse(any(
@@ -2621,7 +2621,8 @@ class StyleLockTests(unittest.TestCase):
             pdir = self._pipeline(tmp, tamper={"font_size": 64})
             card = render_progress_card(pdir, track="store", write_files=False)
             self.assertIn("画面样式", card["markdown_card"])
-            self.assertIn("style_01", card["markdown_card"])
+            self.assertIn("门店原生爆款风", card["markdown_card"])
+            self.assertNotIn("style_01", card["markdown_card"])
             self.assertIn("没经你同意", card["markdown_card"])
 
             write_json(pdir / "05_subtitles.json", {"template_id": "style_01", "template_config": dict(load_subtitle_templates()["style_01"])})
@@ -5044,15 +5045,27 @@ class ScriptPolishTests(unittest.TestCase):
 
 
 class CommercialComplianceAndLocalAssetsTests(unittest.TestCase):
-    """公开仓库仅携带 5 款开源商用字体与 CC0 音频；本机私有复刻资产从 local_assets 自动挂载。"""
+    """公开仓库仅携带 6 款合法开源可商用字体（含完整 LICENSE 原文）与 CC0 音频；本机私有复刻资产从 local_assets 自动挂载且不可直接商用。"""
 
-    OPEN_FONTS = {
+    OPEN_FONT_BINARIES = {
         "AlimamaShuHeiTi-Bold.otf",
         "MaShanZheng-Regular.ttf",
+        "PlangothicP1-Regular.ttf",
         "SmileySans-Oblique.ttf",
         "SourceHanSerifCN-Bold.otf",
         "SourceHanSerifCN-Heavy.otf",
+    }
+    OFL_FONTS = (
+        "MaShanZheng-Regular",
+        "PlangothicP1-Regular",
+        "SmileySans-Oblique",
+        "SourceHanSerifCN-Bold",
+        "SourceHanSerifCN-Heavy",
+    )
+    OPEN_FONTS = OPEN_FONT_BINARIES | {
         "font_aliases.json",
+        "AlimamaShuHeiTi-Bold.LICENSE-NOTICE.txt",
+        *(f"{stem}.OFL-1.1.txt" for stem in OFL_FONTS),
     }
 
     def test_repo_fonts_are_strictly_open_commercial_only(self):
@@ -5066,6 +5079,21 @@ class CommercialComplianceAndLocalAssetsTests(unittest.TestCase):
             )
             tracked = {Path(p).name for p in out.decode("utf-8").split("\0") if p}
             self.assertEqual(tracked, self.OPEN_FONTS)
+
+        licenses_dir = fonts_dir / "licenses"
+        self.assertTrue(licenses_dir.is_dir(), "随仓字体必须附带 licenses/ 授权原文目录")
+        for stem in self.OFL_FONTS:
+            lic_p = licenses_dir / f"{stem}.OFL-1.1.txt"
+            self.assertTrue(lic_p.is_file(), f"缺少 SIL OFL 1.1 LICENSE 原文: {lic_p}")
+            lic_txt = lic_p.read_text(encoding="utf-8")
+            self.assertIn("SIL OPEN FONT LICENSE Version 1.1", lic_txt)
+            self.assertIn("PERMISSION & CONDITIONS", lic_txt)
+        ali_lic = licenses_dir / "AlimamaShuHeiTi-Bold.LICENSE-NOTICE.txt"
+        self.assertTrue(ali_lic.is_file(), f"缺少阿里妈妈数黑体免费商用说明: {ali_lic}")
+
+        aliases_txt = (fonts_dir / "font_aliases.json").read_text(encoding="utf-8")
+        self.assertNotIn("STHeiti", aliases_txt)
+        self.assertNotIn("assets/fonts/jianying", aliases_txt)
 
     def test_repo_sound_vibe_has_no_source_draft_audio(self):
         sv_dir = ROOT / "short-video-studio" / "assets" / "sound_vibe"
@@ -5105,8 +5133,10 @@ class CommercialComplianceAndLocalAssetsTests(unittest.TestCase):
                         "sfx", td_p / "pipe", {}, "fakehash",
                     )
                     self.assertEqual(loc_cls["source_tier"], "local_private_self_use")
-                    self.assertTrue(loc_cls["commercial_ok"])
+                    self.assertFalse(loc_cls["commercial_ok"])
                     self.assertFalse(loc_cls["commercial_verified"])
+                    self.assertTrue(loc_cls["self_use_ok"])
+                    self.assertIn("不可直接对外商用", loc_cls["license"])
                     ext_p = td_p / "external_unknown.wav"
                     ext_p.write_bytes(b"wav")
                     ext_cls = CG._classify_asset_license(ext_p, "sfx", td_p / "pipe", {}, "fakehash2")
@@ -5377,6 +5407,7 @@ class ProductionPipelineV48Tests(unittest.TestCase):
 
     def test_blackbox_license_local_private_self_use_and_anti_bypass(self):
         from common import ASSETS_DIR, sha256_file, write_json
+        from compliance_guard import build_asset_license_manifest
         from independent_verifier import verify_compliance_and_license_blackbox
 
         loc_dir = self.root / "loc_assets"
@@ -5385,47 +5416,32 @@ class ProductionPipelineV48Tests(unittest.TestCase):
         sfx_p.write_bytes(b"local-sfx-bytes")
         font_p = ASSETS_DIR / "fonts" / "SourceHanSerifCN-Heavy.otf"
 
-        pdir = self.root / "bb_local_ok"
+        pdir = self.root / "bb_local_blocked"
         pdir.mkdir()
         write_json(pdir / "00_compliance_report.json", {"passed": True, "unacked_warn_count": 0})
-        write_json(pdir / "asset_license_manifest.json", {
-            "step": "asset_license_manifest",
-            "passed": True,
-            "all_commercial_verified": False,
-            "local_private_self_use_count": 1,
-            "assets_count": 2,
-            "unregistered_count": 0,
-            "assets": [
-                {
-                    "kind": "font",
-                    "category": "font",
-                    "filename": font_p.name,
-                    "path": str(font_p),
-                    "sha256": sha256_file(font_p),
-                    "source_tier": "builtin_svs",
-                    "commercial_ok": True,
-                    "commercial_verified": True,
-                },
-                {
-                    "kind": "sfx",
-                    "category": "sfx",
-                    "filename": sfx_p.name,
-                    "path": str(sfx_p),
-                    "sha256": sha256_file(sfx_p),
-                    "source_tier": "local_private_self_use",
-                    "commercial_ok": True,
-                    "commercial_verified": False,
-                },
-            ],
-        })
+        write_json(pdir / "05_subtitles.json", {"font_path": str(font_p), "entries": []})
+        write_json(pdir / "06_packaging.json", {"sfx_cues": [{"file": str(sfx_p)}], "visual_elements": []})
 
         orig_env = os.environ.get("SVS_LOCAL_ASSETS_DIR")
         os.environ["SVS_LOCAL_ASSETS_DIR"] = str(loc_dir)
         try:
-            res_ok = verify_compliance_and_license_blackbox(pdir)
-            self.assertEqual(res_ok["status"], "PASS", res_ok)
-            self.assertEqual(res_ok["local_private_count"], 1)
-            self.assertFalse(res_ok["all_commercial_verified"])
+            manifest = build_asset_license_manifest(pdir)
+            self.assertFalse(manifest["passed"], "含 local_private_self_use 资产必须阻断商用放行")
+            self.assertFalse(manifest["all_commercial_verified"])
+            self.assertTrue(manifest["self_use_only"])
+            self.assertEqual(manifest["local_private_self_use_count"], 1)
+            self.assertEqual(manifest["unregistered_count"], 1)
+            loc_entry = next(a for a in manifest["assets"] if a["source_tier"] == "local_private_self_use")
+            self.assertFalse(loc_entry["commercial_ok"])
+            self.assertFalse(loc_entry["commercial_verified"])
+            self.assertTrue(loc_entry["self_use_ok"])
+
+            res_blocked = verify_compliance_and_license_blackbox(pdir)
+            self.assertEqual(res_blocked["status"], "FAIL", res_blocked)
+            self.assertFalse(res_blocked["passed"])
+            self.assertFalse(res_blocked["license_ok"])
+            self.assertEqual(res_blocked["local_private_count"], 1)
+            self.assertFalse(res_blocked["all_commercial_verified"])
 
             # 伪造路径不在 local_assets_dir() 内时必须被黑盒拦截 FAIL
             outside_p = self.root / "outside.mp3"
@@ -5444,8 +5460,9 @@ class ProductionPipelineV48Tests(unittest.TestCase):
                     "path": str(outside_p),
                     "sha256": sha256_file(outside_p),
                     "source_tier": "local_private_self_use",
-                    "commercial_ok": True,
+                    "commercial_ok": False,
                     "commercial_verified": False,
+                    "self_use_ok": True,
                 }],
             })
             res_spoof = verify_compliance_and_license_blackbox(pdir)

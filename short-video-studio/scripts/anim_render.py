@@ -28,11 +28,21 @@ ffmpeg 的 `scale` 滤镜**输出尺寸不能逐帧变化**（实测 `scale=w='t
 from __future__ import annotations
 
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageFilter
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    from common import find_bin
+except Exception:  # pragma: no cover
+    from .common import find_bin  # type: ignore
 
 try:  # 允许脚本目录被直接加入 sys.path 的用法，也允许包内相对导入
     from animations import AnimSpec, AnimState, anim_state
@@ -158,7 +168,7 @@ def render_animated_layer(
         raise RuntimeError("render_animated_layer: 所有帧都是全透明，拒绝产出空壳")
 
     subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-framerate", f"{fps:g}",
+        [find_bin("ffmpeg") or "ffmpeg", "-y", "-v", "error", "-framerate", f"{fps:g}",
          "-i", str(seq_dir / "f%05d.png"),
          "-c:v", "qtrle", "-pix_fmt", "argb", "-r", f"{fps:g}", str(out)],
         check=True, capture_output=True,

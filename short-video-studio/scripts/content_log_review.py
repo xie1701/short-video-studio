@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 from collections import Counter
@@ -16,7 +17,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from common import read_json, resolve_workspace_paths, write_json
+from common import plain_cn_clip_purpose, read_json, resolve_workspace_paths, write_json
 from content_experiment import (
     activate_candidate, evaluate_plan, refresh_candidates, register_plan,
     snapshot_key, validate_snapshot,
@@ -65,6 +66,53 @@ DEMO_RECORDS = [
             "retention_3s": {"numerator": 16974, "denominator": 24600},
             "completion_rate": {"numerator": 9348, "denominator": 24600},
             "inquiry_rate": {"numerator": 29, "denominator": 24600},
+        },
+    },
+]
+
+CREATOR_DEMO_RECORDS = [
+    {
+        "video_id": "c_001", "date": "2026-11-08", "track": "creator", "platform": "douyin",
+        "traffic_source": "feed", "observation_hours": 48, "duration_sec": 36,
+        "published_at": "2026-11-08T10:00:00+08:00", "captured_at": "2026-11-10T10:00:00+08:00",
+        "title": "普通人拍短视频最容易踩的三个坑", "style_id": "style_11",
+        "metrics": {
+            "retention_3s": {"numerator": 14200, "denominator": 22000},
+            "completion_rate": {"numerator": 7920, "denominator": 22000},
+            "follow_rate": {"numerator": 310, "denominator": 22000},
+        },
+    },
+    {
+        "video_id": "c_002", "date": "2026-11-09", "track": "creator", "platform": "douyin",
+        "traffic_source": "feed", "observation_hours": 48, "duration_sec": 42,
+        "published_at": "2026-11-09T10:00:00+08:00", "captured_at": "2026-11-11T10:00:00+08:00",
+        "title": "把脚本改短一半后完播率怎么变", "style_id": "style_11",
+        "metrics": {
+            "retention_3s": {"numerator": 19500, "denominator": 28000},
+            "completion_rate": {"numerator": 11200, "denominator": 28000},
+            "follow_rate": {"numerator": 485, "denominator": 28000},
+        },
+    },
+    {
+        "video_id": "c_003", "date": "2026-11-11", "track": "creator", "platform": "douyin",
+        "traffic_source": "feed", "observation_hours": 48, "duration_sec": 34,
+        "published_at": "2026-11-11T10:00:00+08:00", "captured_at": "2026-11-13T10:00:00+08:00",
+        "title": "设备升级前后画面对比实测", "style_id": "style_11", "drop_off_sec": 3.5,
+        "metrics": {
+            "retention_3s": {"numerator": 3100, "denominator": 7800},
+            "completion_rate": {"numerator": 1250, "denominator": 7800},
+            "follow_rate": {"numerator": 42, "denominator": 7800},
+        },
+    },
+    {
+        "video_id": "c_004", "date": "2026-11-13", "track": "creator", "platform": "douyin",
+        "traffic_source": "feed", "observation_hours": 48, "duration_sec": 40,
+        "published_at": "2026-11-13T10:00:00+08:00", "captured_at": "2026-11-15T10:00:00+08:00",
+        "title": "一条口播如何用细节画面撑住后半段", "style_id": "style_11",
+        "metrics": {
+            "retention_3s": {"numerator": 22400, "denominator": 31500},
+            "completion_rate": {"numerator": 12600, "denominator": 31500},
+            "follow_rate": {"numerator": 560, "denominator": 31500},
         },
     },
 ]
@@ -127,6 +175,15 @@ def append_record(log_dir: Path, record: Dict[str, Any]) -> Path:
     return jsonl_path
 
 
+def _edl_bounds(edl: Dict[str, Any]) -> tuple[float, float]:
+    clips = edl.get("clips") or []
+    total_dur = float(edl.get("total_duration_sec") or 0.0)
+    min_in = min((float(c.get("timeline_in_sec") or 0.0) for c in clips), default=0.0)
+    max_out = max((float(c.get("timeline_out_sec") or 0.0) for c in clips), default=0.0)
+    upper = max(total_dur, max_out)
+    return min_in, upper
+
+
 def diagnose_edl_drop_off(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """根据后台留存曲线最大断崖秒数 drop_off_sec 反查当时 04_edl.json 对应的镜头与台词。"""
     drop_t = record.get("drop_off_sec")
@@ -139,21 +196,38 @@ def diagnose_edl_drop_off(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     try:
         edl = json.loads(p.read_text(encoding="utf-8"))
         t = float(drop_t)
+        if not math.isfinite(t):
+            return None
         clips = edl.get("clips", [])
+        if not clips:
+            return None
+        min_in, upper = _edl_bounds(edl)
+        # 越界时间点（< 0 或 > 成片总时长）严禁通过最近邻误归首镜/末镜，明确返回空归因
+        if t < 0.0 or t < min_in - 1e-6 or (upper > 0.0 and t > upper + 1e-6):
+            return None
         hit = next((c for c in clips if float(c["timeline_in_sec"]) <= t <= float(c["timeline_out_sec"])), None)
-        if not hit and clips:
-            hit = min(clips, key=lambda c: abs(float(c["timeline_in_sec"]) - t))
+        if not hit:
+            # 仅允许极小的浮点边界容差（<=0.05s），绝不跨段瞎猜
+            near = min(
+                clips,
+                key=lambda c: min(abs(float(c["timeline_in_sec"]) - t), abs(float(c["timeline_out_sec"]) - t)),
+            )
+            dist = min(abs(float(near["timeline_in_sec"]) - t), abs(float(near["timeline_out_sec"]) - t))
+            if dist <= 0.05:
+                hit = near
         if not hit:
             return None
+        role = hit.get("track_role")
         return {
+            "video_id": str(record.get("video_id") or ""),
             "title": record.get("title", "未命名"),
             "drop_off_sec": round(t, 2),
             "clip_id": hit.get("clip_id"),
-            "track_role": hit.get("track_role"),
+            "track_role": role,
             "clip_span": f"{hit.get('timeline_in_sec', 0):.2f}s–{hit.get('timeline_out_sec', 0):.2f}s",
             "duration_sec": hit.get("duration_sec"),
             "sentence_text": hit.get("sentence_text", ""),
-            "purpose": hit.get("purpose", ""),
+            "purpose": plain_cn_clip_purpose(hit.get("purpose", ""), role),
         }
     except Exception:
         return None
@@ -195,7 +269,29 @@ def generate_weekly_review(log_dir: Path, out_md: Optional[Path] = None, track: 
     dated = [row for row in records if captured_date(row) != date.min]
     last_day = max((captured_date(row) for row in dated), default=date.today())
     first_day = last_day - timedelta(days=6)
-    recent = [row for row in records if first_day <= captured_date(row) <= last_day]
+    recent_raw = [row for row in records if first_day <= captured_date(row) <= last_day]
+
+    # 同视频多观测窗口（如 24h + 48h）按最新/最大观测窗去重聚合，避免同一条视频被重复计数或重复输出掉点诊断
+    dedup_map: Dict[tuple[str, str], tuple[tuple[float, str, int], Dict[str, Any]]] = {}
+    recent: List[Dict[str, Any]] = []
+    for idx_r, row in enumerate(recent_raw):
+        vid = str(row.get("video_id") or "").strip()
+        if not vid:
+            recent.append(row)
+            continue
+        plat_k = str(row.get("platform") or "").strip().casefold()
+        dedup_k = (plat_k, vid)
+        try:
+            obs_h = float(row.get("observation_hours") or 0.0)
+        except (TypeError, ValueError):
+            obs_h = 0.0
+        cap_s = str(row.get("captured_at") or row.get("date") or "")
+        rank = (obs_h, cap_s, idx_r)
+        prev = dedup_map.get(dedup_k)
+        if prev is None or rank > prev[0]:
+            dedup_map[dedup_k] = (rank, row)
+    recent.extend(pair[1] for pair in sorted(dedup_map.values(), key=lambda x: x[0][2]))
+
     cohorts: dict[tuple[str, float, str, int], dict[str, list[int]]] = {}
     cohort_video_ids: dict[tuple[str, float, str, int], set[str]] = {}
     for row in recent:
@@ -219,7 +315,29 @@ def generate_weekly_review(log_dir: Path, out_md: Optional[Path] = None, track: 
     active_path = _active_profile(log_dir, track)
     profile = read_json(active_path)
     candidates = refresh_candidates(log_dir, records, track)
-    diagnoses = [item for row in recent if (item := diagnose_edl_drop_off(row))]
+    diagnoses: List[Dict[str, Any]] = []
+    out_of_bounds_drops: List[str] = []
+    seen_diag_keys: set[tuple[str, str]] = set()
+    for row in recent:
+        item = diagnose_edl_drop_off(row)
+        if item is not None:
+            dk = (str(row.get("platform") or "").strip().casefold(), str(row.get("video_id") or row.get("title") or ""))
+            if dk not in seen_diag_keys:
+                seen_diag_keys.add(dk)
+                diagnoses.append(item)
+        elif row.get("drop_off_sec") is not None and row.get("edl_path"):
+            ep = Path(str(row["edl_path"]))
+            if ep.is_file():
+                try:
+                    edl_obj = json.loads(ep.read_text(encoding="utf-8"))
+                    _, upper_b = _edl_bounds(edl_obj)
+                    t_d = float(row["drop_off_sec"])
+                    if not math.isfinite(t_d) or t_d < 0.0 or (upper_b > 0.0 and t_d > upper_b + 1e-6):
+                        out_of_bounds_drops.append(
+                            f"《{row.get('title', '未命名')}》记录的滑走时间点 {t_d:.2f} 秒超出成片总时长（{upper_b:.2f} 秒），已跳过未瞎猜镜头"
+                        )
+                except Exception:
+                    pass
     lines = [
         f"# {'门店' if track == 'store' else '博主'}运营周复盘",
         "",
@@ -237,7 +355,10 @@ def generate_weekly_review(log_dir: Path, out_md: Optional[Path] = None, track: 
         lines.append(f"- {plat_zh} · 发布后 {hours:g} 小时 · {traf_zh} · 片长 {band}–{band + 15} 秒 · 共 {units} 条")
         for name, (numerator, denominator) in sorted(metrics.items()):
             label = METRIC_NAMES.get(name, name)
-            lines.append(f"  - {label}：{numerator}/{denominator}（{numerator / denominator:.2%}）")
+            if denominator > 0:
+                lines.append(f"  - {label}：{numerator}/{denominator}（{numerator / denominator:.2%}）")
+            else:
+                lines.append(f"  - {label}：{numerator}/{denominator}（分母为 0，暂不计算比例）")
     tagged_rows = [row for row in recent if str(row.get("attribution_code") or "").strip()]
     if tagged_rows:
         lines.extend(["", "## 已关联出片归因码的视频", ""])
@@ -247,14 +368,22 @@ def generate_weekly_review(log_dir: Path, out_md: Optional[Path] = None, track: 
                 f"- `{row['attribution_code']}` · 《{row.get('title', '未命名')}》"
                 + (f"（{plat_zh}）" if plat_zh else "")
             )
-    if diagnoses:
+    if diagnoses or out_of_bounds_drops:
         lines.extend(["", "## 观众滑走最集中的画面时间点（建议下次优先改这里）", ""])
+        role_labels = {
+            "a_roll": "真人出镜说话",
+            "code_broll": "代码动效/图解卡画面",
+            "b_roll": "特写/补拍画面",
+        }
         for item in diagnoses:
-            role_zh = "真人出镜说话" if item.get("track_role") == "a_roll" else "特写/补拍画面"
+            role_zh = role_labels.get(str(item.get("track_role") or ""), "特写/补拍画面")
+            purpose_cn = plain_cn_clip_purpose(item.get("purpose"), item.get("track_role")) or "展示画面"
             lines.append(
                 f"- 《{item['title']}》第 {item['drop_off_sec']:.1f} 秒滑走最多"
-                f"（对应镜头 {item['clip_span']}，{role_zh}·{item.get('purpose') or '展示画面'}，当时正在讲：「{item['sentence_text']}」）"
+                f"（对应镜头 {item['clip_span']}，{role_zh}·{purpose_cn}，当时正在讲：「{item['sentence_text']}」）"
             )
+        for alert_s in out_of_bounds_drops:
+            lines.append(f"- {alert_s}")
     lines.extend([
         "",
         "## 对比测试与下次沿用设置",
@@ -323,13 +452,15 @@ def main() -> None:
         print(activate_candidate(log_dir, load_records(log_dir / "records.jsonl"), args.activate_candidate))
         return
     if args.demo:
-        if args.track == "creator":
-            parser.error("复盘示例仅含门店轨数据。")
+        demo_track = args.track or "store"
         demo_root = log_dir.parent / "review-demos"
         demo_root.mkdir(parents=True, exist_ok=True)
-        log_dir = Path(tempfile.mkdtemp(prefix="store-", dir=demo_root))
-        for r in DEMO_RECORDS:
+        log_dir = Path(tempfile.mkdtemp(prefix=f"{demo_track}-", dir=demo_root))
+        demo_rows = CREATOR_DEMO_RECORDS if demo_track == "creator" else DEMO_RECORDS
+        for r in demo_rows:
             append_record(log_dir, dict(r))
+        generate_weekly_review(log_dir, track=demo_track)
+        return
     elif args.add_json:
         if args.add_json.lstrip().startswith("{"):
             rec = json.loads(args.add_json)

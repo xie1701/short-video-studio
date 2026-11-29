@@ -72,7 +72,7 @@ class StyleRhythmContractTests(unittest.TestCase):
         expected = {
             "style_01": {"ratio": 0.572, "opening": 3, "median": 1.87, "mode": "store_poster_burst",
                          "anim": "store_stagger_burst", "tilt": -5.0, "punch": 1.0},
-            "style_21": {"ratio": 0.756, "opening": 4, "median": 1.15, "mode": "store_detail_badge",
+            "style_21": {"ratio": 0.86, "opening": 4, "median": 1.15, "mode": "store_detail_badge",
                          "anim": "scale_in", "tilt": 0.0, "punch": 1.2},
         }
         for style_id, truth in expected.items():
@@ -144,7 +144,7 @@ class Style21RhythmTests(unittest.TestCase):
             self.assertGreaterEqual(right - left, 0.45 - 1e-6, f"单切点间隔过密: {left}->{right}")
 
         self.assertGreaterEqual(plan["broll_ratio_planned"], 0.60)
-        self.assertLessEqual(abs(plan["broll_ratio_planned"] - 0.756), 0.05, plan["broll_ratio_planned"])
+        self.assertLessEqual(abs(plan["broll_ratio_planned"] - 0.86), 0.05, plan["broll_ratio_planned"])
         self.assertIsNone(plan["degrade_reason"])
         self.assertGreater(plan["fast_cuts_under_1s_ratio"], 0.25, plan["fast_cuts_under_1s_ratio"])
 

@@ -161,11 +161,82 @@ def ensure_venv_and_deps(install_deps: bool, install_heavy_ml: bool) -> tuple[st
     return active_py, install_ok
 
 
-def ensure_sensevoice_ready(active_py: str) -> bool:
-    """确保 SenseVoice 模型就绪（离线包内置 > 用户级目录 > Cola 自带）。
+SENSEVOICE_MODEL_SUBDIR = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+
+
+def _venv_py_hint(sys_name: Optional[str] = None) -> str:
+    name = sys_name or platform.system()
+    if name == "Windows":
+        return r"%USERPROFILE%\.short-video-studio\venv\Scripts\python.exe"
+    return '"$HOME/.short-video-studio/venv/bin/python"'
+
+
+def _download_sensevoice_model(target_dir: Path) -> bool:
+    """按需从国内 HuggingFace 镜像或 GitHub 发布包拉取 SenseVoice int8 模型，无网/超时安全降级不阻塞。"""
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    onnx_dst = target_dir / "model.int8.onnx"
+    tok_dst = target_dir / "tokens.txt"
+    if onnx_dst.is_file() and onnx_dst.stat().st_size > 10_000_000 and tok_dst.is_file():
+        return True
+
+    hf_base = os.environ.get("HF_ENDPOINT", HF_CHINA_MIRROR).rstrip("/")
+    repo_id = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+    direct_pairs = [
+        (
+            f"{hf_base}/{repo_id}/resolve/main/model.int8.onnx",
+            f"{hf_base}/{repo_id}/resolve/main/tokens.txt",
+        ),
+    ]
+    ua = {"User-Agent": "short-video-studio-setup/1.0"}
+    for onnx_url, tok_url in direct_pairs:
+        try:
+            print(f"[setup] 正在按需拉取 SenseVoice 模型 ({hf_base}) ...")
+            with tempfile.TemporaryDirectory(prefix="svs_sv_dl_", dir=target_dir.parent) as td:
+                tmp_tok = Path(td) / "tokens.txt"
+                tmp_onnx = Path(td) / "model.int8.onnx"
+                for url, dst in ((tok_url, tmp_tok), (onnx_url, tmp_onnx)):
+                    req = urllib.request.Request(url, headers=ua)
+                    with urllib.request.urlopen(req, timeout=25) as resp, dst.open("wb") as fh:
+                        shutil.copyfileobj(resp, fh)
+                if tmp_onnx.stat().st_size > 10_000_000 and tmp_tok.stat().st_size > 100:
+                    shutil.move(str(tmp_tok), str(tok_dst))
+                    shutil.move(str(tmp_onnx), str(onnx_dst))
+                    return True
+        except Exception as exc:
+            print(f"[setup] [WARN] SenseVoice 镜像拉取失败（可稍后离线手动放置，不影响基础使用）：{exc}")
+
+    tbz_url = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{SENSEVOICE_MODEL_SUBDIR}.tar.bz2"
+    try:
+        print("[setup] 尝试从 GitHub Releases 拉取 SenseVoice 压缩包...")
+        with tempfile.TemporaryDirectory(prefix="svs_sv_tbz_", dir=target_dir.parent) as td:
+            arc_p = Path(td) / "sv.tar.bz2"
+            req = urllib.request.Request(tbz_url, headers=ua)
+            with urllib.request.urlopen(req, timeout=30) as resp, arc_p.open("wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            with tarfile.open(arc_p, "r:bz2") as tf:
+                for member in tf.getmembers():
+                    bn = Path(member.name).name
+                    if bn in ("model.int8.onnx", "tokens.txt") and member.isfile():
+                        src_f = tf.extractfile(member)
+                        if src_f is not None:
+                            with (target_dir / bn).open("wb") as out_f:
+                                shutil.copyfileobj(src_f, out_f)
+            if onnx_dst.is_file() and onnx_dst.stat().st_size > 10_000_000 and tok_dst.is_file():
+                return True
+    except Exception as exc:
+        print(f"[setup] [WARN] SenseVoice 官方源拉取失败（不影响核心安装与 Whisper 兜底）：{exc}")
+    return False
+
+
+def ensure_sensevoice_ready(active_py: str, download: bool = False, offline: bool = False) -> bool:
+    """确保 SenseVoice 模型就绪（离线包内置 > 用户级目录 > Cola 自带 > 可选按需拉取）。
 
     这个模型约 240 MB，`model.int8.onnx` + `tokens.txt` 两件就够。
-    找不到就明说「会用 whisper 兜底」，不许静默当成功。
+    找不到就明说「会用 whisper 兜底」，不许静默当成功，也绝不在无网环境阻塞安装。
     """
     try:
         import asr_sensevoice
@@ -176,12 +247,21 @@ def ensure_sensevoice_ready(active_py: str) -> bool:
     if ok:
         print(f"[setup] 主转写引擎 SenseVoice 就绪：{why}")
         return True
+    if download and not offline:
+        models_dir = Path.home() / ".short-video-studio" / "models" / SENSEVOICE_MODEL_SUBDIR
+        if _download_sensevoice_model(models_dir):
+            ok2, why2 = asr_sensevoice.available()
+            if ok2:
+                print(f"[setup] 主转写引擎 SenseVoice 已按需拉取就绪：{why2}")
+                return True
+    elif download and offline:
+        print("[setup] 当前处于 --offline 离线模式，跳过联网拉取 SenseVoice 模型。")
     print(f"[setup] [WARN] SenseVoice 不可用：{why}")
     print("[setup] 影响：转写会回落到 faster-whisper（粤语素材会明显更差、且慢 20 倍以上）")
     return False
 
 
-def ensure_whisper_model_ready(active_py: str, model_size: str = "small") -> bool:
+def ensure_whisper_model_ready(active_py: str, model_size: str = "small", offline: bool = False) -> bool:
     """确保至少有一份本地 Whisper 语音模型就绪（离线包内置 > 本机缓存 > hf-mirror 国内高速预拉取）。"""
     bundled = resolve_bundled_whisper_model(model_size)
     if bundled is not None:
@@ -191,6 +271,9 @@ def ensure_whisper_model_ready(active_py: str, model_size: str = "small") -> boo
     if cached:
         print(f"[setup] 已检测到本机缓存 Whisper 模型: {cached}")
         return True
+    if offline:
+        print(f"[setup] 当前处于 --offline 离线模式，跳过在线拉取 faster-whisper-{model_size}。")
+        return False
     print(f"[setup] 正在通过国内镜像 ({HF_CHINA_MIRROR}) 预下载语音识别模型 faster-whisper-{model_size} ...")
     env = os.environ.copy()
     env.setdefault("HF_ENDPOINT", HF_CHINA_MIRROR)
@@ -233,7 +316,9 @@ def main() -> None:
     parser.add_argument("--init-fonts", action="store_true", help="检测并归集已核验的免费商用中文字体到 assets/fonts/")
     parser.add_argument("--install-deps", action="store_true", help="创建 venv 并优先离线/国内镜像安装核心 Python 依赖")
     parser.add_argument("--install-ml", action="store_true", help="额外安装 faster-whisper 与 librosa")
+    parser.add_argument("--download-sensevoice", action="store_true", help="可选：按需拉取 SenseVoice 主转写模型（无网失败不阻塞安装）")
     parser.add_argument("--download-whisper-model", default="", help="可选：通过 hf-mirror 预下载指定 Whisper 模型（如 small）")
+    parser.add_argument("--offline", action="store_true", help="纯离线模式：跳过所有联网模型拉取")
     parser.add_argument("--install-node-tools", action="store_true", help="通过淘宝 npmmirror 检查并安装全局 HyperFrames CLI")
     parser.add_argument("--init-browser", action="store_true", help="准备轻量 playwright-core 无头渲染桥（优先离线包，否则走淘宝源）")
     args = parser.parse_args()
@@ -309,12 +394,22 @@ def main() -> None:
     )
 
     if not args.check_only and args.download_whisper_model and pkg_status.get("faster_whisper"):
-        ensure_whisper_model_ready(active_py, model_size=args.download_whisper_model)
+        ensure_whisper_model_ready(active_py, model_size=args.download_whisper_model, offline=args.offline)
 
-    if args.check_only:
-        ensure_sensevoice_ready(active_py)
+    sv_ready = ensure_sensevoice_ready(
+        active_py,
+        download=(not args.check_only and args.download_sensevoice),
+        offline=args.offline,
+    )
+    venv_py = _venv_py_hint(sys_name)
+    if not sv_ready:
+        print(
+            "[setup] SenseVoice 模型放置/按需拉取方式（约 240 MB，含 model.int8.onnx + tokens.txt）：\n"
+            f"        - 一键按需拉取：{venv_py} short-video-studio/scripts/check_and_setup.py --download-sensevoice\n"
+            "        - 离线手动放置：~/.short-video-studio/models/ 或 ~/.coli/models/ 或 <skill>/vendor/models/"
+        )
     cached_wm = find_cached_whisper_model()
-    print(f"Whisper模型 : {cached_wm or '未预置（首次转写将走 hf-mirror 国内镜像自动拉取）'}")
+    print(f"Whisper模型 : {cached_wm or '未预置（首次转写将走 hf-mirror 国内镜像自动拉取；可用 --download-whisper-model small 预装）'}")
 
     core_missing = [p for p in ("PIL", "numpy", "scipy", "edge_tts") if not pkg_status.get(p)]
 
@@ -388,6 +483,21 @@ def main() -> None:
     if not install_ok or core_missing:
         print(f"\n[ERROR] 核心 Python 依赖缺失 ({core_missing})，请运行 `--install-deps` 修复。")
         sys.exit(1)
+
+    print("\n=== 可选组件与跨平台能力引导 ===")
+    if check_command("hyperframes") == "MISSING":
+        print(
+            "[引导] HyperFrames CLI 未安装（不影响基础静态网页工程导出）；"
+            "如需官方运行时预览/校验可执行：\n"
+            f"       {venv_py} short-video-studio/scripts/check_and_setup.py --install-node-tools"
+        )
+    if sys_name != "Darwin":
+        print(
+            f"[引导] 当前为非 macOS 平台 ({sys_name})：\n"
+            "       - 渲染、字幕、调色、混音与导出全链路正常可用；\n"
+            "       - Apple Vision 相关能力（OCR 黑盒、人脸居中取景、人像抠像）将自动降级为居中构图与人工签字核对；\n"
+            f"       - 运行 `{venv_py} short-video-studio/scripts/platform_probe.py` 可随时查看本机完整支持边界。"
+        )
 
     print("\n[OK] 环境检查与初始化完成。")
 

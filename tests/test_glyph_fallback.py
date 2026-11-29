@@ -2,7 +2,8 @@
 
 背景（用户实测 2026-11-24）：「阿里妈妈字体应该是不支持粤语文字的，很多字都显示不出来，换成思源宋体。」
 AlimamaShuHeiTi-Bold.otf 的 cmap 缺 10 个粤语常用字（佢 冇 咗 哋 啲 喺 嘅 嘢 嚟 𠮶），
-PIL/FreeType 不做字体回退，缺字直接画成空白 —— 这里锁住四条：自动回退、空链报错、门禁 fail-closed、.ttc 能加载。
+PIL/FreeType 不做字体回退，缺字直接画成空白 —— 这里锁住四条：自动回退（全部使用随仓合法开源可商用字体，零系统私有字体）、
+空链报错、门禁 fail-closed、粤语全 10 字真渲染零豆腐块。
 """
 
 import json
@@ -29,10 +30,12 @@ import render_mp4 as R  # noqa: E402
 import verify_glyph_coverage  # noqa: E402
 
 CANTONESE = "𠮶边就系我哋嘅厨房"
+CANTONESE_TEN = "佢冇咗哋啲喺嘅嘢嚟𠮶"
 ALIMAMA = str(ASSETS_DIR / "fonts" / "AlimamaShuHeiTi-Bold.otf")
 HEAVY = str(ASSETS_DIR / "fonts" / "SourceHanSerifCN-Heavy.otf")
-# 全机字体都画不出来的字（CJK 扩展 B 区的 𪚥），用来验 fail-closed
-UNCOVERABLE = "\U0002A6A5"
+PLANGOTHIC = str(ASSETS_DIR / "fonts" / "fallback" / "PlangothicP1-Regular.ttf")
+# 未收录的 Unicode 保留码点，用来验 fail-closed
+UNCOVERABLE = "\U0003FFFD"
 
 
 def ink_pixels(font, ch: str) -> int:
@@ -55,13 +58,14 @@ class GlyphFallbackTests(unittest.TestCase):
         # 阿里妈妈缺「嘅」→ 回落到随包的思源宋体
         f_kw = R.glyph_font_for("嘅", ALIMAMA, 75)
         self.assertEqual(Path(f_kw.path).name, "SourceHanSerifCN-Heavy.otf")
-        # 思源宋体也缺「𠮶」（U+2CA36）→ 落到系统 Heiti TC（.ttc index=0）
+        # 思源宋体也缺「𠮶」（U+20BB6）→ 落到随仓 SIL OFL 1.1 开源兜底字体 PlangothicP1-Regular.ttf
         f_ext = R.glyph_font_for("𠮶", ALIMAMA, 75)
-        self.assertEqual(Path(f_ext.path).name, "STHeiti Medium.ttc")
+        self.assertEqual(Path(f_ext.path).name, "PlangothicP1-Regular.ttf")
         # 字号不变（只换字体，不改大小）
         self.assertEqual(int(f_ext.size), 75)
-        # 回退字体必须真能画出墨迹（不是豆腐块/空白）
+        # 回退字体必须真能画出墨迹且不同于豆腐块（U+FFFE）
         self.assertGreater(ink_pixels(f_ext, "𠮶"), 0)
+        self.assertTrue(G._probe_has_glyph(PLANGOTHIC, 0, "𠮶"))
         # 回退链的有序性：每级只补前一级缺的字，不整体换字体
         ref, via = G.font_for_char("嘅", ALIMAMA)
         self.assertEqual(ref.filename, "SourceHanSerifCN-Heavy.otf")
@@ -122,16 +126,23 @@ class GlyphFallbackTests(unittest.TestCase):
         self.assertIn(UNCOVERABLE, doc["glyph_coverage"]["missing"])
         self.assertTrue(doc["glyph_coverage"]["missing_lines"])
 
-    # ── 4. .ttc 能正常加载（并取到正确字面） ──
-    def test_ttc_loads_and_covers_ext_b(self):
-        ttc = "/System/Library/Fonts/STHeiti Medium.ttc"
-        if not Path(ttc).is_file():
-            self.skipTest("本机没有 STHeiti Medium.ttc")
-        font = ImageFont.truetype(ttc, 75, index=0)
-        self.assertEqual(Path(font.path).name, "STHeiti Medium.ttc")
-        self.assertEqual(int(font.index), 0)
-        self.assertTrue(G.font_has_glyph(ttc, 0, "𠮶"))
+    # ── 4. 随仓开源 Ext-B 兜底字体覆盖扩展 B 区，且彻底阻断 STHeiti 等系统私有字体 ──
+    def test_open_ext_b_fallback_and_blocks_private_system_fonts(self):
+        self.assertTrue(Path(PLANGOTHIC).is_file(), f"缺少随仓开源兜底字体: {PLANGOTHIC}")
+        font = ImageFont.truetype(PLANGOTHIC, 75, index=0)
+        self.assertEqual(Path(font.path).name, "PlangothicP1-Regular.ttf")
+        self.assertTrue(G.font_has_glyph(PLANGOTHIC, 0, "𠮶"))
         self.assertGreater(ink_pixels(font, "𠮶"), 0)
+        self.assertTrue(G._probe_has_glyph(PLANGOTHIC, 0, "𠮶"))
+
+        # 回退链不得包含任何 STHeiti 或 /System/Library/Fonts 私有字体
+        chain = G.glyph_fallback_chain(strict=True)
+        self.assertTrue(chain)
+        for ref in chain:
+            self.assertNotIn("STHeiti", ref.filename)
+            self.assertNotIn("/System/Library/Fonts", ref.path)
+        self.assertIsNone(G.resolve_font_ref("STHeiti Medium.ttc"))
+        self.assertIsNone(G.resolve_font_ref("STHeiti Light.ttc"))
 
     # ── 5. 一行混排：缺字不空白，字号/基线一致 ──
     def test_cantonese_line_renders_without_blank_glyphs(self):
@@ -140,7 +151,7 @@ class GlyphFallbackTests(unittest.TestCase):
         tpl["bg_box"] = "none"
         font_px = int(tpl.get("font_size", 75))
         fonts_used = set()
-        for ch in CANTONESE:
+        for ch in CANTONESE + CANTONESE_TEN:
             font = R.glyph_font_for(ch, ALIMAMA, font_px)
             fonts_used.add(Path(font.path).name)
             self.assertEqual(int(font.size), font_px, f"「{ch}」字号被改了")
@@ -148,7 +159,8 @@ class GlyphFallbackTests(unittest.TestCase):
 
         self.assertIn("AlimamaShuHeiTi-Bold.otf", fonts_used)
         self.assertIn("SourceHanSerifCN-Heavy.otf", fonts_used)
-        self.assertIn("STHeiti Medium.ttc", fonts_used)
+        self.assertIn("PlangothicP1-Regular.ttf", fonts_used)
+        self.assertNotIn("STHeiti Medium.ttc", fonts_used)
 
         out = self.root / "line.png"
         w, h = R.render_subtitle_png({"text": CANTONESE, "keywords": [], "words": []}, tpl, ALIMAMA, out)

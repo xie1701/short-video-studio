@@ -19,9 +19,15 @@ from __future__ import annotations
 import json
 import math
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from common import find_bin
 
 # 纵向锚位：脸中心放在裁切窗高度的 44% 处（正中会头顶贴边，再高会显得"低头"）
 FACE_HEADROOM = 0.44
@@ -81,7 +87,7 @@ def _frame_key(media_path: str, at_sec: float) -> str:
 
 
 def _extract_frames(media_path: Path, at_secs: Iterable[float], out_dir: Path) -> List[Tuple[float, Path]]:
-    ffmpeg = "ffmpeg"
+    ffmpeg = find_bin("ffmpeg") or "ffmpeg"
     out: List[Tuple[float, Path]] = []
     for i, ts in enumerate(at_secs):
         png = out_dir / f"f{i:02d}.jpg"

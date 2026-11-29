@@ -40,7 +40,7 @@ _INVENTORY_FILENAME = "00_inventory.json"
 _GENERIC_FRAME8_MARKERS = ("夫妻店到" + "雇人断层", "夫妻店到" + "雇人", "01/02" + "/03")
 _BOUND_NOUN_SUFFIX_BEFORE_COPULA = frozenset("感性度率力化者员师家型制法")
 _HIGH_DENSITY_BEAT_STYLES = frozenset({"style_09", "style_15", "style_16", "style_19", "style_22", "style_24"})
-_DANGLING_HARD_PARTICLES = frozenset("的嘅地得之把被从向给和与在喺")
+_DANGLING_HARD_PARTICLES = frozenset("的嘅地得之把被从向给和与在喺是系係")
 _DANGLING_ASPECT_PARTICLES = frozenset("了咗着过")
 _CAMERAS = ("steady_hold", "slow_push_115", "side_shift_card", "punch_closeup", "jump_closeup", "slow_pull_115")
 _ROLES = ("hook", "setup", "twist", "framework", "proof", "cta")
@@ -1741,6 +1741,41 @@ def _guard_proposed_visual(
     return primitive, out
 
 
+def _extract_causal_diagram(
+    text: str,
+    sentences: List[Dict[str, Any]],
+    gp: Dict[str, Any],
+    extra_terms: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """捕获因果/先后结构短句（如 `因为...所以...` / `只要...就...` / `先...再...`），拆成语义图解双项。"""
+    if _NEGATION.search(text) or _CONTRAST.search(text) or _ordinals(text) or _CTA.search(text):
+        return None
+    patterns = (
+        re.compile(r"因为(?P<a1>[^，,。！？!?]{2,18})[，,\s]*(?:所以|因此)(?P<a2>[^。！？!?]{2,18})"),
+        re.compile(r"只要(?P<a1>[^，,。！？!?]{2,18})[，,\s]*就(?:会|能)?(?P<a2>[^。！？!?]{2,18})"),
+        re.compile(r"先(?P<a1>[^，,。！？!?]{2,14})[，,\s]*再(?P<a2>[^。！？!?]{2,14})"),
+        re.compile(r"(?P<a1>[^，,。！？!?]{2,16})[，,\s]*(?:从而|才能|就会)(?P<a2>[^。！？!?]{2,16})"),
+    )
+    for pat in patterns:
+        m = pat.search(text)
+        if not m:
+            continue
+        p1 = _short_conclusion(m.group("a1"), sentences, allow_tail=False, extra_terms=extra_terms)
+        p2 = _short_conclusion(m.group("a2"), sentences, allow_tail=False, extra_terms=extra_terms)
+        if p1 and p2 and p1 != p2 and _display_length(p1) <= _DISPLAY_LIMIT and _display_length(p2) <= _DISPLAY_LIMIT:
+            errs: List[str] = []
+            vis = _validate_copy(_visual_copy(p2, (p1, p2), ""), "visual_copy", sentences, errs)
+            if not errs:
+                return vis
+    return None
+
+
+_EXTRA_CONTRAST = re.compile(
+    r"(?:与其(?P<rejected>[^，,。！？!?]{2,16})[，,\s]*不如(?P<accepted>[^。！？!?]{2,18})"
+    r"|(?:不要|别|与其)(?P<rej2>[^，,。！？!?]{2,14})[，,\s]*(?:而要|直接|就|要)(?P<acc2>[^。！？!?]{2,16}))"
+)
+
+
 def _propose(
     text: str, sentences: List[Dict[str, Any]], store: bool, opening: bool, behind: bool,
     gp: Optional[Dict[str, Any]] = None,
@@ -1761,6 +1796,15 @@ def _propose(
             sides = (f"✕ {rejected}", f"✓ {accepted}")
             return _guard_proposed_visual("concept_split_card", _visual_copy(subject or accepted, sides, accepted), text, extra_terms)
         return "plain_bridge", _visual_copy()
+
+    if extra_c := _EXTRA_CONTRAST.search(text):
+        left = extra_c.group("rejected") or extra_c.group("rej2") or ""
+        right = extra_c.group("accepted") or extra_c.group("acc2") or ""
+        rejected = _short_conclusion(left, sentences, allow_tail=False, extra_terms=extra_terms)
+        accepted = _short_conclusion(right, sentences, allow_tail=False, extra_terms=extra_terms)
+        if rejected and accepted and rejected != accepted:
+            sides = (f"✕ {rejected}", f"✓ {accepted}")
+            return _guard_proposed_visual("concept_split_card", _visual_copy(accepted, sides, accepted), text, extra_terms)
 
     if contrast or len(_NEGATION.findall(text)) >= 2:
         negations = _negation_items(text, contrast, extra_terms=extra_terms)
@@ -1785,6 +1829,8 @@ def _propose(
             return _guard_proposed_visual("semantic_diagram_card", trio_vis, text, extra_terms)
         if couplet_vis := _extract_couplet_diagram(text, sentences, gp_info, extra_terms=extra_terms):
             return _guard_proposed_visual("semantic_diagram_card", couplet_vis, text, extra_terms)
+        if causal_vis := _extract_causal_diagram(text, sentences, gp_info, extra_terms=extra_terms):
+            return _guard_proposed_visual("semantic_diagram_card", causal_vis, text, extra_terms)
 
     if store:
         lead = _LIST_LEAD.search(text)
@@ -2003,6 +2049,7 @@ def _music_cues(
 
 
 _DANGLING_TAIL_CHARS = _DANGLING_HARD_PARTICLES | _DANGLING_ASPECT_PARTICLES
+_DANGLING_HEAD_CHECK_CHARS = frozenset("的嘅地得之把被从向给和与在喺了咗着过")
 _DANGLING_1CHAR_TAIL_POS = frozenset({
     "v", "vg", "a", "ag", "b", "d", "dg", "p", "c", "u", "uj", "ug", "ud", "ul", "uz", "y", "zg", "r", "q", "tg", "ng",
 })
@@ -2011,7 +2058,7 @@ _NON_ENTITY_POS = frozenset({
 })
 _ORDINAL_ONLY_RE = re.compile(r"^第[零〇一二两三四五六七八九十百千万亿0-9]+[点条步项个位次]?$")
 _NOUN_ENTITY_POS = frozenset({"n", "nr", "ns", "nt", "nz", "nrt", "vn", "eng"})
-_COPULA_DE_END_RE = re.compile(r"(?:出来|下来|起来|进去|过来|回来|出去)的$")
+_COPULA_DE_END_RE = re.compile(r"(?:(?:出来|下来|起来|进去|过来|回来|出去)的|实事求是)$")
 _SHOWCASE_VERBS = frozenset({"做", "卖", "有", "主打", "包括", "供应", "提供", "推出"})
 _PERSONAL_PRONOUNS = frozenset({
     "我", "你", "他", "她", "它", "佢", "咱", "咱们", "咱們",
@@ -2486,7 +2533,7 @@ def _clean_sent_keywords(
         k = str(kw or "").strip()
         if not (min_len <= len(k) <= max_len):
             continue
-        if k[-1] in _DANGLING_TAIL_CHARS or k[0] in _DANGLING_TAIL_CHARS:
+        if (k[-1] in _DANGLING_TAIL_CHARS and not _COPULA_DE_END_RE.search(k)) or k[0] in _DANGLING_HEAD_CHECK_CHARS:
             continue
         if sent_text and _breaks_atomic_or_word_boundary(k, sent_text, extra_terms=extra_terms):
             continue
@@ -2554,7 +2601,7 @@ def _extract_noun_entities(
             return
         if c in _PERSONAL_PRONOUNS or c in _SHOWCASE_VERBS:
             return
-        if c[-1] in _DANGLING_TAIL_CHARS or c[0] in _DANGLING_TAIL_CHARS:
+        if (c[-1] in _DANGLING_TAIL_CHARS and not _COPULA_DE_END_RE.search(c)) or c[0] in _DANGLING_HEAD_CHECK_CHARS:
             return
         if _is_trivial_lead_or_ordinal(c, s):
             return
@@ -2647,7 +2694,7 @@ def _extract_safe_punch(
         c = str(cand or "").strip().lstrip("✕✓ ")
         if not (2 <= len(c) <= max_chars):
             return False
-        if c[-1] in _DANGLING_TAIL_CHARS or c[0] in _DANGLING_TAIL_CHARS:
+        if (c[-1] in _DANGLING_TAIL_CHARS and not _COPULA_DE_END_RE.search(c)) or c[0] in _DANGLING_HEAD_CHECK_CHARS:
             return False
         if sent_text:
             if _breaks_atomic_or_word_boundary(c, sent_text, extra_terms=extra_terms):
@@ -2734,7 +2781,7 @@ def _snap_phrase_to_boundary(
     eff_cap = max_chars + (2 if allow_plus_two else 0)
     clauses = [c.strip(_TRIM) for c in _CLAUSE.split(raw) if _strip_clause_punct(c)]
 
-    _LEADING_STRIP_PARTICLES = _DANGLING_HARD_PARTICLES - frozenset("的嘅地得")
+    _LEADING_STRIP_PARTICLES = _DANGLING_HARD_PARTICLES - frozenset("的嘅地得是系係")
 
     def _trim_edges(s: str) -> str:
         cs = _strip_clause_punct(s)
@@ -3451,7 +3498,8 @@ def _build_style_scene_beats(
         lay["panel_subtitle"] = panel_sub
         lay["quote_text"] = quote_ex
         lay["panel_lines"] = panel_lines
-        lay["citation"] = f"—— {punch}" if punch else ""
+        real_cit = str(vc.get("citation") or vc.get("source") or "").strip()
+        lay["citation"] = real_cit if (real_cit and real_cit != punch) else ""
 
         if mode == "paper_outline_pip":
             raw_items: List[str] = []
@@ -3688,12 +3736,6 @@ def _build_style_callouts(
         pick = None
         for cand in ranked:
             _, idx_s, seg_s, seg_e, sent = cand
-            cs = round(seg_s, 3)
-            ce = round(min(seg_e, cs + 2.8), 3)
-            if ce - cs < 1.55:
-                continue
-            if any(min(ce, ow_e + 0.5) - max(cs, ow_s - 0.5) > 0.0 for ow_s, ow_e in chosen_wins):
-                continue
             s_txt_co = str(sent.get("text") or "")
             act = _act_for_sent(sent) or {}
             vc = act.get("visual_copy") or {}
@@ -3701,7 +3743,7 @@ def _build_style_callouts(
             if (
                 2 <= len(raw_hl) <= 8
                 and not _is_dangling_head(raw_hl)
-                and raw_hl[-1:] not in _DANGLING_TAIL_CHARS
+                and (raw_hl[-1:] not in _DANGLING_TAIL_CHARS or _COPULA_DE_END_RE.search(raw_hl))
                 and not _breaks_atomic_or_word_boundary(raw_hl, s_txt_co, extra_terms=prot_terms)
                 and not _is_trivial_lead_or_ordinal(raw_hl, s_txt_co)
             ):
@@ -3724,6 +3766,31 @@ def _build_style_callouts(
                 or _breaks_atomic_or_word_boundary(co_text, s_txt_co, extra_terms=prot_terms)
                 or _is_trivial_lead_or_ordinal(co_text, s_txt_co)
             ):
+                continue
+            cs = round(seg_s, 3)
+            words = sent.get("words") or []
+            if words and co_text:
+                clean_co = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", co_text)
+                joined_w = ""
+                w_spans: List[tuple[int, int, float]] = []
+                for w_obj in words:
+                    if not isinstance(w_obj, dict):
+                        continue
+                    wt = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(w_obj.get("word") or ""))
+                    if not wt:
+                        continue
+                    p0 = len(joined_w)
+                    joined_w += wt
+                    w_spans.append((p0, len(joined_w), float(w_obj.get("start_sec", seg_s))))
+                hit_p = joined_w.find(clean_co) if clean_co else -1
+                if hit_p >= 0:
+                    kw_st = next((wst for p0, p1, wst in w_spans if p0 <= hit_p < p1), None)
+                    if kw_st is not None:
+                        cs = round(max(seg_s, min(max(seg_s, seg_e - 1.55), kw_st - 0.08)), 3)
+            ce = round(min(seg_e, float(sent.get("end_sec", seg_e)), cs + 2.8), 3)
+            if ce - cs < 1.55:
+                continue
+            if any(min(ce, ow_e + 0.5) - max(cs, ow_s - 0.5) > 0.0 for ow_s, ow_e in chosen_wins):
                 continue
             pick = (cs, ce, sent, co_text, s_txt_co)
             break
@@ -3813,9 +3880,15 @@ def _build_cover_and_gbro_spec(
             if str(m_sid):
                 act_sent_map[str(m_sid)] = ps_txt
 
+    tail_sid = str(sentences[-1].get("id") or "") if len(sentences) >= 3 else ""
     act_highlights: List[tuple[str, str]] = []
     for a in acts:
         if a.get("primitive") in _QUIET_PRIMITIVES:
+            continue
+        if str(a.get("dramatic_role") or "").lower() == "cta":
+            continue
+        a_sids = [str(sid) for sid in (a.get("sentence_ids") or []) if str(sid)]
+        if tail_sid and a_sids and all(sid == tail_sid for sid in a_sids):
             continue
         h_raw = str(a["visual_copy"].get("headline") or (a["visual_copy"].get("items") or [""])[0]).lstrip("✕✓ ").strip()
         if len(h_raw) < 2 or h_raw == head_t:
@@ -3832,13 +3905,13 @@ def _build_cover_and_gbro_spec(
         act_highlights.append((h_raw, act_src or h_raw))
 
     if act_highlights:
-        badge_raw, badge_src = act_highlights[(style_num - 1) % len(act_highlights)]
+        badge_raw, badge_src = act_highlights[0]
         badge_t = (
             badge_raw
             if (
                 2 <= len(badge_raw) <= 8
                 and not _is_dangling_head(badge_raw)
-                and badge_raw[-1] not in _DANGLING_TAIL_CHARS
+                and (badge_raw[-1] not in _DANGLING_TAIL_CHARS or _COPULA_DE_END_RE.search(badge_raw))
                 and not _breaks_atomic_or_word_boundary(badge_raw, badge_src, extra_terms=prot_terms)
                 and not _is_trivial_lead_or_ordinal(badge_raw, badge_src)
             )
@@ -3848,21 +3921,27 @@ def _build_cover_and_gbro_spec(
             )
         )
     elif len(sentences) > 1:
+        core_pool = sentences[1:-1] if len(sentences) >= 3 else sentences[1:]
         badge_t = _snap_phrase_to_boundary(
-            str(sentences[1].get("text") or ""), max_chars=8, fallback="一线全拆解", allow_plus_two=False, prefer_content=True,
+            str(core_pool[0].get("text") or ""), max_chars=8, fallback="一线全拆解", allow_plus_two=False, prefer_content=True,
             extra_terms=prot_terms,
         )
     else:
         badge_t = "一线全拆解"
     if badge_t == head_t:
-        badge_t = _snap_phrase_to_boundary(
-            str(sentences[-1].get("text") or "") if len(sentences) > 1 else "",
-            max_chars=8,
-            fallback="实战全复盘",
-            allow_plus_two=False,
-            prefer_content=True,
-            extra_terms=prot_terms,
-        )
+        non_cta_pool = sentences[1:-1] if len(sentences) >= 3 else sentences[:-1]
+        for s_cand in non_cta_pool[:3]:
+            cand_b = _snap_phrase_to_boundary(
+                str(s_cand.get("text") or ""),
+                max_chars=8,
+                fallback="",
+                allow_plus_two=False,
+                prefer_content=True,
+                extra_terms=prot_terms,
+            )
+            if cand_b and cand_b != head_t:
+                badge_t = cand_b
+                break
         if badge_t == head_t:
             badge_t = "实拍全拆解" if store else "核心全复盘"
 
@@ -4048,6 +4127,7 @@ def generate_deterministic_director_plan(
     had_breath = False
     end_zoom = 1.0
     prev_cam = "steady_hold"
+    single_person = not pool
     for index, (group, primitive, visual) in enumerate(candidates):
         highlight = index in highlights
         dur_act = max(0.1, _span(group)[1] - _span(group)[0])
@@ -4071,6 +4151,16 @@ def generate_deterministic_director_plan(
             elif dur_act >= 1.5 and prev_cam != "slow_pull_115":
                 camera = "slow_pull_115"
                 end_zoom = 1.00
+            elif single_person and prev_cam == "steady_hold" and dur_act >= 1.6:
+                if end_zoom > 1.02:
+                    camera = "slow_pull_115"
+                    end_zoom = 1.00
+                elif index > 0 and role in ("twist", "proof", "framework"):
+                    camera = "punch_closeup"
+                    end_zoom = 1.16
+                else:
+                    camera = "slow_push_115"
+                    end_zoom = 1.15
             else:
                 camera = "steady_hold"
                 end_zoom = 1.00
@@ -4086,15 +4176,30 @@ def generate_deterministic_director_plan(
                     camera = "slow_pull_115"
                     end_zoom = 1.00
                 elif index + 1 < len(candidates) and (index + 1) in highlights:
-                    # 下一幕马上要推近或侧移，呼吸幕先稳住等上一拍完全收稳，绝不连续连推弹回
-                    camera = "steady_hold"
-                    end_zoom = 1.00
+                    # 下一幕马上要推近或侧移，通常先稳住；单人口播若上一幕已是稳机且本幕>=1.6s，补缓推避免连静
+                    if single_person and prev_cam == "steady_hold" and dur_act >= 1.6:
+                        camera = "slow_push_115"
+                        end_zoom = 1.15
+                    else:
+                        camera = "steady_hold"
+                        end_zoom = 1.00
                 else:
                     camera = "slow_push_115"
                     end_zoom = 1.15
             else:
-                camera = "steady_hold"
-                end_zoom = 1.00
+                if single_person and dur_act >= 1.6:
+                    if end_zoom > 1.02:
+                        camera = "slow_pull_115"
+                        end_zoom = 1.00
+                    elif prev_cam == "steady_hold":
+                        camera = "slow_push_115"
+                        end_zoom = 1.15
+                    else:
+                        camera = "steady_hold"
+                        end_zoom = 1.00
+                else:
+                    camera = "steady_hold"
+                    end_zoom = 1.00
         prev_cam = camera
         kw_hits = _match_broll_keywords(group, pool)
         lock_prims = {

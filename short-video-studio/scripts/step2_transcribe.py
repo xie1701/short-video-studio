@@ -106,23 +106,99 @@ def is_filler_or_director_cue(text: str) -> bool:
     return any(fw == cleaned or (len(cleaned) <= 5 and fw in cleaned) for fw in FILLER_WORDS)
 
 
+_KW_PSEG_TOK = None
+
+_KW_STOP_WORDS = _ASR_STOP_WORDS | {
+    "别人", "这么", "那么", "一样", "一种", "一次", "一句", "一遍", "一点", "一下",
+    "开始", "继续", "决定", "愿意", "需要", "应该", "可能", "不是", "不会", "不能",
+    "不要", "没有", "不用", "真正", "常见", "有用", "做法", "问题", "东西", "地方",
+    "时候", "下来", "出来", "起来", "下去", "回来", "过去", "之后", "以后", "之前",
+    "以前", "欢迎", "交流", "告诉", "觉得", "比如", "但是", "然而", "不过", "只是",
+}
+_KW_BAD_TAIL_CHARS = frozenset("的嘅地得之把被从向给俾在喺了咗着过这那呢嗰𠮶而却才就都还很太更是为")
+_KW_BAD_HEAD_CHARS = frozenset("的嘅地得之把被从向给俾在喺了咗着过而却才就都")
+
+
+def _get_kw_pseg_tokenizer() -> Any:
+    global _KW_PSEG_TOK
+    if _KW_PSEG_TOK is None:
+        try:
+            import jieba  # type: ignore
+            import jieba.posseg as pseg  # type: ignore
+
+            _KW_PSEG_TOK = pseg.POSTokenizer(jieba.Tokenizer())
+        except Exception:
+            _KW_PSEG_TOK = False
+    return _KW_PSEG_TOK or None
+
+
 def extract_auto_keywords(text: str) -> List[str]:
-    """按标点/虚词边界与数字量词模式提取完整中文实词短语，绝不 4 字贪婪盲切半截词。"""
+    """按 jieba 真实词边界与完整数字量词模式提取 2–5 字实词关键词，绝不盲切半截词或丢失数字。"""
+    src = str(text or "").strip()
+    if not src:
+        return []
     kws: List[str] = []
-    # 1. 优先捕获带单位的数字或时间词
-    for m in re.finditer(r"([0-9一二三四五六七八九十百千万两半\.]+[元块万千百十个年天月日%倍次度件斤克米小时分钟秒]+)", text):
-        tok = m.group(1)
-        if tok not in kws:
-            kws.append(tok)
-    # 2. 按虚词、连接词及标点分割语义块，从连续块尾提取 2–4 字完整名动词
-    clauses = re.split(r"[，。！？、；：“”‘’（）().,!?;:\s]+|[的了吗呢吧啊呀就把被给从向用凭靠为和与跟而却才都还很太更最]+", text)
-    for cl in clauses:
-        sub = "".join(ch for ch in cl if "\u4e00" <= ch <= "\u9fff")
-        if len(sub) < 2:
+
+    def _add_kw(tok: str) -> None:
+        t = re.sub(r"[\s，。！？、；：“”‘’（）().,!?;:\"'《》【】\[\]]+", "", str(tok or ""))
+        if len(t) < 2 or len(t) > 6:
+            return
+        if t in _KW_STOP_WORDS or t in kws:
+            return
+        if t[0] in _KW_BAD_HEAD_CHARS or t[-1] in _KW_BAD_TAIL_CHARS:
+            return
+        if any(t in existing or existing in t for existing in kws):
+            return
+        kws.append(t)
+
+    # 1. 优先捕获带单位的数字或时间词（含可选「前/后/第/每」等限定前缀，如「前3秒」「第1步」）
+    for m in re.finditer(
+        r"(?:[前后第每头](?=[0-9一二两三四五六七八九十]))?(?:[0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十百千万两半]+)"
+        r"[元块万千百十个年天月日%倍次度件斤克米小时分钟秒步遍]+",
+        src,
+    ):
+        tok_n = m.group(0)
+        if tok_n in {"一个", "一种", "一次", "一句", "一遍", "一点", "一下", "一条", "两个", "一些"}:
             continue
-        tok = sub if len(sub) <= 4 else sub[-4:]
-        if tok not in _ASR_STOP_WORDS and tok not in kws and all(tok not in existing for existing in kws):
-            kws.append(tok)
+        _add_kw(tok_n)
+
+    # 2. 按隔离 jieba 词性边界提取完整实词与双词名/动名短语，杜绝 4 字强切与破词
+    pt = _get_kw_pseg_tokenizer()
+    if pt is not None:
+        pairs = [(str(w), str(f)) for w, f in pt.cut(src) if str(w).strip()]
+        # 合并紧邻的数字+单字单位（如 ('3','m'), ('秒','n')）与标准 2+2 实词组合（如 ('反差','v'), ('结果','n') / ('评论','n'), ('区','n')）
+        noun_like = {"n", "nr", "ns", "nt", "nz", "vn", "an"}
+        content_pos = noun_like | {"l", "i", "eng", "a", "v"}
+        # 第一轮优先收集名词/成语/英文/合词，第二轮补充 2+ 字动词/形容词
+        for round_idx in (0, 1):
+            for idx_w, (w, f) in enumerate(pairs):
+                if len(kws) >= 3:
+                    break
+                if f in ("x", "u", "uj", "ug", "ud", "ul", "uz", "uv", "p", "c", "d", "r", "y", "e", "o", "m", "q", "f", "t"):
+                    continue
+                if w in _KW_STOP_WORDS:
+                    continue
+                if round_idx == 0:
+                    if f in (noun_like | {"l", "i", "eng"}):
+                        if idx_w + 1 < len(pairs):
+                            w2, f2 = pairs[idx_w + 1]
+                            if f2 in noun_like and 3 <= len(w + w2) <= 5 and (w2 not in _KW_STOP_WORDS):
+                                _add_kw(w + w2)
+                        if len(w) >= 2:
+                            _add_kw(w)
+                    elif f in {"v", "a"} and len(w) >= 2 and idx_w + 1 < len(pairs):
+                        w2, f2 = pairs[idx_w + 1]
+                        if f2 in noun_like and 3 <= len(w + w2) <= 5 and len(w2) >= 2 and (w2 not in _KW_STOP_WORDS):
+                            _add_kw(w + w2)
+                else:
+                    if f in content_pos and len(w) >= 2:
+                        _add_kw(w)
+    else:
+        clauses = re.split(r"[，。！？、；：“”‘’（）().,!?;:\s]+|[的了吗呢吧啊呀就把被给从向用凭靠为和与跟而却才都还很太更最]+", src)
+        for cl in clauses:
+            sub = "".join(ch for ch in cl if "\u4e00" <= ch <= "\u9fff" or ch.isdigit())
+            if 2 <= len(sub) <= 4:
+                _add_kw(sub)
     return kws[:3]
 
 
@@ -462,12 +538,29 @@ def simplify_asr_segments(segments: List[Dict[str, Any]]) -> int:
 
 
 # 现场口令/废take的粤语与普通话写法。SenseVoice 出的是字面粤语，不认这些就会直接写进字幕。
+# 仅匹配明确场记口令（如「三二一」「二一组」「第三一组」「321开始」「action」「cut」），避免误砍「第三步」「第一天」「开始讲重点」等正常正文。
 _CUE_PREFIX_RE = re.compile(
     r"^\s*(?:[系係诶欸哎oOｋkK嚟咁嗯啊呀，,、 ]*)?"  # 口语起手
-    r"(?:第[一二三四五]组|第[一二三四]|[三二]一[组走]?|三二一|[一二三四五]组|321|action|开麦|开机|开始|cut|卡)[走组]?\s*[，,、。！!]?\s*",
+    r"(?:"
+    r"第[一二三四五](?:[，,、\s]*[一二三四五])?组"
+    r"|第[一二三四五](?:遍|次|条)(?=[，,、\s]|$)"
+    r"|(?:[三二]一[组走]?|三二一|321)(?:[走组]|开始)?"
+    r"|[一二三四五]组"
+    r"|(?<![A-Za-z0-9])action(?![A-Za-z0-9])"
+    r"|开麦|开机"
+    r"|(?<![A-Za-z0-9])cut(?![A-Za-z0-9])"
+    r"|卡(?=[，,、。！!\s]|$)"
+    r")[走组]?\s*[，,、。！!]?\s*",
     re.IGNORECASE,
 )
-_CUE_TAIL_RE = re.compile(r"(?:[，,、\s]*(?:ok|OK|okay|得|好|嚟|啦|开始|再来一次|再嚟一次))+\s*$", re.IGNORECASE)
+# 收尾口令须为明确场记词（ok/okay/再来一次/再嚟一次/粤语双字口令），或前带停顿且紧接场记词，绝不误砍正常句尾的「好/得/啦/开始」。
+_CUE_TAIL_RE = re.compile(
+    r"(?:"
+    r"[，,、\s]*(?:(?<![A-Za-z0-9])(?:ok|okay)(?![A-Za-z0-9])(?:[，,、\s]*(?:嚟|啦|得|好))?|再来一次|再嚟一次)"
+    r"|[，,、\s]+(?:得嚟|得啦|好啦|好嚟|嚟啦|(?:好|得|嚟|啦|开始)[，,、\s]*(?:再来一次|再嚟一次|(?<![A-Za-z0-9])(?:ok|okay)(?![A-Za-z0-9])))"
+    r")+\s*$",
+    re.IGNORECASE,
+)
 _YUE_NOISE_RE = re.compile(r"^(?:[系係诶欸嗯啊呀哦oOｋkK冇唔占嚟咁]{1,3}|[oO0]{1,2})$")
 # 「ok 嚟」「o 」「诶」这种纯语气起手：整段如果去掉它只剩语气词/极短，就别留
 _YUE_LEAD_NOISE_RE = re.compile(r"^\s*(?:ok|OK|okay|o|O|诶|欸|哎|嗯|啊|呀|嚟|咁)[\s，,、]*", re.IGNORECASE)
@@ -492,6 +585,125 @@ def clean_cue_noise(text: str) -> str:
         t = _CUE_TAIL_RE.sub("", t)
     # 只清起手多余的标点与空白：句尾的「。」「？」是真标点，不能一起削掉
     return t.lstrip("，,、；;：: ").strip()
+
+
+def _sync_segment_after_cue_trim(
+    seg: Dict[str, Any],
+    raw_text: str,
+    cleaned_text: str,
+) -> bool:
+    """裁剪片头/片尾口令后，同步裁剪 seg['words']、校准 start_sec/end_sec 与 keywords。
+    返回 False 表示裁剪后已无有效时间区间或有效词，调用方应丢弃该段。
+    """
+    raw_chars = _extract_clean_chars(raw_text)
+    clean_chars = _extract_clean_chars(cleaned_text)
+    if not clean_chars:
+        return False
+    raw_str = "".join(raw_chars)
+    clean_str = "".join(clean_chars)
+
+    has_times = ("start_sec" in seg and "end_sec" in seg)
+    orig_start = float(seg.get("start_sec") or 0.0)
+    orig_end = float(seg.get("end_sec") or 0.0)
+    orig_words = seg.get("words")
+
+    if isinstance(orig_words, list) and orig_words:
+        clean_tokens, _ = _word_content_spans(orig_words)
+        word_joined = "".join(clean_tokens)
+        m_pos = word_joined.find(clean_str)
+        if m_pos >= 0:
+            m_end = m_pos + len(clean_str)
+        else:
+            sm = difflib.SequenceMatcher(None, word_joined, clean_str)
+            blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+            if blocks:
+                m_pos = blocks[0].a
+                m_end = blocks[-1].a + blocks[-1].size
+            else:
+                m_pos, m_end = -1, -1
+
+        kept_words: List[Dict[str, Any]] = []
+        if m_pos >= 0 and m_end > m_pos:
+            pos = 0
+            for idx, w in enumerate(orig_words):
+                tok = clean_tokens[idx]
+                tok_len = len(tok)
+                w_s, w_e = pos, pos + tok_len
+                pos = w_e
+                if tok_len == 0:
+                    continue
+                ov_s = max(w_s, m_pos)
+                ov_e = min(w_e, m_end)
+                if ov_e <= ov_s:
+                    continue
+                w_new = dict(w)
+                if ov_s > w_s or ov_e < w_e:
+                    sub_tok = tok[ov_s - w_s : ov_e - w_s]
+                    if not sub_tok:
+                        continue
+                    t0 = float(w_new.get("start_sec", orig_start))
+                    t1 = float(w_new.get("end_sec", orig_end))
+                    span = max(0.01, t1 - t0)
+                    nt0 = t0 + span * ((ov_s - w_s) / tok_len)
+                    nt1 = t0 + span * ((ov_e - w_s) / tok_len)
+                    if nt1 <= nt0:
+                        nt1 = nt0 + 0.01
+                    w_new["word"] = sub_tok
+                    w_new["start_sec"] = round(nt0, 4)
+                    w_new["end_sec"] = round(nt1, 4)
+                kept_words.append(w_new)
+        else:
+            # 极端兜底：words 与文本拼写不一致时按字符比例收缩区间并重建 words
+            sub_idx = raw_str.find(clean_str)
+            dur = max(0.0, orig_end - orig_start)
+            if has_times and dur > 0.0 and raw_str and sub_idx >= 0:
+                n_start = round(orig_start + dur * (sub_idx / len(raw_str)), 4)
+                n_end = round(orig_start + dur * ((sub_idx + len(clean_str)) / len(raw_str)), 4)
+            else:
+                n_start, n_end = orig_start, orig_end
+            if has_times and n_end <= n_start:
+                return False
+            kws = extract_auto_keywords(cleaned_text)
+            seg["words"] = split_chars_energy_aligned(cleaned_text, n_start, n_end, kws)
+            seg["start_sec"] = round(n_start, 4)
+            seg["end_sec"] = round(n_end, 4)
+            seg["keywords"] = kws
+            return True
+
+        if not kept_words:
+            return False
+        seg["words"] = kept_words
+        if has_times:
+            w_start = float(kept_words[0].get("start_sec", orig_start))
+            w_end = float(kept_words[-1].get("end_sec", orig_end))
+            new_start = max(orig_start, w_start)
+            new_end = min(orig_end, w_end) if orig_end > orig_start else w_end
+            if new_end <= new_start:
+                return False
+            seg["start_sec"] = round(new_start, 4)
+            seg["end_sec"] = round(new_end, 4)
+    elif has_times:
+        if orig_end <= orig_start:
+            return False
+        dur = orig_end - orig_start
+        sub_idx = raw_str.find(clean_str)
+        if raw_str and sub_idx >= 0:
+            new_start = orig_start + dur * (sub_idx / len(raw_str))
+            new_end = orig_start + dur * ((sub_idx + len(clean_str)) / len(raw_str))
+        else:
+            ratio = min(1.0, len(clean_str) / max(1, len(raw_str)))
+            new_start = orig_start + dur * (1.0 - ratio)
+            new_end = orig_end
+        if new_end <= new_start + 1e-4:
+            return False
+        seg["start_sec"] = round(new_start, 4)
+        seg["end_sec"] = round(new_end, 4)
+
+    kws = extract_auto_keywords(cleaned_text)
+    seg["keywords"] = kws
+    if isinstance(seg.get("words"), list) and seg["words"]:
+        _mark_word_keywords(seg["words"], kws)
+    return True
 
 
 def sanitize_asr_segments(segments: List[Dict[str, Any]]) -> Dict[str, int]:
@@ -523,21 +735,21 @@ def sanitize_asr_segments(segments: List[Dict[str, Any]]) -> Dict[str, int]:
         if _YUE_NOISE_RE.match(norm) or _STUTTER_START_RE.match(norm):
             stats["garbage_dropped"] += 1
             continue
-        if _YUE_NOISE_RE.match(norm):
-            stats["garbage_dropped"] += 1
-            continue
         cleaned = clean_cue_noise(raw)
         prev_lead = None
         while prev_lead != cleaned:
             prev_lead = cleaned
             cleaned = _YUE_LEAD_NOISE_RE.sub("", cleaned).strip()
-        if cleaned and cleaned != raw:
+        if not cleaned or len(_CJK_RE.findall(cleaned)) < 2:
+            stats["garbage_dropped"] += 1
+            continue
+        if cleaned != raw:
+            if not _sync_segment_after_cue_trim(seg, raw, cleaned):
+                stats["garbage_dropped"] += 1
+                continue
             seg["text"] = cleaned
             raw = cleaned
             norm = _norm_text(cleaned)
-            if len(_CJK_RE.findall(raw)) < 2:
-                stats["garbage_dropped"] += 1
-                continue
         prev_norm = last_norm_by_src.get(src, "")
         if prev_norm and norm == prev_norm:
             stats["repeat_loop_dropped"] += 1
@@ -1110,6 +1322,7 @@ def filter_offcamera_and_retakes(
             continue
 
         group = [i]
+        half_restart_dropped: set = set()
         # 窗口从 5 句放宽到 12 句：真实现场「说错 → 停 → 重新讲」往往隔了十来句
         for pos_b in range(pos_a + 1, min(len(active_indices), pos_a + 12)):
             j = active_indices[pos_b]
@@ -1125,9 +1338,34 @@ def filter_offcamera_and_retakes(
                     common_pref += 1
                 else:
                     break
-            # 防排比句误杀：需整句高相似 >=0.76，或前缀重合>=5字且后句明显覆盖前句
-            if sim >= 0.76 or (common_pref >= 3 and len(cj) >= len(ci)):
+            # 半句未完结虚词重起：前句卡在 才/就/那/但/而/的 等虚词收尾，间隔<=2.0s 内后句以>=4字核心短语重起
+            _tail_particles = ("才", "就", "那", "但", "而", "的")
+            _half_restart = False
+            gap_ij = float(segments[j].get("start_sec") or 0.0) - float(segments[i].get("end_sec") or 0.0)
+            if (
+                ci[-1] in _tail_particles
+                and cj[-1] not in _tail_particles
+                and 0.0 <= gap_ij <= 2.0
+            ):
+                _m = difflib.SequenceMatcher(None, ci, cj).find_longest_match(0, len(ci), 0, len(cj))
+                if _m.size >= 4 and (_m.a + _m.size) >= len(ci) - 2 and _m.b <= 2:
+                    _half_restart = True
+            # 防排比句误杀：
+            # 1) 序号不同（第一种/第二种、第一点/第二点）或明显排比句不合并为重拍；
+            # 2) 需整句高相似 >=0.76，或前缀重合>=5字且后句完整承接（startsWith 或相似>=0.60），或半句虚词重起
+            _enum_a = re.match(r"^(第[一二三四五六七八九十\d]+[点条步种个件次]?)", ci)
+            _enum_b = re.match(r"^(第[一二三四五六七八九十\d]+[点条步种个件次]?)", cj)
+            _diff_enum_pair = bool(_enum_a and _enum_b and _enum_a.group(1) != _enum_b.group(1))
+            _prefix_retake = (
+                not _diff_enum_pair
+                and common_pref >= 5
+                and len(cj) >= len(ci)
+                and (cj.startswith(ci) or sim >= 0.60)
+            )
+            if (not _diff_enum_pair and sim >= 0.76) or _prefix_retake or _half_restart:
                 group.append(j)
+                if _half_restart:
+                    half_restart_dropped.add(i)
 
         if len(group) > 1:
             best_idx = group[0]
@@ -1138,7 +1376,10 @@ def filter_offcamera_and_retakes(
                 internal_pauses = sg["internal_pauses"] if sg else 0
                 ref_rms = primary_rms_by_source.get(seg_source_keys[gi], -20.0)
                 rms_db = sg["rms_db"] if sg else ref_rms
-                fluency_bonus = 8.0 if txt_c[-1:] not in ("呃", "啊", "那", "这") else -6.0
+                if gi in half_restart_dropped:
+                    fluency_bonus = -10.0
+                else:
+                    fluency_bonus = 8.0 if txt_c[-1:] not in ("呃", "啊", "那", "这") else -6.0
                 energy_pen = max(0.0, (ref_rms - rms_db) * 1.5)
                 sc = len(txt_c) * 1.4 + fluency_bonus - (internal_pauses * 5.0) - energy_pen + (order_k * 1.2)
                 if sc > best_score:

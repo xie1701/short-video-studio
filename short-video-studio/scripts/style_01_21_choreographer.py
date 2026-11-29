@@ -47,9 +47,9 @@ _FALLBACK_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "opening_beats": 3,
     },
     "style_21": {
-        "style_name_cn": "门店工艺快切 · 76% 实拍特写暖黄大字风",
-        "broll_target_ratio": 0.756,
-        "broll_ratio_band": (0.60, 0.906),
+        "style_name_cn": "门店工艺快切 · 86% 实拍特写暖黄大字风",
+        "broll_target_ratio": 0.86,
+        "broll_ratio_band": (0.75, 0.98),
         "opening_cuts_3s": 4,
         "median_shot_sec": 1.15,
         "opening_mode": "store_detail_badge",

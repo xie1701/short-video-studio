@@ -179,13 +179,14 @@ def audit_script_compliance(
 ) -> Dict[str, Any]:
     """
     对口播/转写句列表执行合规审校：
-    - 真人口播原声 (real_voice / asr / asr_whisper) 命中 must -> action="drop_sentence_or_reshoot"
+    - 真人口播原声 (real_voice / asr / asr_whisper / asr_sensevoice 等) 命中 must -> action="drop_sentence_or_reshoot"
     - 文本/配音脚本命中 must -> action="auto_rewrite_or_block"
     """
     is_real_voice = str(source_type) in (
         "real_voice",
         "asr",
         "asr_whisper",
+        "asr_sensevoice",
         "asr_script_forced",
         "asr_char_mapped",
         "vad_energy_aligned",
@@ -330,9 +331,10 @@ def _classify_asset_license(path: Path, asset_kind: str, pipeline_dir: Path,
             if resolved == loc_res or loc_res in resolved.parents:
                 return {
                     "source_tier": "local_private_self_use",
-                    "license": "本机自用/复刻私有挂载资产（非公开仓库 CC0，公开发布商用前请自行确认授权）",
-                    "commercial_ok": True,
+                    "license": "仅限本机自用，含未核验商用授权的本地私有素材，不可直接对外商用",
+                    "commercial_ok": False,
                     "commercial_verified": False,
+                    "self_use_ok": True,
                 }
         except Exception:
             pass
@@ -519,15 +521,24 @@ def build_asset_license_manifest(
 
     all_ok = (len(unregistered) == 0 and len(unverified_fonts) == 0 and len(entries) > 0)
     local_priv_cnt = sum(1 for e in entries if e.get("source_tier") == "local_private_self_use")
+    self_use_only = bool(
+        local_priv_cnt > 0
+        and len(entries) > 0
+        and all(
+            bool(e.get("exists")) and (bool(e.get("commercial_ok")) or bool(e.get("self_use_ok")))
+            for e in entries
+        )
+    )
     warnings: List[str] = [tts_commercial_notice] if tts_commercial_notice else []
     if local_priv_cnt > 0:
         warnings.append(
-            f"本片使用了本机私有挂载目录中的 {local_priv_cnt} 个音画资产（仅限自用/复刻参考，公开发布商用前请核验版权）"
+            f"仅限本机自用，含未核验商用授权的本地私有素材（{local_priv_cnt} 项），不可直接对外商用"
         )
     manifest = {
         "step": "asset_license_manifest",
         "passed": all_ok,
         "all_commercial_verified": bool(all_ok and local_priv_cnt == 0),
+        "self_use_only": self_use_only,
         "local_private_self_use_count": local_priv_cnt,
         "assets_count": len(entries),
         "total_assets": len(entries),

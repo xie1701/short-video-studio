@@ -211,7 +211,7 @@
       // 标准电影感逐行逐字打字机（复刻 style_16 / 03 / 14 / 20）
       const isLeftAlign = variant === "s16_blur_dark_typewriter" || variant === "s03_black_typewriter";
       const topY = variant === "s03_black_typewriter" ? 450 : 410;
-      const citation = String(cfg.citation || (subtitle ? `—— ${subtitle}` : "")).trim();
+      const citation = String(cfg.citation || "").trim();
       const dispLines = lines.slice(0, 5).map((s, i) => (i === 0 ? "“" + s : s));
       if (dispLines.length) dispLines[dispLines.length - 1] += "”";
       const totalChars = dispLines.reduce((a, b) => a + b.length, 0);
@@ -889,16 +889,19 @@
       }
 
       if (variant === "s21_lime_arrow") {
-        // style_21 头顶荧光黄绿超大粗字 + 红色动态手绘箭头/下划线
+        // style_21 荧光黄绿超大粗字 + 红色动态指向箭矢（按 cfg.y 定位并带真实箭头端帽）
+        const yTop = Math.max(160, Math.min(1100, Number(cfg.y || 240)));
         STAGE.innerHTML = `
-          <div style="position:absolute;left:70px;top:240px;width:940px;text-align:center;">
+          <div style="position:absolute;left:70px;top:${yTop}px;width:940px;text-align:center;">
             <div id="kc-t" class="font-sans stroke-heavy" style="font-size:108px;color:#D9F94D;letter-spacing:4px;opacity:0;">${esc(title.slice(0, 7))}</div>
-            <svg width="560" height="44" viewBox="0 0 560 44" style="display:block;margin:8px auto 0 auto;overflow:visible;">
-              <path id="kc-path" d="M 20 26 Q 280 4 540 22" fill="none" stroke="#EF4444" stroke-width="11" stroke-linecap="round" stroke-dasharray="560" stroke-dashoffset="560"/>
+            <svg width="560" height="58" viewBox="0 0 560 58" style="display:block;margin:8px auto 0 auto;overflow:visible;">
+              <path id="kc-path" d="M 28 36 Q 275 8 518 28" fill="none" stroke="#EF4444" stroke-width="11" stroke-linecap="round" stroke-dasharray="560" stroke-dashoffset="560"/>
+              <polygon id="kc-arrow-head" points="502,10 544,29 500,46" fill="#EF4444" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round" opacity="0"/>
             </svg>
           </div>`;
         const tEl = document.getElementById("kc-t");
         const pEl = document.getElementById("kc-path");
+        const hEl = document.getElementById("kc-arrow-head");
         return (t) => {
           const outA = 1 - clamp(prog(t, outFadeStart, DUR - outFadeStart));
           const p = easeOutBack(prog(t, 0.0, 0.34), 1.9);
@@ -907,6 +910,8 @@
           const sp = easeOutExpo(prog(t, 0.18, 0.45));
           pEl.setAttribute("stroke-dashoffset", String(Math.round(560 * (1 - sp))));
           pEl.style.opacity = String(outA);
+          const hp = easeOutBack(prog(t, 0.28, 0.46), 1.4);
+          hEl.setAttribute("opacity", String(clamp(hp) * outA));
         };
       }
 

@@ -348,6 +348,30 @@ class StyleSfxTruthTests(unittest.TestCase):
             self.assertGreater(wf.getnframes(), 48000)
         self.assertEqual(max((abs(b) for b in frames), default=0), 0)
 
+    # ── 10. 随仓平铺 CC0 命名只匹配本风格前缀，绝不跨风格借用 ─────────────
+    def test_flat_cc0_prefix_matching_rejects_cross_style_and_partial_prefix(self):
+        import os
+
+        old_env = os.environ.get("SVS_LOCAL_ASSETS_DIR")
+        os.environ["SVS_LOCAL_ASSETS_DIR"] = str(self.root / "empty_local")
+        try:
+            _write_wav(self.assets / "sound_vibe" / "sfx" / "style_01_transition.wav")
+            _write_wav(self.assets / "sound_vibe" / "sfx" / "style_10_accent.wav")
+            _write_wav(self.assets / "sound_vibe" / "sfx" / "style_01_ui.wav")
+
+            pool01 = step6_packaging.scan_style_sfx("style_01")
+            self.assertEqual(len(pool01.get("cut") or []), 1)
+            self.assertEqual(len(pool01.get("info") or []), 1)
+            self.assertFalse(pool01.get("accent"), "style_01 不得误扫 style_10_accent.wav")
+
+            self.assertEqual(step6_packaging.scan_style_sfx("style_1"), {}, "前缀 style_1 不得误命中 style_10")
+            self.assertEqual(step6_packaging.scan_style_sfx("style_02"), {}, "style_02 不得借用 style_01 平铺文件")
+        finally:
+            if old_env is not None:
+                os.environ["SVS_LOCAL_ASSETS_DIR"] = old_env
+            else:
+                os.environ.pop("SVS_LOCAL_ASSETS_DIR", None)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,15 @@ REM ============================================================================
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+if exist "%SCRIPT_DIR%\short-video-studio\vendor\bin\ffmpeg.exe" set "PATH=%SCRIPT_DIR%\short-video-studio\vendor\bin;%PATH%"
+
+set "PY_BIN=python"
+if exist "%USERPROFILE%\.short-video-studio\venv\Scripts\python.exe" (
+  set "PY_BIN=%USERPROFILE%\.short-video-studio\venv\Scripts\python.exe"
+) else (
+  where py >nul 2>nul
+  if not errorlevel 1 set "PY_BIN=py"
+)
 
 echo === 检查 HyperFrames 运行环境 ===
 where node >nul 2>nul
@@ -62,19 +71,20 @@ if "%CHOICE%"=="1" (
 
 if "%CHOICE%"=="2" (
   echo.
-  echo 常用风格推荐：style_14 ^(门店实景默认^) / style_11 ^(个人知识默认^) / style_21 ^(85%%门店特写^) / style_24 ^(100%%纯画面无出镜^)
+  echo 常用风格推荐：style_01 ^(门店实景默认^) / style_11 ^(个人知识默认^) / style_21 ^(85%%门店特写^) / style_24 ^(100%%纯画面无出镜^)
   set "STYLE_ID="
-  set /p "STYLE_ID=请输入风格编号 [直接回车默认 style_14]: "
-  if "!STYLE_ID!"=="" set "STYLE_ID=style_14"
+  set /p "STYLE_ID=请输入风格编号 [直接回车默认 style_01]: "
+  if "!STYLE_ID!"=="" set "STYLE_ID=style_01"
   set "TARGET=%SCRIPT_DIR%\hyperframes_!STYLE_ID!"
   set "APPLY_PY=%SCRIPT_DIR%\short-video-studio\scripts\apply_style_spectrum.py"
   if not exist "!APPLY_PY!" set "APPLY_PY=%USERPROFILE%\.claude\skills\short-video-studio\scripts\apply_style_spectrum.py"
+  if not exist "!APPLY_PY!" set "APPLY_PY=%USERPROFILE%\.gemini\config\skills\short-video-studio\scripts\apply_style_spectrum.py"
   if not exist "!APPLY_PY!" (
     echo [ERROR] 未找到 apply_style_spectrum.py，请选择 [1] 或 [3]。
     pause
     exit /b 1
   )
-  python "!APPLY_PY!" --style-id "!STYLE_ID!" --export-hyperframes "!TARGET!"
+  "!PY_BIN!" "!APPLY_PY!" --style-id "!STYLE_ID!" --export-hyperframes "!TARGET!"
   if errorlevel 1 (
     pause
     exit /b 1
@@ -119,9 +129,10 @@ if not "%P_DIR%"=="" (
   if not exist "%P_DIR%\hyperframes_draft\studio_export.json" (
     set "EXP_PY=%SCRIPT_DIR%\short-video-studio\scripts\export_hyperframes.py"
     if not exist "!EXP_PY!" set "EXP_PY=%USERPROFILE%\.claude\skills\short-video-studio\scripts\export_hyperframes.py"
+    if not exist "!EXP_PY!" set "EXP_PY=%USERPROFILE%\.gemini\config\skills\short-video-studio\scripts\export_hyperframes.py"
     if exist "!EXP_PY!" (
       echo ^>^>^> 检测到剪辑流水线目录，正在自动生成 HyperFrames 工程...
-      python "!EXP_PY!" --pipeline-dir "%P_DIR%"
+      "!PY_BIN!" "!EXP_PY!" --pipeline-dir "%P_DIR%"
       if errorlevel 1 (pause & exit /b 1)
     )
   )

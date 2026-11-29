@@ -25,18 +25,26 @@
 
 ## 二、 CC0 真实录制背景音乐、物理材质音效与程序化动效拟音
 
-### 1. CC0 1.0 真实录制配乐与物理音效 (`assets/sound_vibe/`)
-实拍流水线与 24 套风格谱统一采用由 `scripts/vibe_sound.py` 管理的 **Creative Commons 0 (CC0 1.0 公共领域)** 免版税真实录音素材（来源均为 Freesound CC0 公共领域录音，BGM 统一转为 48kHz AAC `.m4a` 并经真实波形起拍校准 `onset_offset_sec` / `beat_times_sec` / `downbeat_times_sec`；物理音效为 48kHz 16-bit PCM WAV）：
+### 1. CC0 1.0 真实录制与程序化原创配乐、物理音效 (`assets/sound_vibe/`)
+实拍流水线与 24 套风格谱统一采用由 `scripts/vibe_sound.py` 与 `dev_tools/build_sound_packs.py` 管理的 **Creative Commons 0 (CC0 1.0 公共领域)** 免版税可商用素材，全部 24 套风格（`style_01` ~ `style_24`）均随仓自带专属配乐与平铺物理音效，干净新机无需本机额外资产即可 100% 合规出片：
+- **BGM（48kHz 立体声 AAC `.m4a` + `_bgm.json` 精准拍点网格）**：
+  - 6 套 Freesound CC0 1.0 真实录制 Loop（`style_01`, `style_02`, `style_03`, `style_05`, `style_12`, `style_15`）
+  - 18 套随仓原创程序化器乐 CC0 1.0 Loop（`style_04`, `style_06` 情感钢琴 92bpm, `style_07`, `style_08`, `style_09`, `style_10`, `style_11` 博主默认清亮电钢 98bpm, `style_13`, `style_14`, `style_16`, `style_17`, `style_18`, `style_19`, `style_20` 国风五声拨弦, `style_21`, `style_22`, `style_23`, `style_24`），由 `dev_tools/build_sound_packs.py` 按各风格 BPM 与整数小节合成，无任何第三方版权依赖。
+- **双段配乐前奏引子（`dual_bgm_structure`）**：由 `scripts/step3_lock_audio.py` 按当前风格优先加载专属 `*_intro.*` 或实时程序化合成 CC0 和声律动引子，严禁跨风格借曲。
+- **物理材质 SFX（48kHz 16-bit PCM WAV，平铺于 `assets/sound_vibe/sfx/style_<NN>_<role>.wav`）**：
+  - 包含 16 个 Freesound CC0 1.0 真实物理采样 + 由 `dev_tools/build_sound_packs.py` 补充的其余风格专属物理建模材质音效（空气扫频转场、木质共振敲击、键轴/气泡 UI 提示、开场钟琴五度双音、收银小票连击），全部采用 **CC0 1.0 公共领域免版税授权**。
 
-| 代表流派样式 | 真实 BGM 来源 (Freesound ID · CC0) | 物理材质 SFX 来源 (Freesound ID · CC0) |
+| 代表流派样式 | 随仓 CC0 BGM 来源 (`CC0 1.0`) | 物理材质 SFX 来源 (`CC0 1.0`) |
 | :--- | :--- | :--- |
-| `style_01`（默认门店爆款风） | `fs:680113` Pop Guitar Loop Thing | `fs:585257` Swoosh-1 / `fs:704935` Wooden Tap / `fs:411462` Bubble Pop |
-| `style_02` | `fs:69195` Mix05 90BPM Hip-Hop Loop | `fs:585257` Swoosh-1 / `fs:512389` Bass Impact / `fs:878248` Micro Swish |
-| `style_03` | `fs:713517` Perspire Guitar & Piano Loop | `fs:623709` Soft Ambience Swoosh / `fs:369710` Wood Knock / `fs:704935` Wooden Tap |
-| `style_11` / `style_12`（含博主轨） | `fs:629153` Dusty Lofi Melody Loop 75 BPM | `fs:878248` Micro Swish / `fs:411462` Bubble Pop / `fs:528561` Soft UI Click |
-| `style_06` | `fs:668907` Cinematic Emotional Piano (92bpm) | `fs:623709` Soft Ambience Swoosh / `fs:676375` Minolta Film Camera Shutter |
-| `style_05` | `fs:347815` Warm Breeze Loop | `fs:82379` Paper Flip (Olympus LS-10) / `fs:369710` Wood Knock |
-| `style_15` | `fs:531463` Waterfall Synth Loop | `fs:378085` Mechanical Key / `fs:528561` Soft UI Click / `fs:217181` Till Receipt Printer |
+| `style_01`（默认门店爆款风） | `fs:680113` Pop Guitar Loop Thing (120bpm) | `fs:585257` Swoosh-1 / `fs:704935` Wooden Tap / `fs:411462` Bubble Pop |
+| `style_02` | `fs:69195` Mix05 90BPM Hip-Hop Loop (90bpm) | `fs:585257` Swoosh-1 / `fs:512389` Bass Impact / `fs:878248` Micro Swish |
+| `style_03` | `fs:713517` Perspire Guitar & Piano Loop (110bpm) | `fs:623709` Soft Ambience Swoosh / `fs:369710` Wood Knock / 程序化 CC0 UI & Hook |
+| `style_05` | `fs:347815` Warm Breeze Loop (104bpm) | `fs:82379` Paper Flip / 程序化 CC0 物理材质音效 |
+| `style_06` | 仓库自产 CC0 情感钢琴 (`style_06_bgm.m4a`, 92bpm，源自 `dev_tools/build_sound_packs.py`；原列 `fs:668907` 替代版) | `fs:676375` Minolta Film Camera Shutter / 程序化 CC0 柔扫转场 |
+| `style_11`（博主默认） | 仓库自产 CC0 清亮电钢 Lo-fi (`style_11_bgm.m4a`, 98bpm) | 程序化 CC0 物理材质音效 (`transition` / `accent` / `ui` / `hook`) |
+| `style_12` | `fs:629153` Dusty Lofi Melody Loop (75bpm) | `fs:528561` Soft UI Click / 程序化 CC0 物理材质音效 |
+| `style_15` | `fs:531463` Waterfall Synth Loop (120bpm) | `fs:378085` Mechanical Key / `fs:217181` Till Receipt Printer / `fs:878248` Micro Swish |
+| 其余 16 个编号对应样式 (`04,07..10,13,14,16..24`) | 仓库自产 CC0 1.0 风格定制器乐 Loop (`style_<NN>_bgm.m4a`) | 随仓平铺 CC0 1.0 物理材质音效 (`style_<NN>_<role>.wav`，含 `style_20` `fs:878248` 转场) |
 
 ### 2. 无版权程序化动效拟音 (`scripts/synth_motion_sfx.py`)
 面向知识讲解动画与动态图解界面转场，内置 **15 种 48kHz 立体声原创数学合成动效拟音**（`whoosh_in`、`whoosh_out`、`swish`、`pop`、`pop_low`、`tick`、`click`、`drag`、`shrink`、`impact`、`riser`、`chime`、`peel`、`stretch`、`glide`），全部由本仓代码实时合成，无任何第三方采样版权负担（CC0 1.0）。

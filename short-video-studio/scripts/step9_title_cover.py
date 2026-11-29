@@ -59,14 +59,39 @@ if __name__ == "__main__":
 from generate_code_broll import resolve_style_palette
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from vision_inspector import compute_laplacian_sharpness, inspect_images, segment_person_mask
 
 _CTA_STOP_KWS = {"评论区", "点赞", "关注", "私信", "门店地址", "戳链接", "收藏"}
 
 
-def _fit_text(draw: Any, text: str, font_path: Optional[str], start_size: int, max_width: int, min_size: int = 24) -> Tuple[Any, str]:
-    return fit_text_line(draw, str(text or ""), font_path, max_width=max_width, max_size=start_size, min_size=min_size)
+def _fit_text(
+    draw: Any,
+    text: str,
+    font_path: Optional[str],
+    start_size: int,
+    max_width: int,
+    min_size: int = 24,
+    *,
+    stroke_width: int = 0,
+    shadow_dx: int = 0,
+    draw_x: Optional[int] = None,
+    max_right: Optional[int] = None,
+) -> Tuple[Any, str]:
+    eff_max_w = int(max_width)
+    if draw_x is not None:
+        right_limit = int(max_right) if max_right is not None else int(SAFE_ZONE["x_max"])
+        eff_max_w = min(eff_max_w, max(16, right_limit - int(draw_x) - 20))
+    return fit_text_line(
+        draw,
+        str(text or ""),
+        font_path,
+        max_width=eff_max_w,
+        max_size=start_size,
+        min_size=min_size,
+        stroke_width=stroke_width,
+        shadow_dx=shadow_dx,
+    )
 
 
 def pick_best_cover_frame(
@@ -191,6 +216,7 @@ def pick_best_cover_frame(
     best_idx = 0
     best_score = -1.0
     best_face: Optional[Dict[str, float]] = None
+    best_has_real_face = False
     best_detail = ""
 
     for idx, ((p, tl_sec, cid, mp_s, _), sh) in enumerate(zip(candidates, sharps)):
@@ -229,9 +255,11 @@ def pick_best_cover_frame(
             best_score = total
             best_idx = idx
             best_face = f_bb
+            best_has_real_face = bool(faces)
             best_detail = f"clip={cid}@{tl_sec}s sharp={sh:.0f} face={face_score:.2f}"
 
     chosen_path, chosen_t, chosen_cid, chosen_mp, chosen_src_ts = candidates[best_idx]
+    chosen_clip = next((c for c in selected_clips if c.get("clip_id") == chosen_cid), {})
     vf_grade = vf_by_cid.get(chosen_cid)
     if vf_grade:
         graded_png = work_dir / "best_graded.png"
@@ -250,6 +278,8 @@ def pick_best_cover_frame(
         "best_frame_sec": chosen_t,
         "best_clip_id": chosen_cid,
         "face_bbox": best_face,
+        "has_real_face": best_has_real_face,
+        "is_code_broll": bool(chosen_clip.get("track_role") == "code_broll" or chosen_clip.get("source_is_code_scene")),
         "graded_matched": bool(vf_grade),
         "detail": best_detail,
     }
@@ -317,23 +347,13 @@ def write_publish_ops_doc(
     style_id: Optional[str] = None,
     track: str = "store",
 ) -> Path:
-    """输出发布前 3 秒静音三问自测卡与复盘归因码单 `09_publish_ops.md`。"""
-    edl_p = pipeline_dir / "04_edl.json"
-    sample_json = json.dumps({
-        "video_id": attribution_code,
-        "attribution_code": attribution_code,
-        "track": track,
-        "platform": "douyin",
-        "traffic_source": "local_feed" if track == "store" else "feed",
-        "observation_hours": 48,
-        "title": preferred_title[:28],
-        "style_id": str(style_id or "style_01"),
-        "edl_path": str(edl_p.resolve()),
-    }, ensure_ascii=False)
+    """输出发布前 3 秒静音三问自测卡与复盘归因码单 `09_publish_ops.md`（100% 大白话，无绝对路径或脚本命令）。"""
+    track_cn = "实体店同城获客" if track == "store" else "个人博主涨粉"
     lines = [
         "# 发布前 3 秒自测卡与复盘归因码",
         "",
         f"- **本次出片归因码**：`{attribution_code}`",
+        f"- **账号方向**：{track_cn}",
         f"- **推荐主标题**：{preferred_title}",
         "",
         "## 一、发前 3 秒静音三问自测（关掉声音过一遍，只要 15 秒）",
@@ -341,11 +361,8 @@ def write_publish_ops_doc(
         "2. [ ] **小图清不清楚**：把 `09_cover_3x4.jpg` 缩到手机列表大小（或看 `09_ui_safe_preview.jpg`），人脸和封面字有没有被平台按钮挡住？",
         "3. [ ] **片尾收住没有**：看到最后一帧时，观众知不知道接下来该点赞、评论还是私信到店？",
         "",
-        "## 二、发布后 48 小时复盘填报（把后台数字贴进这一条即可追踪病因）",
-        f"- 记录归因码 `{attribution_code}`，后续运行：",
-        "```bash",
-        f"python3 scripts/content_log_review.py --account <你的账号> --track {track} --add-json '{sample_json}'",
-        "```",
+        "## 二、发布后 48 小时复盘填报（把后台数字贴给我即可追踪病因）",
+        f"- 记录归因码 `{attribution_code}`，发布满两天后把后台看到的**播放量、前 3 秒留住人数、完整看完人数、点赞评论和私信数**连同该归因码发给我即可自动入库复盘。",
         "",
     ]
     out_p = pipeline_dir / "09_publish_ops.md"
@@ -369,43 +386,91 @@ def build_publish_copy_pack(
     生成分平台差异化发布文案交付包（09_publish_copy_pack.md/.json）：
     同一份素材按不同平台消费场景重写标题钩子、正文节奏与互动引导，绝不一键群发同质文案。
     """
-    clean_hook = re.sub(r"[。！？!?]+$", "", str(hook_text or title_seed or "真实拆解")).strip()
-    top_kw = keywords[0] if keywords else clean_hook[:6]
-    sec_kw = keywords[1] if len(keywords) > 1 else top_kw
+    clean_kws = _clean_cover_keywords(sentences, keywords)
+    clean_clauses = _extract_clean_clauses(sentences, max_sentences=6)
+    raw_hook_str = _recover_complete_clause(str(hook_text or title_seed or "真实拆解"), sentences)
+    raw_hook_norm = _strip_leading_meta_intro(_normalize_unpunctuated_copula(raw_hook_str))
+    clean_hook = _strip_cover_dangling_tail(
+        _trim_sentence_boundary(raw_hook_norm, 28) or (clean_clauses[0] if clean_clauses else "真实拆解"),
+        min_len=3,
+    )
+    if _is_weak_cover_line(clean_hook, sentences=sentences):
+        clean_hook = (clean_clauses[0] if clean_clauses else "") or "真实拆解"
+    top_kw = _semantic_phrase_trim(clean_kws[0], 8) if clean_kws else (_semantic_phrase_trim(clean_hook, 6) or "核心要点")
+    sec_kw = _semantic_phrase_trim(
+        next((k for k in clean_kws[1:] if k != top_kw and k not in top_kw and top_kw not in k), ""),
+        8,
+    )
     summary_pts = [
-        re.sub(r"[。！？!?]+$", "", str(s.get("text") or "").strip())
-        for s in (sentences or [])[:4]
+        _strip_cover_dangling_tail(
+            _trim_sentence_boundary(_strip_leading_meta_intro(_normalize_unpunctuated_copula(str(s.get("text") or "").strip())), 44),
+            min_len=3,
+        )
+        for s in (sentences or [])[:6]
         if str(s.get("text") or "").strip()
+        and not _is_weak_cover_line(str(s.get("text") or "").strip(), sentences=sentences)
     ]
-    core_line = summary_pts[1] if len(summary_pts) > 1 else clean_hook
+    summary_pts = [pt for pt in summary_pts if pt]
+    core_line = next(
+        (
+            pt
+            for pt in summary_pts
+            if pt != clean_hook and pt not in clean_hook and clean_hook not in pt
+        ),
+        "",
+    )
+    if not core_line:
+        core_line = next(
+            (
+                cl
+                for cl in clean_clauses
+                if cl != clean_hook and cl not in clean_hook and clean_hook not in cl
+            ),
+            clean_clauses[1] if len(clean_clauses) > 1 else clean_hook,
+        )
 
-    clean_seed = re.sub(r"[。！？!?]+$", "", str(title_seed or "")).strip()
-    primary_dy = (clean_seed or clean_hook)[:28]
-    dy_titles = [
-        primary_dy,
-        f"别猜了，把「{top_kw[:6]}」和「{sec_kw[:6]}」摆在一起看"[:28],
-        f"为什么大家总在「{top_kw[:6]}」上吃亏？看完就明白"[:28],
-    ]
+    raw_seed_str = _recover_complete_clause(str(title_seed or ""), sentences)
+    clean_seed = _strip_cover_dangling_tail(
+        _trim_sentence_boundary(_strip_leading_meta_intro(_normalize_unpunctuated_copula(raw_seed_str)), 28),
+        min_len=3,
+    )
+    if _is_weak_cover_line(clean_seed, sentences=sentences):
+        clean_seed = ""
+    primary_dy = clean_seed or clean_hook
+    dy_t2 = (
+        _trim_sentence_boundary(f"做好「{top_kw}」，这处「{sec_kw}」细节最关键", 28)
+        if sec_kw
+        else _trim_sentence_boundary(f"做好「{top_kw}」，先盯紧最关键这步", 28)
+    )
+    dy_t3 = _trim_sentence_boundary(f"为什么大家总在「{top_kw}」上吃亏？看完就明白", 28)
+    dy_titles = list(dict.fromkeys([t for t in (primary_dy, dy_t2, dy_t3) if t]))
+    while len(dy_titles) < 3:
+        dy_titles.append(_trim_sentence_boundary(f"关于「{top_kw}」的真实实操细节拆解", 28))
+
     xhs_titles = [
-        f"收藏备用｜{top_kw[:8]}一次看懂"[:20],
-        f"关于{top_kw[:6]}，没人告诉你这步"[:20],
-        f"{clean_hook[:18]}（附核对清单）"[:20],
+        _trim_sentence_boundary(f"收藏备用｜{top_kw}一次看懂", 20),
+        _trim_sentence_boundary(f"关于{top_kw}，很多人忽略这步", 20),
+        _trim_sentence_boundary(f"{_trim_sentence_boundary(clean_hook, 13)}（附核对清单）", 20),
     ]
     bili_titles = [
-        f"【深度拆解】{clean_hook[:26]}？从原理到真实细节讲透"[:40],
-        f"为什么「{top_kw[:8]}」和直觉相反？用可核验的细节还原真相"[:40],
-        f"{title_seed[:24]}：完整过程、关键对比与常见误区"[:40],
+        _trim_sentence_boundary(f"【深度拆解】{_trim_sentence_boundary(clean_hook, 24)}？从原理到细节讲透", 40),
+        _trim_sentence_boundary(f"为什么「{top_kw}」和直觉相反？用可核验细节还原真相", 40),
+        _trim_sentence_boundary(f"{_trim_sentence_boundary(clean_seed or clean_hook, 22)}：完整过程与常见误区", 40),
     ]
 
-    dy_body = f"{clean_hook[:38]}。{core_line[:44]}。你平时遇到过类似情况吗？评论区聊聊。"[:100]
+    dy_body = _trim_sentence_boundary(
+        f"{_trim_sentence_boundary(clean_hook, 38)}。{_trim_sentence_boundary(core_line, 40)}。你平时遇到过类似情况吗？评论区聊聊。",
+        100,
+    )
     xhs_paragraphs = [
         f"很多人问过「{top_kw}」到底怎么判断，今天直接把最关键的细节拆开讲清楚。",
         f"1️⃣ 先看核心现象：{clean_hook}。",
         f"2️⃣ 再看容易忽略的细节：{core_line}。",
         "建议先收藏，下次真用到的时候照着核对一遍，不容易走弯路。",
     ]
+    bili_pair = f"「{top_kw}」与「{sec_kw}」" if sec_kw else f"「{top_kw}」"
     bili_desc = (
-        f"{clean_hook}。本期视频按真实细节逐层拆解「{top_kw}」与「{sec_kw}」背后的关键差别，"
+        f"{clean_hook}。本期视频按真实细节逐层拆解{bili_pair}背后的关键差别，"
         f"并附上可直接核对的实操要点。如果你有不同看法或补充案例，欢迎在评论区讨论。"
     )
     bili_pinned = f"置顶互动：你对「{top_kw}」最在意哪一点？在评论区告诉我，下期优先拆解。"
@@ -497,17 +562,46 @@ def build_publish_copy_pack(
             _ep = {}
         if _ep:
             _fm = _ep.get("framework_map") or {}
+            _verdict_cn_map = {
+                "closed": "已收住（有明确行动指引）",
+                "soft": "偏软（缺明确行动指引）",
+                "none": "未收住（缺结尾收束与行动指引）",
+            }
+            _slot_cn_map = {
+                "开篇钩子": "开头抓人第一句",
+                "人设": "个人形象",
+            }
+            _ep_verdict_cn = _verdict_cn_map.get(
+                str(_ep.get("verdict") or "").strip(),
+                str(_ep.get("verdict") or "未体检"),
+            )
+            _ep_reason_cn = re.sub(
+                r"开篇钩子",
+                "开头抓人第一句",
+                re.sub(r"人设", "个人形象", str(_ep.get("reason") or "")),
+            )
+            _fm_missing_cn = [_slot_cn_map.get(str(x), str(x)) for x in (_fm.get("missing") or [])]
+            _fm_covered_cn = [_slot_cn_map.get(str(x), str(x)) for x in (_fm.get("covered") or [])]
+            if _fm:
+                if _fm_missing_cn:
+                    _fm_line = (
+                        f"- **五格结构**：缺「{'、'.join(_fm_missing_cn)}」；"
+                        f"有素材的是「{'、'.join(_fm_covered_cn)}」"
+                    )
+                else:
+                    _fm_line = (
+                        f"- **五格结构：已齐全**（有素材的是「{'、'.join(_fm_covered_cn)}」）"
+                        if _fm_covered_cn else "- **五格结构：已齐全**"
+                    )
+            else:
+                _fm_line = "- **五格结构**：未体检"
             md_lines += [
                 "## 四、片尾与下次拍摄补一句",
-                f"- **这次片尾**：{_ep.get('verdict')} —— {_ep.get('reason')}",
-                (
-                    f"- **五格结构**：缺「{'、'.join(_fm['missing'])}」；"
-                    f"有素材的是「{'、'.join(_fm.get('covered') or [])}」"
-                    if _fm else "- **五格结构**：未体检"
-                ),
+                f"- **这次片尾**：{_ep_verdict_cn} —— {_ep_reason_cn}",
+                _fm_line,
                 "- **下次拍的时候，末句挑一句这样说**（现在是剪进去的，不改原声）：",
                 *[
-                    f"  {i + 1}. 【{c.get('type')}】{c.get('text')}"
+                    f"  {i + 1}. 【{_slot_cn_map.get(str(c.get('type') or ''), str(c.get('type') or '收尾参考'))}】{c.get('text')}"
                     for i, c in enumerate(_ep.get("candidates") or [])
                 ],
                 "",
@@ -515,6 +609,553 @@ def build_publish_copy_pack(
     (pipeline_dir / "09_publish_copy_pack.md").write_text("\n".join(md_lines), encoding="utf-8")
     write_json(pipeline_dir / "09_publish_copy_pack.json", pack)
     return pack
+
+
+_COVER_DANGLING_CHARS = set("的了着是在和与把被让从对向比将给但而并及也就只得地过更很最太挺超才")
+_COVER_DANGLING_WORDS = (
+    "真的", "非常", "十分", "比较", "更加", "特别", "相当", "极其",
+    "已经", "正在", "能够", "可以", "关于", "对于", "通过",
+    "由于", "因为", "所以", "而且", "但是", "如果", "只要",
+    "虽然", "为什么",
+    "就能", "就会", "才能", "才会", "不能", "不会", "不要",
+    "还要", "也要", "都要", "把人", "让人", "不是", "而是",
+    "才是", "就是", "只是", "还是", "也是", "都是",
+)
+_COVER_ZHEN_PROTECT_PREV = set("保逼传纯天失认写果当较求仿修返本童清归率")
+_COVER_NUM_UNIT_RE = re.compile(
+    r"(\d+(?:\.\d+)?(?:[%％]|分钟|小时|块钱|[个步倍次招条点天年元块折层家套项款批组版万亿]?))"
+)
+_RAW_ASSET_SLUGS = {
+    "broll", "code_broll", "aroll", "a_roll", "b_roll", "charcoal", "lamb",
+    "fire", "closeup", "bench", "demo", "hook", "cta", "clip", "frame",
+    "shot", "scene", "norm", "mp4", "mov", "png", "jpg", "jpeg", "webp",
+    "wav", "m4a", "none", "null", "unknown", "v1", "v2",
+}
+_META_INTRO_PREFIX_RE = re.compile(
+    r"^(?:拍|做|讲|聊|看|发|录|剪)?(?:这|那|一)[个条种次句段场篇部]?(?:口播)?(?:视频|内容|干货|教程|指南|分享|节目|作品)[，,：:\s]*"
+)
+_META_FILLER_ONLY_RE = re.compile(
+    r"^(?:拍|做|讲|聊|看|发|录|剪)?(?:这|那|一)[个条种次句段场篇部]?(?:口播)?(?:视频|内容|干货|教程|指南|分享|节目|作品)?$"
+)
+_DANGLING_COPULA_LEAD_RE = re.compile(r"^(?:才是|就是|只是|而是|也是|都是|还是|是|才)")
+_BROKEN_1CHAR_PREFIX_CHARS = set("法备序么意满续头子才就只")
+
+
+def _build_script_blob(
+    sentences: Optional[List[Dict[str, Any]]] = None,
+    extra_texts: Optional[List[str]] = None,
+) -> str:
+    parts: List[str] = []
+    for sent in (sentences or []):
+        t = str(sent.get("text") or "").strip() if isinstance(sent, dict) else str(sent or "").strip()
+        if t:
+            parts.append(t)
+    for ex in (extra_texts or []):
+        t = str(ex or "").strip()
+        if t:
+            parts.append(t)
+    return " ".join(parts)
+
+
+def _is_raw_asset_token(token: str, script_blob: str = "") -> bool:
+    t = re.sub(r"[\[\]【】（）()《》\"'“”‘’\s]+", "", str(token or "")).strip("，,。！？!?、；;：:.,~…·—-｜|")
+    if not t:
+        return True
+    tl = t.lower()
+    if tl in _RAW_ASSET_SLUGS:
+        return True
+    if re.search(r"\.(?:mp4|mov|png|jpg|jpeg|webp|wav|m4a)$", tl):
+        return True
+    if re.match(r"^(?:norm_\d+|broll_|code_scene_|clip_\d+)", tl):
+        return True
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.\-]{1,}", t):
+        if "_" in t and t.islower():
+            return True
+        if script_blob:
+            if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(t)}(?![A-Za-z0-9_])", script_blob, re.IGNORECASE):
+                return True
+        else:
+            if t.islower() and len(t) >= 3:
+                return True
+    return False
+
+
+def _is_chopped_asr_fragment(kw: str, sentences: Optional[List[Dict[str, Any]]] = None) -> bool:
+    s = str(kw or "").strip()
+    if not s:
+        return True
+    if re.search(r"(?:^|[口播前前后中])[秒天年步倍次]$", s) and not re.search(r"[0-9一二三四五六七八九十两每几]", s):
+        return True
+    sent_texts = [
+        str(x.get("text") or "")
+        for x in (sentences or [])
+        if isinstance(x, dict) and str(x.get("text") or "").strip()
+    ]
+    for st in sent_texts:
+        st_nodigit = re.sub(r"\d+", "", st)
+        if s not in st and s in st_nodigit:
+            return True
+    try:
+        import jieba.posseg as pseg  # type: ignore
+        import jieba  # type: ignore
+        jieba.setLogLevel(60)
+        kw_pairs = [(p.word, p.flag) for p in pseg.lcut(s) if p.word.strip()]
+    except Exception:
+        kw_pairs = []
+
+    matched_any_sent = False
+    aligned_any_sent = False
+    if sent_texts and kw_pairs:
+        try:
+            import jieba.posseg as pseg  # type: ignore
+            for st in sent_texts:
+                if s not in st:
+                    continue
+                matched_any_sent = True
+                pairs = [(p.word, p.flag) for p in pseg.lcut(st)]
+                spans: List[Tuple[int, int, str, str]] = []
+                pos = 0
+                for w, f in pairs:
+                    spans.append((pos, pos + len(w), w, f))
+                    pos += len(w)
+                start = 0
+                while True:
+                    idx = st.find(s, start)
+                    if idx < 0:
+                        break
+                    start_ok = any(sp_s == idx for sp_s, _, _, _ in spans)
+                    end_ok = any(sp_e == idx + len(s) for _, sp_e, _, _ in spans)
+                    prev_ch = st[idx - 1] if idx > 0 else ""
+                    ba_chopped = bool(
+                        prev_ch in ("把", "被", "让", "给", "第")
+                        and len(kw_pairs[0][0]) == 1
+                        and len(kw_pairs) >= 2
+                    )
+                    if start_ok and end_ok and not ba_chopped:
+                        aligned_any_sent = True
+                        break
+                    start = idx + 1
+                if aligned_any_sent:
+                    break
+        except Exception:
+            pass
+    if matched_any_sent and not aligned_any_sent:
+        return True
+    if len(kw_pairs) >= 2 and len(kw_pairs[0][0]) == 1:
+        w0, _ = kw_pairs[0]
+        _, f1 = kw_pairs[1]
+        if w0 in _BROKEN_1CHAR_PREFIX_CHARS:
+            return True
+        if w0 == "人" and f1.startswith(("v", "l")):
+            return True
+    return False
+
+
+def _strip_leading_meta_intro(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    m = _META_INTRO_PREFIX_RE.match(s)
+    if m:
+        rest = s[m.end():].strip(" ，,。！？!?、；;：:")
+        if len(rest) >= 4:
+            return rest
+    return s
+
+
+def _is_weak_cover_line(
+    text: str,
+    script_blob: str = "",
+    sentences: Optional[List[Dict[str, Any]]] = None,
+) -> bool:
+    s = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’\s]+", "", str(text or "")).strip("，,。！？!?、；;：:.,~…·—-｜|")
+    if len(s) < 2 or not re.sub(r"[，,。！？!?、；;：:.,~…·—\-｜|0-9]+", "", s):
+        return True
+    if _is_raw_asset_token(s, script_blob):
+        return True
+    if _META_FILLER_ONLY_RE.fullmatch(s) or s in {"口播视频", "短视频", "这一条", "这条片"}:
+        return True
+    if _DANGLING_COPULA_LEAD_RE.match(s):
+        return True
+    if _is_chopped_asr_fragment(s, sentences):
+        return True
+    return False
+
+
+def _recover_complete_clause(
+    text: str,
+    sentences: Optional[List[Dict[str, Any]]] = None,
+    fallback_blob: str = "",
+) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    stripped = _strip_cover_dangling_tail(s, min_len=3)
+    needs_expand = (stripped != s) or any(s.endswith(w) for w in _COVER_DANGLING_WORDS) or (s[-1] in _COVER_DANGLING_CHARS)
+    pool_texts = [str(x.get("text") or "").strip() for x in (sentences or []) if isinstance(x, dict)]
+    if fallback_blob:
+        pool_texts.append(str(fallback_blob).strip())
+    if needs_expand:
+        for full in pool_texts:
+            if not full or s not in full:
+                continue
+            for clause in re.split(r"[，,。！？!?；;\n]+", full):
+                cl = clause.strip()
+                if s in cl and len(cl) > len(s) and len(cl) <= 24:
+                    clean_cl = _strip_cover_dangling_tail(cl, min_len=3)
+                    if clean_cl == cl:
+                        return cl
+    return stripped or s
+
+
+def _strip_cover_dangling_tail(text: str, min_len: int = 3) -> str:
+    out = str(text or "")
+    while len(out) > min_len:
+        matched_w = next(
+            (w for w in _COVER_DANGLING_WORDS if out.endswith(w) and len(out) - len(w) >= min_len),
+            None,
+        )
+        if matched_w:
+            out = out[: -len(matched_w)]
+            continue
+        if out[-1] in _COVER_DANGLING_CHARS:
+            out = out[:-1]
+            continue
+        if out[-1] == "真" and len(out) >= 2 and out[-2] not in _COVER_ZHEN_PROTECT_PREV:
+            toks = _tokenize_cover_zh(out)
+            if not toks or toks[-1] == "真":
+                out = out[:-1]
+                continue
+        break
+    return out
+
+
+def _tokenize_cover_zh(text: str) -> List[str]:
+    """中文分词并整体保护'3步/3倍'等数字+量词词组不被拆散。"""
+    toks: List[str] = []
+    for part in _COVER_NUM_UNIT_RE.split(str(text or "")):
+        if not part:
+            continue
+        if _COVER_NUM_UNIT_RE.fullmatch(part):
+            toks.append(part)
+            continue
+        try:
+            import jieba  # type: ignore
+            jieba.setLogLevel(60)
+            toks.extend(t for t in jieba.lcut(part) if t.strip())
+        except Exception:
+            toks.extend(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,2}", part))
+    return toks
+
+
+def _semantic_phrase_trim(text: str, max_chars: int = 12) -> str:
+    """按标点与完整语义短语边界裁剪封面文案，杜绝机械切片造成半截词/鬼畜截词/副词介词停尾。"""
+    s = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]+", "", re.sub(r"\s+", " ", str(text or "")))
+    s = s.strip(" ，,。！？!?、；;：:.,~-|…—～·｜")
+    if not s or not re.sub(r"[，,。！？!?、；;：:.,~…—\-｜|\s]+", "", s):
+        return ""
+    if len(s) <= max_chars:
+        return s
+    clauses = [c.strip() for c in re.split(r"[，。！？；：、·｜|]+", s) if c.strip()]
+    if clauses:
+        if len(clauses[0]) <= max_chars:
+            acc = clauses[0]
+            for cl in clauses[1:]:
+                if len(acc) + 1 + len(cl) <= max_chars:
+                    acc = f"{acc}·{cl}"
+                else:
+                    break
+            if len(acc) >= 3:
+                return _strip_cover_dangling_tail(acc, min_len=3)
+        s = clauses[0]
+    if len(s) <= max_chars:
+        return s
+    toks = _tokenize_cover_zh(s)
+    if toks:
+        buf = ""
+        for tk in toks:
+            if len(buf) + len(tk) <= max_chars:
+                buf += tk
+            else:
+                break
+        if len(buf) >= 3:
+            return _strip_cover_dangling_tail(buf, min_len=3)
+    # 不得停在虚词、副词、介词或单字碎词上
+    cut = s[:max_chars]
+    return _strip_cover_dangling_tail(cut, min_len=3)
+
+
+_COVER_FILLER_KWS = {
+    "这个", "那个", "其实", "然后", "就是", "所以", "因为", "但是", "如果", "只要",
+    "虽然", "为什么", "怎么", "怎么样", "什么", "大家", "我们", "你们", "他们", "自己",
+    "观众", "常见", "有用", "重要", "关键", "明显", "直接", "简单",
+    "没有", "不是", "还是", "可以", "能够", "已经", "正在", "非常", "真的", "比较",
+    "特别", "知道", "觉得", "感觉", "所有人", "一句话", "时候", "东西", "地方", "事情",
+}
+_LEADING_QUANTIFIER_RE = re.compile(r"^(?:这|那|一)[个条种次句段张块位套项款批组版]$")
+_LEADING_FILLER_PREFIX_RE = re.compile(
+    r"^(?:其实|而且|但是|所以|因为|然后|就是|如果|只要|虽然|关于|对于|通过|而是)"
+)
+_BROKEN_COPULA_SANDWICH_RE = re.compile(r"^[是的了着在把被让给和与][^\n]*[是的了着在把被让给和与]$")
+
+
+def _strip_leading_quantifier(text: str) -> str:
+    s = str(text or "").strip()
+    if len(s) < 4:
+        return s
+    try:
+        import jieba.posseg as pseg  # type: ignore
+        import jieba  # type: ignore
+        jieba.setLogLevel(60)
+        pairs = [(w, f) for w, f in pseg.lcut(s) if w.strip()]
+        if len(pairs) >= 2:
+            w0, f0 = pairs[0]
+            rest = "".join(w for w, _ in pairs[1:])
+            if (f0 in ("m", "r", "q") or _LEADING_QUANTIFIER_RE.fullmatch(w0)) and _LEADING_QUANTIFIER_RE.fullmatch(w0) and len(rest) >= 2:
+                return rest
+    except Exception:
+        m = re.match(r"^(?:这|那|一)[个条种次句段张块位套项款批组版]([\u4e00-\u9fff]{2,})$", s)
+        if m:
+            return m.group(1)
+    return s
+
+
+def _normalize_unpunctuated_copula(text: str) -> str:
+    s = str(text or "").strip()
+    return re.sub(
+        r"(不是(?!是)[\u4e00-\u9fffA-Za-z0-9]{2,6})是(?![的了吗啊呢吧][\u4e00-\u9fff]|$)(?=[\u4e00-\u9fffA-Za-z0-9]{2,})",
+        r"\1，而是",
+        s,
+    )
+
+
+def _trim_sentence_boundary(text: str, max_chars: int = 28) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip(" ，,。！？!?、；;：:.,~…—\n")
+    if not s:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    parts = re.split(r"([，,。！？!?；;]+)", s)
+    acc = ""
+    sep_prev = ""
+    for i in range(0, len(parts), 2):
+        seg = parts[i].strip()
+        sep = parts[i + 1] if i + 1 < len(parts) else ""
+        if not seg:
+            continue
+        cand = seg if not acc else f"{acc}{sep_prev}{seg}"
+        if len(cand) <= max_chars:
+            acc = cand
+            sep_prev = sep
+        else:
+            break
+    if acc and len(acc) >= 4:
+        return _strip_cover_dangling_tail(acc.rstrip("，,。！？!?；;：:"), min_len=3)
+    first_clause = parts[0].strip() if parts else s
+    toks = _tokenize_cover_zh(first_clause)
+    if toks:
+        buf = ""
+        for tk in toks:
+            if len(buf) + len(tk) <= max_chars:
+                buf += tk
+            else:
+                break
+        if len(buf) >= 3:
+            return _strip_cover_dangling_tail(buf, min_len=3)
+    return _strip_cover_dangling_tail(s[:max_chars], min_len=3)
+
+
+def _extract_clean_clauses(sentences: List[Dict[str, Any]], max_sentences: int = 6) -> List[str]:
+    clauses: List[str] = []
+    seen: set[str] = set()
+    script_blob = _build_script_blob(sentences)
+    for sent in (sentences or [])[:max_sentences]:
+        raw_txt = _strip_leading_meta_intro(str(sent.get("text") or "").strip())
+        raw = _normalize_unpunctuated_copula(raw_txt)
+        if not raw:
+            continue
+        for part in re.split(r"[，,。！？!?；;\n]+", raw):
+            cl = re.sub(r"\s+", " ", part).strip(" ，,。！？!?、；;：:.,~…—")
+            cl = _strip_leading_meta_intro(cl)
+            m_fill = _LEADING_FILLER_PREFIX_RE.match(cl)
+            if m_fill and len(cl) - m_fill.end() >= 3:
+                cl = cl[m_fill.end():].strip(" ，,。！？!?、；;：:")
+            if len(cl) < 3 or cl in _COVER_FILLER_KWS or cl in _CTA_STOP_KWS:
+                continue
+            if _is_weak_cover_line(cl, script_blob=script_blob, sentences=sentences):
+                continue
+            if cl not in seen:
+                clauses.append(cl)
+                seen.add(cl)
+    return clauses
+
+
+def _clean_cover_keywords(
+    sentences: List[Dict[str, Any]],
+    raw_kps: Optional[List[str]] = None,
+) -> List[str]:
+    candidates: List[str] = []
+    if raw_kps:
+        candidates.extend(str(k or "") for k in raw_kps)
+    for sent in (sentences or [])[:6]:
+        for kw in (sent.get("keywords") or []):
+            candidates.append(str(kw or ""))
+    script_blob = _build_script_blob(sentences)
+
+    def _clean_one(raw_kw: str) -> str:
+        s = re.sub(r"[\[\]【】（）()《》\"'“”‘’\s]+", "", str(raw_kw or "")).strip("，,。！？!?、；;：:.,~…·—-｜|")
+        if not s or s in _CTA_STOP_KWS or any(cta in s for cta in _CTA_STOP_KWS):
+            return ""
+        if _is_raw_asset_token(s, script_blob):
+            return ""
+        if _BROKEN_COPULA_SANDWICH_RE.fullmatch(s):
+            return ""
+        if _is_chopped_asr_fragment(s, sentences):
+            return ""
+        s = _strip_leading_quantifier(s)
+        while len(s) >= 2:
+            if s[0] in _COVER_DANGLING_CHARS:
+                s = s[1:]
+                continue
+            m_lead = _LEADING_FILLER_PREFIX_RE.match(s)
+            if m_lead and len(s) - m_lead.end() >= 2:
+                s = s[m_lead.end():]
+                continue
+            break
+        s = _strip_cover_dangling_tail(s, min_len=2)
+        s = _strip_leading_quantifier(s)
+        if len(s) < 2 or s in _COVER_FILLER_KWS or s in _CTA_STOP_KWS or any(cta in s for cta in _CTA_STOP_KWS):
+            return ""
+        if _is_raw_asset_token(s, script_blob) or _is_chopped_asr_fragment(s, sentences):
+            return ""
+        if len(s) > 10:
+            s = _semantic_phrase_trim(s, 8)
+            if len(s) < 2:
+                return ""
+        try:
+            import jieba.posseg as pseg  # type: ignore
+            import jieba  # type: ignore
+            jieba.setLogLevel(60)
+            pairs = [(p.word, p.flag) for p in pseg.lcut(s) if p.word.strip()]
+            if not pairs:
+                return ""
+            if pairs[-1][1] in ("uj", "ul", "c", "p", "u"):
+                return ""
+            if len(pairs) == 1 and pairs[0][1] in ("a", "ad", "d") and s not in ("极简", "对比"):
+                return ""
+            has_content = any(
+                f.startswith(("n", "v", "a", "l", "i", "eng", "x"))
+                and w not in _COVER_FILLER_KWS
+                and w not in _COVER_DANGLING_CHARS
+                for w, f in pairs
+            )
+            if not has_content:
+                return ""
+        except Exception:
+            pass
+        return s
+
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for raw_kw in candidates:
+        ck = _clean_one(raw_kw)
+        if ck and ck not in seen:
+            cleaned.append(ck)
+            seen.add(ck)
+
+    if len(cleaned) < 2 and sentences:
+        try:
+            import jieba.posseg as pseg  # type: ignore
+            import jieba  # type: ignore
+            jieba.setLogLevel(60)
+            for sent in (sentences or [])[:6]:
+                stxt = _normalize_unpunctuated_copula(str(sent.get("text") or "").strip())
+                if not stxt:
+                    continue
+                pairs = [(p.word, p.flag) for p in pseg.lcut(stxt) if p.word.strip()]
+                idx_p = 0
+                while idx_p < len(pairs):
+                    w, f = pairs[idx_p]
+                    if f.startswith(("n", "eng", "vn", "l", "i")) and len(w) >= 2:
+                        phrase = w
+                        if idx_p + 1 < len(pairs) and pairs[idx_p + 1][1].startswith(("n", "vn", "eng")) and len(phrase + pairs[idx_p + 1][0]) <= 6:
+                            phrase = phrase + pairs[idx_p + 1][0]
+                            idx_p += 1
+                        ck = _clean_one(phrase)
+                        if ck and ck not in seen and not any(ck in ex for ex in cleaned):
+                            cleaned.append(ck)
+                            seen.add(ck)
+                    elif f in ("a", "m") and idx_p + 1 < len(pairs) and pairs[idx_p + 1][1].startswith(("n", "vn")):
+                        phrase = w + pairs[idx_p + 1][0]
+                        if not _LEADING_QUANTIFIER_RE.fullmatch(w) and 2 <= len(phrase) <= 6:
+                            ck = _clean_one(phrase)
+                            if ck and ck not in seen and not any(ck in ex for ex in cleaned):
+                                cleaned.append(ck)
+                                seen.add(ck)
+                        idx_p += 1
+                    idx_p += 1
+                    if len(cleaned) >= 6:
+                        break
+        except Exception:
+            pass
+    return cleaned
+
+
+def _split_balanced_hero_lines(text: str, max_chars: int = 9) -> List[str]:
+    """将封面主标题按词界拆分为 1-2 行完整短语（先看标点，再看数字量词保护+jieba词界），拒绝 [:8]/[-8:] 断词。"""
+    s = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’\s]+", "", str(text or "")).strip("，,。！？!?、；;：:.,~…·—-｜|")
+    if not s or not re.sub(r"[，,。！？!?、；;：:.,~…·—\-｜|]+", "", s):
+        return ["核心拆解"]
+    parts = [p.strip() for p in re.split(r"[，。！？；：、·｜|]+", _normalize_unpunctuated_copula(s)) if p.strip()]
+    if len(parts) >= 2:
+        l1 = _semantic_phrase_trim(_strip_leading_quantifier(parts[0]), max_chars)
+        p2_clean = _LEADING_FILLER_PREFIX_RE.sub("", parts[1]).strip() or parts[1]
+        l2 = _semantic_phrase_trim(_strip_leading_quantifier(p2_clean), max_chars)
+        if l1 and l2 and l1 != l2:
+            return [l1, l2]
+        if l1 or l2:
+            return [l1 or l2]
+        return ["核心拆解"]
+    if len(s) >= 6:
+        s = _strip_cover_dangling_tail(s, min_len=3)
+    if len(s) < 6:
+        return [s]
+    toks = _tokenize_cover_zh(s)
+    if len(toks) >= 2:
+        best_idx = -1
+        best_diff = 9999
+        cur_len = 0
+        tot_len = sum(len(t) for t in toks)
+        for idx_t in range(1, len(toks)):
+            cur_len += len(toks[idx_t - 1])
+            rem_len = tot_len - cur_len
+            if cur_len > max_chars + 1:
+                continue
+            diff = abs(cur_len - rem_len)
+            if rem_len > max_chars:
+                diff += (rem_len - max_chars) * 2
+            prev_t = toks[idx_t - 1]
+            if prev_t in _COVER_DANGLING_CHARS or prev_t in _COVER_DANGLING_WORDS or len(prev_t) == 1:
+                diff += 3
+            if cur_len < 2 or rem_len < 2:
+                diff += 4
+            if diff < best_diff:
+                best_diff = diff
+                best_idx = idx_t
+        if best_idx > 0:
+            l1 = _semantic_phrase_trim("".join(toks[:best_idx]), max_chars)
+            l2 = _semantic_phrase_trim("".join(toks[best_idx:]), max_chars)
+            if l1 and l2:
+                return [l1, l2]
+    if len(s) <= max_chars:
+        return [s]
+    trimmed = _semantic_phrase_trim(s, max_chars * 2)
+    if len(trimmed) <= max_chars:
+        return [trimmed]
+    mid = min(max_chars, max(3, len(trimmed) // 2))
+    while mid < len(trimmed) - 2 and trimmed[mid - 1] in _COVER_DANGLING_CHARS:
+        mid += 1
+    return [trimmed[:mid], trimmed[mid:mid + max_chars]]
 
 
 def render_dual_4k_code_covers(
@@ -525,6 +1166,7 @@ def render_dual_4k_code_covers(
     palette: Optional[Dict[str, str]] = None,
     font_mode: str = "serif",
     with_guides: bool = True,
+    visual_theme: Optional[str] = None,
 ) -> Dict[str, Any]:
     """用单源码 cover_4k.html + 无头浏览器 2x 缩放渲染横版 4K (3840×2160，核心锁中央 4:3) + 竖版 4K (2160×2880)。"""
     br = detect_browser_renderer()
@@ -538,11 +1180,13 @@ def render_dual_4k_code_covers(
         tdp = Path(td)
         for fn in ("stage_clock.js", "visual_kit.js", "cover_4k.html"):
             shutil.copy2(runtime_dir / fn, tdp / fn)
+        clean_hero = [_semantic_phrase_trim(str(x), 10) for x in (hero_lines or _split_balanced_hero_lines(title, 9)) if str(x).strip()][:2]
         cov_data = {
-            "kicker": str(kicker or "")[:16],
-            "hero_lines": [str(x)[:8] for x in (hero_lines or [title[:6]])[:2]],
-            "title": str(title or "")[:14],
+            "kicker": _semantic_phrase_trim(str(kicker or ""), 16),
+            "hero_lines": clean_hero or [_semantic_phrase_trim(title, 9)],
+            "title": _semantic_phrase_trim(str(title or ""), 18),
             "font_mode": font_mode,
+            "visual_theme": visual_theme or "structure",
             "palette": palette or {
                 "bg": "#040711",
                 "ink": "#f1f5f9",
@@ -1160,13 +1804,32 @@ def build_gbro_cover_handoff(
     gbro_spec = dp_obj.get("gbro_cover_spec") if isinstance(dp_obj.get("gbro_cover_spec"), dict) else {}
     cov_copy = dp_obj.get("cover_copy") if isinstance(dp_obj.get("cover_copy"), dict) else {}
 
+    ae_sentences: List[Dict[str, Any]] = []
+    ae_p = pipeline_dir / "03_audio_events.json"
+    if ae_p.is_file():
+        try:
+            ae_sentences = list((read_json(ae_p) or {}).get("sentences") or [])
+        except Exception:
+            ae_sentences = []
+    script_blob = _build_script_blob(ae_sentences, [title_main, title_sub, hook_text])
+
     eff_style_id = style_id or dp_obj.get("style_id")
-    eff_subject = str(
+    raw_subject_cand = str(
         dish_or_subject
         or gbro_spec.get("dish_or_subject")
         or cov_copy.get("dish_or_subject")
         or ""
     ).strip()
+    eff_subject = (
+        ""
+        if (
+            not raw_subject_cand
+            or _is_raw_asset_token(raw_subject_cand, script_blob)
+            or _is_chopped_asr_fragment(raw_subject_cand, ae_sentences)
+            or _is_weak_cover_line(raw_subject_cand, script_blob=script_blob, sentences=ae_sentences)
+        )
+        else raw_subject_cand
+    )
 
     face_ref = extract_best_host_face_frame(pipeline_dir)
     content_refs = extract_content_ref_frames(
@@ -1205,12 +1868,49 @@ def build_gbro_cover_handoff(
     style_cn, style_file, _ = _GBRO_STYLE_CATALOG[rec_key]
     style_ref_path = gbro_dir / "references" / style_file
 
-    clean_main = str(gbro_spec.get("headline_top") or cov_copy.get("headline_top") or title_main).replace("\n", "").strip()[:10] or "核心真相"
-    clean_sub = str(gbro_spec.get("highlight_badge") or cov_copy.get("highlight_badge") or title_sub).strip()[:12] or "实拍干货"
-    sub_line = str(gbro_spec.get("sub_line") or cov_copy.get("sub_line") or "").strip()[:14]
+    def _pick_gbro_field(cands: List[str], max_len: int, fallback: str) -> str:
+        for raw_v in cands:
+            v = _semantic_phrase_trim(str(raw_v or "").replace("\n", " "), max_len)
+            if v and not _is_weak_cover_line(v, script_blob=script_blob, sentences=ae_sentences):
+                return v
+        return fallback
+
+    clean_main = _pick_gbro_field(
+        [gbro_spec.get("headline_top") or "", cov_copy.get("headline_top") or "", title_main],
+        10,
+        "核心真相",
+    )
+    clean_sub = _pick_gbro_field(
+        [gbro_spec.get("highlight_badge") or "", cov_copy.get("highlight_badge") or "", title_sub],
+        12,
+        "实拍干货",
+    )
+    raw_gbro_sub = _semantic_phrase_trim(str(gbro_spec.get("sub_line") or cov_copy.get("sub_line") or ""), 14)
+    sub_line = (
+        raw_gbro_sub
+        if raw_gbro_sub and not _is_weak_cover_line(raw_gbro_sub, script_blob=script_blob, sentences=ae_sentences)
+        else ""
+    )
+
+    def _clean_ref_tags(tags_raw: Any) -> List[str]:
+        out_t: List[str] = []
+        for t in (tags_raw or []):
+            ts = str(t or "").strip()
+            if not ts:
+                continue
+            if _is_raw_asset_token(ts, script_blob) or _is_chopped_asr_fragment(ts, ae_sentences):
+                continue
+            if _is_weak_cover_line(ts, script_blob=script_blob, sentences=ae_sentences):
+                continue
+            if ts in _COVER_FILLER_KWS or _strip_cover_dangling_tail(ts, min_len=2) != ts:
+                continue
+            out_t.append(ts)
+        return out_t
+
     if not eff_subject:
-        first_tags = content_refs[0].get("tags") if content_refs else []
-        eff_subject = str(first_tags[0]) if first_tags else clean_main
+        clean_ref_tags = _clean_ref_tags(content_refs[0].get("tags") if content_refs else [])
+        non_generic = [t for t in clean_ref_tags if t not in ("空镜特写", "暗调质感", "实拍特写")]
+        eff_subject = (non_generic[0] if non_generic else (clean_ref_tags[0] if clean_ref_tags else "")) or clean_main
 
     prompt_text = _render_gbro_prompt_text(
         rec_key,
@@ -1226,19 +1926,22 @@ def build_gbro_cover_handoff(
     output_3x4_target = pipeline_dir / "09_gbro_i2i_cover_3x4.png"
     prompt_md = pipeline_dir / "09_gbro_cover_prompt.md"
     fig2_md_lines = (
-        [f"- **图 {idx + 2}（内容实拍参考图）**：`{ref['path']}`（标签：{', '.join(ref.get('tags') or []) or '实拍主视觉'}）" for idx, ref in enumerate(content_refs)]
+        [
+            f"- **图 {idx + 2}（内容实拍参考图）**：`{Path(str(ref['path'])).name}`（标签：{', '.join(_clean_ref_tags(ref.get('tags'))) or '实拍主视觉'}）"
+            for idx, ref in enumerate(content_refs)
+        ]
         if content_refs
-        else ["- **图 2+（内容实拍参考图）**：当前项目为纯口播单机镜头，无额外实拍 B-roll 参考图"]
+        else ["- **图 2+（内容实拍参考图）**：当前项目为纯口播单机镜头，无额外实拍特写参考图"]
     )
+    face_name = Path(str(face_ref["path"])).name if face_ref and face_ref.get("path") else ""
     prompt_md.write_text(
         "\n".join([
-            "# gbro-cover-design 多参考图封面制作交接单",
+            "# 多参考图 3:4 竖版封面制作指引",
             "",
-            f"- **画幅要求**：`3:4` 竖版（目标输出：`09_gbro_i2i_cover_3x4.png`）",
-            f"- **内置技能入口**：`subskills/gbro-cover-design/SKILL.md`",
-            f"- **推荐封面风格**：`{rec_key}` · `{style_cn}`（模板：`subskills/gbro-cover-design/references/{style_file}`）",
-            f"- **核心主体/菜品**：`{eff_subject}`",
-            f"- **图 1（人脸参考垫图）**：`{face_ref['path']}`" if face_ref else "- **图 1（人脸参考垫图）**：当前项目无出镜 A-roll，可跳过图1或由用户补充个人照",
+            "- **画幅要求**：`3:4` 竖版（目标输出：`09_gbro_i2i_cover_3x4.png`）",
+            f"- **推荐封面样式**：{style_cn}",
+            f"- **核心主体/主题**：`{eff_subject}`",
+            f"- **图 1（人脸参考垫图）**：`{face_name}`" if face_name else "- **图 1（人脸参考垫图）**：当前项目无真人出镜镜头，可跳过图1或由用户补充个人照",
             *fig2_md_lines,
             "",
             "## 可直接用于生图模型的 3:4 竖版提示词",
@@ -1310,53 +2013,213 @@ def run_step9(
     pal = resolve_style_palette(eff_style, track=track)
 
     sentences = audio_events["sentences"]
+    code_spec_p = pipeline_dir / "00_code_spec.json"
+    is_code_video = bool(code_cover_4k or code_spec_p.is_file() or edl.get("code_video_mode"))
+    code_spec_doc = read_json(code_spec_p) if code_spec_p.is_file() else {}
+    script_blob = _build_script_blob(
+        sentences,
+        [str(code_spec_doc.get("title") or ""), str(code_spec_doc.get("one_idea") or "")],
+    )
+
     hook_text = sentences[0]["text"] if sentences else "先看真实对比再决定"
-    keywords: List[str] = []
-    for s in sentences[:4]:
-        for kw in s.get("keywords", []):
-            if str(kw).strip() and str(kw).strip() not in _CTA_STOP_KWS and kw not in keywords:
-                keywords.append(str(kw).strip())
-    top_kw = keywords[0] if keywords else hook_text[:6]
-    sec_kw = keywords[1] if len(keywords) > 1 else (top_kw if len(sentences) <= 1 else "")
+    keywords = _clean_cover_keywords(sentences)
+    clean_clauses = _extract_clean_clauses(sentences, max_sentences=6)
+    hook_norm = _strip_leading_meta_intro(_normalize_unpunctuated_copula(hook_text))
+    hook_clean = _strip_cover_dangling_tail(_trim_sentence_boundary(hook_norm, 22) or "先看真实对比再决定", min_len=3)
+    top_kw = _semantic_phrase_trim(keywords[0], 9) if keywords else (_semantic_phrase_trim(hook_clean, 6) or "核心要点")
+    sec_kw = _semantic_phrase_trim(
+        next((k for k in keywords[1:] if k != top_kw and k not in top_kw and top_kw not in k), ""),
+        9,
+    )
 
-    hook_clean = hook_text.rstrip("。！？，；")
-    if len(hook_clean) > 22:
-        parts = [p for p in hook_clean.split("，") if p]
-        hook_clean = "，".join(parts[:2]) if len("，".join(parts[:2])) <= 24 else parts[0]
+    sent2_raw = _strip_leading_meta_intro(_normalize_unpunctuated_copula(sentences[1]["text"])) if len(sentences) > 1 else ""
+    sent2_clean = _strip_cover_dangling_tail(_trim_sentence_boundary(sent2_raw, 22), min_len=3)
+    hook_parts = [p.strip() for p in re.split(r"[，,。！？!?；;\n]+", hook_norm) if p.strip()]
 
-    sent2_clean = (sentences[1]["text"].rstrip("。！？，；") if len(sentences) > 1 else "")
-    hook_parts = [p.strip() for p in hook_text.replace("？", "，").replace("！", "，").split("，") if p.strip()]
-    alt_line2 = sec_kw or (hook_parts[1][:8] if len(hook_parts) > 1 else (sent2_clean[:8] or hook_clean[-8:]))
+    c1_idx = 0
+    core_claim_1 = clean_clauses[0] if clean_clauses else hook_clean
+    if (
+        len(clean_clauses) >= 2
+        and (
+            _is_weak_cover_line(core_claim_1, script_blob=script_blob, sentences=sentences)
+            or (len(core_claim_1) <= 8 and re.match(r"^(?:拍|做|讲|聊|看)?(?:这|那|一)[个条种次句]", core_claim_1))
+        )
+    ):
+        c1_idx = 1
+        core_claim_1 = clean_clauses[1]
+    core_claim_1 = _strip_leading_quantifier(core_claim_1)
+    core_claim_2 = next(
+        (
+            c
+            for c in clean_clauses[c1_idx + 1:]
+            if c != core_claim_1
+            and c not in core_claim_1
+            and core_claim_1 not in c
+            and not _is_weak_cover_line(c, script_blob=script_blob, sentences=sentences)
+        ),
+        "",
+    )
+    if core_claim_2:
+        core_claim_2 = _strip_leading_quantifier(core_claim_2)
+    hook_is_weak = _is_weak_cover_line(hook_clean, script_blob=script_blob, sentences=sentences)
+    hook_for_copy = (
+        (f"{core_claim_1}，{core_claim_2}" if core_claim_2 else core_claim_1)
+        if (c1_idx > 0 or hook_is_weak)
+        else hook_clean
+    )
 
     raw_qs = raw_intel.get("customer_questions", [])
     raw_pains = raw_intel.get("pain_keywords", [])
     pain_phrase = ""
     if raw_pains:
         p0 = str(raw_pains[0]).strip()
-        pain_phrase = f"{p0}讲透" if p0.endswith("问题") else f"{p0}问题讲透"
+        if p0 and not _is_raw_asset_token(p0, script_blob):
+            pain_phrase = f"{p0}讲透" if p0.endswith("问题") else f"{p0}问题讲透"
+
+    default_sub_fallback = "实拍过程拆解" if track == "store" else "实操核心要点"
+    claim1_plain = re.sub(r"[，,。！？!?、；;：:\s]+", "", core_claim_1)
+    if len(claim1_plain) > 9:
+        hero_split = _split_balanced_hero_lines(core_claim_1, max_chars=9)
+        cover_main_l1 = _strip_leading_quantifier(hero_split[0]) or top_kw
+        l2_split_cand = hero_split[1] if len(hero_split) > 1 else ""
+    else:
+        cover_main_l1 = _semantic_phrase_trim(_strip_leading_quantifier(core_claim_1), 9) or top_kw
+        l2_split_cand = ""
+
+    l2_candidates = [l2_split_cand, core_claim_2, sec_kw, sent2_clean]
+    cover_main_l2 = ""
+    for raw_c in l2_candidates:
+        if not raw_c:
+            continue
+        c_no_lead = _LEADING_FILLER_PREFIX_RE.sub("", str(raw_c)).strip() or str(raw_c)
+        cand = _semantic_phrase_trim(_strip_leading_quantifier(c_no_lead), 9)
+        if (
+            len(cand) >= 2
+            and cand != cover_main_l1
+            and cand not in cover_main_l1
+            and cover_main_l1 not in cand
+            and not _is_weak_cover_line(cand, script_blob=script_blob, sentences=sentences)
+        ):
+            cover_main_l2 = cand
+            break
+    if not cover_main_l2:
+        cover_main_l2 = default_sub_fallback
+
+    t_c1 = _trim_sentence_boundary(core_claim_1, 16)
+    t_c2 = _trim_sentence_boundary(core_claim_2, 16)
+    t_c2_colon = _LEADING_FILLER_PREFIX_RE.sub("", t_c2).strip() or t_c2
+    sub_topic = _semantic_phrase_trim(sec_kw or top_kw, 8)
+    if sub_topic and (sub_topic in cover_main_l1 or sub_topic in cover_main_l2 or _is_weak_cover_line(sub_topic, script_blob=script_blob, sentences=sentences)):
+        alt_st = _semantic_phrase_trim(top_kw if sub_topic == sec_kw else sec_kw, 8)
+        sub_topic = alt_st if alt_st and not _is_weak_cover_line(alt_st, script_blob=script_blob, sentences=sentences) else ""
 
     if track == "store":
-        q_lead = f"被问最多的问题：{raw_qs[0][:20]}" if raw_qs else hook_clean
-        titles = [
-            q_lead,
-            f"把「{top_kw}」真实成本摊开算一遍，同城老客自己判断",
-            f"做这行最在意「{sec_kw or top_kw}」，直接把一线标准讲透",
-        ]
-        cover_main_l1 = top_kw[:8] if len(top_kw) >= 2 else hook_clean[:8]
-        cover_main_l2 = alt_line2[:8] if alt_line2[:8] != cover_main_l1 else (hook_clean[-8:] or "实地真算账")
-        cover_sub = f"门店实拍 · {pain_phrase}" if pain_phrase else f"实拍纪实 · {(sec_kw or top_kw)[:8]}"
+        q_lead = (
+            f"被问最多的问题：{_trim_sentence_boundary(raw_qs[0], 18)}"
+            if raw_qs
+            else (_trim_sentence_boundary(f"{t_c1}，{t_c2}", 26) if (t_c2 and t_c2 != t_c1) else _trim_sentence_boundary(hook_for_copy, 26))
+        )
+        t_2 = (
+            _trim_sentence_boundary(f"围绕「{top_kw}」讲透{sec_kw or '核心标准'}，门店一线实拍说明白", 28)
+            if top_kw
+            else t_c1
+        )
+        t_3 = _trim_sentence_boundary(f"做好「{top_kw}」少走弯路：{t_c2_colon or t_c1}", 28)
+        titles = list(dict.fromkeys([t for t in (q_lead, t_2, t_3) if t]))
+        while len(titles) < 3:
+            titles.append(_trim_sentence_boundary(f"门店实拍：把「{top_kw}」标准讲透", 28))
+        cover_sub = (
+            _semantic_phrase_trim(f"门店实拍 · {pain_phrase}", 14)
+            if pain_phrase
+            else (f"实拍纪实 · {sub_topic}" if sub_topic and sub_topic not in (cover_main_l1, cover_main_l2) else default_sub_fallback)
+        )
         hashtags = "#同城探店 #实体店日常 #本地生活 #真实记录 #一线实拍"
     else:
-        q_lead = f"评论区都在问：{raw_qs[0][:20]}" if raw_qs else hook_clean
-        titles = [
-            q_lead,
-            f"把「{top_kw}」和「{sec_kw or top_kw}」放在一起看，差别在哪很清楚",
-            f"少走弯路的一条实操细节：{hook_clean[:18]}",
-        ]
-        cover_main_l1 = top_kw[:8] if len(top_kw) >= 2 else hook_clean[:8]
-        cover_main_l2 = alt_line2[:8] if alt_line2[:8] != cover_main_l1 else (hook_clean[-8:] or "核心对照看")
-        cover_sub = f"实操复盘 · {(sec_kw or top_kw)[:8]}"
+        q_lead = (
+            f"大家常问：{_trim_sentence_boundary(raw_qs[0], 18)}"
+            if raw_qs
+            else (_trim_sentence_boundary(f"{t_c1}，{t_c2}", 26) if (t_c2 and t_c2 != t_c1) else _trim_sentence_boundary(hook_for_copy, 26))
+        )
+        t_2 = (
+            _trim_sentence_boundary(f"做「{top_kw}」别忽略{sec_kw or '这个关键细节'}，完整实操思路拆给你看", 28)
+            if top_kw
+            else t_c1
+        )
+        t_3 = _trim_sentence_boundary(f"「{top_kw}」想留住人：{t_c2_colon or t_c1}", 28)
+        titles = list(dict.fromkeys([t for t in (q_lead, t_2, t_3) if t]))
+        while len(titles) < 3:
+            titles.append(_trim_sentence_boundary(f"围绕「{top_kw}」的完整实操拆解", 28))
+        cover_sub = (
+            f"实操复盘 · {sub_topic}"
+            if sub_topic and sub_topic not in (cover_main_l1, cover_main_l2)
+            else default_sub_fallback
+        )
         hashtags = "#短视频实操 #创作复盘 #内容拆解 #经验分享 #干货"
+
+    if is_code_video:
+        raw_spec_title = str(code_spec_doc.get("title") or "").strip()
+        spec_idea = str(code_spec_doc.get("one_idea") or "").strip()
+        spec_title = _recover_complete_clause(raw_spec_title, sentences, spec_idea) if raw_spec_title else ""
+        if spec_title and _is_weak_cover_line(spec_title, script_blob=script_blob, sentences=sentences):
+            spec_title = ""
+        hero_src = spec_title or (clean_clauses[0] if clean_clauses else "") or (hook_parts[0] if hook_parts else hook_clean) or top_kw
+        hero_split = _split_balanced_hero_lines(hero_src, max_chars=9)
+        cover_main_l1 = _strip_cover_dangling_tail(hero_split[0], min_len=3)
+        if len(hero_split) > 1 and hero_split[1] != cover_main_l1 and not _is_weak_cover_line(hero_split[1], script_blob=script_blob, sentences=sentences):
+            cover_main_l2 = _strip_cover_dangling_tail(hero_split[1], min_len=3)
+        else:
+            spec_idea_clauses = [
+                _strip_cover_dangling_tail(p.strip(), min_len=3)
+                for p in re.split(r"[，,。！？!?；;\n]+", _normalize_unpunctuated_copula(spec_idea))
+                if p.strip()
+            ]
+            l2_pool = [
+                *spec_idea_clauses,
+                *clean_clauses[1:],
+                hook_parts[1] if len(hook_parts) > 1 else "",
+                sec_kw,
+                top_kw,
+                sent2_clean,
+                "结构化拆解",
+            ]
+            cover_main_l2 = next(
+                (
+                    cand
+                    for raw_cand in l2_pool
+                    for cand in [_semantic_phrase_trim(raw_cand, 9)]
+                    if cand
+                    and len(cand) >= 2
+                    and cand != cover_main_l1
+                    and cand not in cover_main_l1
+                    and cover_main_l1 not in cand
+                    and not _is_weak_cover_line(cand, script_blob=script_blob, sentences=sentences)
+                ),
+                "结构化拆解",
+            )
+        sub_cands_code = [
+            *(clean_clauses[1:] if len(clean_clauses) > 1 else []),
+            sec_kw,
+            *(re.split(r"[，,。！？!?；;\n]+", spec_idea) if spec_idea else []),
+            top_kw,
+        ]
+        cover_sub = next(
+            (
+                cand
+                for raw_s in sub_cands_code
+                for cand in [_semantic_phrase_trim(str(raw_s or ""), 12)]
+                if cand
+                and len(cand) >= 4
+                and cand not in (cover_main_l1, cover_main_l2)
+                and cand not in f"{cover_main_l1}{cover_main_l2}"
+                and f"{cover_main_l1}{cover_main_l2}" not in cand
+                and not _is_weak_cover_line(cand, script_blob=script_blob, sentences=sentences)
+            ),
+            "核心原理拆解",
+        )
+        if spec_title:
+            clean_spec_t = _trim_sentence_boundary(spec_title, 28)
+            if clean_spec_t and not _is_weak_cover_line(clean_spec_t, script_blob=script_blob, sentences=sentences):
+                titles = [clean_spec_t, *[t for t in titles if t != clean_spec_t][:2]]
 
     dir_plan_p = pipeline_dir / "03b_director_plan.json"
     dir_plan = read_json(dir_plan_p) if dir_plan_p.is_file() else {}
@@ -1365,43 +2228,76 @@ def run_step9(
     is_unified_s02 = (eff_style == "style_02") and (
         str(dir_plan.get("theme_profile") or "") == "style_02_unified" or dir_plan_p.is_file()
     )
-    if cov_spec and (cov_spec.get("headline_top") or cov_spec.get("highlight_badge")):
-        cover_main_l1 = str(cov_spec.get("headline_top") or cover_main_l1).strip()[:10]
-        cover_main_l2 = str(cov_spec.get("highlight_badge") or cover_main_l2).strip()[:10]
-        raw_sub = str(cov_spec.get("sub_line") or "").strip()
-        cover_sub = raw_sub[:14] if raw_sub else (
-            f"粤语实拍 · {cover_main_l2[:7]}" if track == "store" else f"实操复盘 · {cover_main_l2[:7]}"
+    is_canto_script = bool(re.search(r"[喺咗佢咁嘅啲嚟唔睇]", script_blob))
+    store_tag_prefix = "粤语实拍" if is_canto_script else "门店实拍"
+    if not is_code_video and cov_spec and (cov_spec.get("headline_top") or cov_spec.get("highlight_badge")):
+        cand_h1 = _semantic_phrase_trim(str(cov_spec.get("headline_top") or ""), 10)
+        cand_h2 = _semantic_phrase_trim(str(cov_spec.get("highlight_badge") or ""), 10)
+        if cand_h1 and not _is_weak_cover_line(cand_h1, script_blob=script_blob, sentences=sentences):
+            cover_main_l1 = cand_h1
+        if (
+            cand_h2
+            and not _is_weak_cover_line(cand_h2, script_blob=script_blob, sentences=sentences)
+            and cand_h2 != cover_main_l1
+            and cand_h2 not in cover_main_l1
+            and cover_main_l1 not in cand_h2
+        ):
+            cover_main_l2 = cand_h2
+        raw_sub = _semantic_phrase_trim(str(cov_spec.get("sub_line") or ""), 14)
+        sub_valid = bool(
+            raw_sub
+            and not _is_weak_cover_line(raw_sub, script_blob=script_blob, sentences=sentences)
+            and raw_sub not in (cover_main_l1, cover_main_l2)
         )
-    elif dir_acts:
+        sub_tag = sub_topic or _semantic_phrase_trim(cover_main_l2, 7) or "核心要点"
+        cover_sub = raw_sub if sub_valid else (
+            f"{store_tag_prefix} · {sub_tag}" if track == "store" else f"实操复盘 · {sub_tag}"
+        )
+    elif not is_code_video and dir_acts:
         act0 = dir_acts[0].get("visual_copy") or {}
         act1 = dir_acts[1].get("visual_copy") or {} if len(dir_acts) > 1 else {}
         a0_items = [str(x).strip() for x in (act0.get("items") or []) if str(x).strip()]
         a0_hl = str(act0.get("headline") or "").strip()
         a1_hl = str(act1.get("headline") or "").strip()
         # 自动拼接饱满短句（严禁出现「那年」「六百」单薄二字残片）
-        cand_pairs = [x for x in [a0_hl, *a0_items, a1_hl] if len(x) >= 3]
+        cand_pairs = [
+            x for x in [a0_hl, *a0_items, a1_hl]
+            if len(x) >= 3 and not _is_weak_cover_line(x, script_blob=script_blob, sentences=sentences)
+        ]
         if len(a0_hl) == 2 and a0_items and len(a0_hl + a0_items[0]) <= 8:
-            cand_pairs.insert(0, f"{a0_hl}·{a0_items[0]}")
+            joined_pair = f"{a0_hl}·{a0_items[0]}"
+            if not _is_weak_cover_line(joined_pair, script_blob=script_blob, sentences=sentences):
+                cand_pairs.insert(0, joined_pair)
         num_item = next((x for x in cand_pairs if any(ch.isdigit() for ch in x)), "")
-        cover_main_l1 = (num_item or (cand_pairs[0] if cand_pairs else cover_main_l1))[:9]
+        cover_main_l1 = _semantic_phrase_trim(num_item or (cand_pairs[0] if cand_pairs else cover_main_l1), 9) or cover_main_l1
         sub_pool = [x for x in cand_pairs if x and x != cover_main_l1 and x not in cover_main_l1]
         if sub_pool:
-            cover_main_l2 = sub_pool[0][:9]
+            cover_main_l2 = _semantic_phrase_trim(sub_pool[0], 9) or cover_main_l2
         elif len(hook_parts) >= 2 and hook_parts[1] != cover_main_l1:
-            cover_main_l2 = hook_parts[1][:9]
-        sec_clean = re.sub(r"^(不是|但是|而且|所以)", "", str(cover_main_l2 or "")).strip() or "核心真相"
+            alt_hp = _semantic_phrase_trim(hook_parts[1], 9)
+            if alt_hp and alt_hp != cover_main_l1 and not _is_weak_cover_line(alt_hp, script_blob=script_blob, sentences=sentences):
+                cover_main_l2 = alt_hp
+        sec_clean = re.sub(r"^(不是|但是|而且|所以)", "", str(cover_main_l2 or "")).strip() or "核心要点"
+        sec_tag = _semantic_phrase_trim(sec_clean, 7) or "核心要点"
         cover_sub = (
-            f"粤语实拍 · {sec_clean[:7]}" if track == "store" else f"实操复盘 · {sec_clean[:7]}"
+            f"{store_tag_prefix} · {sec_tag}" if track == "store" else f"实操复盘 · {sec_tag}"
         )
     else:
         # 无总谱时亦禁用 2 字碎片复读，确保封面双行表达完整人话
-        if len(cover_main_l1) <= 3 and len(hook_parts) >= 1 and len(hook_parts[0]) >= 4:
-            cover_main_l1 = hook_parts[0][:9]
+        if len(cover_main_l1) <= 3 and len(clean_clauses) >= 1 and len(clean_clauses[0]) >= 4:
+            cover_main_l1 = _semantic_phrase_trim(_strip_leading_quantifier(clean_clauses[0]), 9) or cover_main_l1
         if len(cover_main_l2) <= 3 or cover_main_l2 == cover_main_l1:
-            cand_b = next((hp[:9] for hp in hook_parts[1:] if len(hp) >= 4 and hp[:9] != cover_main_l1), "")
-            cover_main_l2 = cand_b or (sent2_clean[:9] if len(sent2_clean) >= 4 else "一线真实全拆解")
+            cand_b = next(
+                (
+                    _semantic_phrase_trim(_strip_leading_quantifier(cl), 9)
+                    for cl in clean_clauses[1:]
+                    if len(_semantic_phrase_trim(cl, 9)) >= 4 and _semantic_phrase_trim(cl, 9) != cover_main_l1
+                ),
+                "",
+            )
+            cover_main_l2 = cand_b or _semantic_phrase_trim(sent2_clean, 9) or default_sub_fallback
 
-    titles = [str(t).rstrip("。") for t in titles]
+    titles = [_strip_cover_dangling_tail(str(t).rstrip("。"), min_len=3) for t in titles if str(t).strip()]
     cover_main = f"{cover_main_l1}\n{cover_main_l2}"
     cover_path = pipeline_dir / "09_cover.jpg"
     cover_3x4_path = pipeline_dir / "09_cover_3x4.jpg"
@@ -1444,16 +2340,20 @@ def run_step9(
         crop_3x4 = src_rgb.resize((CANVAS_WIDTH, 1440), Image.Resampling.LANCZOS)
         crop_3x4.save(cover_3x4_path, quality=94)
 
-        # 9:16 满屏首帧延展：分别取 3:4 原图最顶/最底 12px 纯净边缘条垂直柔化拉伸，杜绝顶部标题字变成白雾残影
-        top_strip = crop_3x4.crop((0, 0, CANVAS_WIDTH, 12)).resize((CANVAS_WIDTH, 280), Image.Resampling.BICUBIC)
-        top_strip = top_strip.filter(ImageFilter.GaussianBlur(radius=18))
-        bot_strip = crop_3x4.crop((0, 1440 - 12, CANVAS_WIDTH, 1440)).resize((CANVAS_WIDTH, 280), Image.Resampling.BICUBIC)
-        bot_strip = bot_strip.filter(ImageFilter.GaussianBlur(radius=18))
-        bg_916 = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT))
-        bg_916.paste(top_strip, (0, 0))
-        bg_916.paste(crop_3x4, (0, 240))
-        bg_916.paste(bot_strip, (0, 1640))
-        composed_rgba = bg_916.convert("RGBA")
+        # 9:16 满屏首帧延展：以完整 3:4 画面做 2D 等比扩放裁切 + 强高斯虚化(r=42) + 自适应亮度柔化，
+        # 彻底消灭 12px 边缘条 23.3 倍拉伸导致的横向/纵向条纹块
+        bg_916 = ImageOps.fit(crop_3x4, (CANVAS_WIDTH, CANVAS_HEIGHT), method=Image.Resampling.BICUBIC)
+        bg_916 = bg_916.filter(ImageFilter.GaussianBlur(radius=42))
+        top_edge_arr = np.asarray(crop_3x4.crop((0, 0, CANVAS_WIDTH, 48)), dtype=np.float32)
+        bot_edge_arr = np.asarray(crop_3x4.crop((0, 1440 - 48, CANVAS_WIDTH, 1440)), dtype=np.float32)
+        edge_arr = np.concatenate([top_edge_arr, bot_edge_arr], axis=0)
+        mean_luma = float(np.mean(0.2126 * edge_arr[:, :, 0] + 0.7152 * edge_arr[:, :, 1] + 0.0722 * edge_arr[:, :, 2]))
+        if mean_luma >= 170.0:
+            soft_bg = ImageEnhance.Brightness(bg_916).enhance(0.94).convert("RGBA")
+            veil = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (255, 255, 255, 16))
+            composed_rgba = Image.alpha_composite(soft_bg, veil)
+        else:
+            composed_rgba = ImageEnhance.Brightness(bg_916).enhance(0.68).convert("RGBA")
         # 给 3:4 上下边缘加 28px 柔羽化 Alpha 完美融入延展底
         alpha_mask = Image.new("L", (CANVAS_WIDTH, 1440), 255)
         am_draw = ImageDraw.Draw(alpha_mask)
@@ -1480,8 +2380,8 @@ def run_step9(
             )
             if best_frame_p and best_frame_p.exists():
                 base_img = Image.open(best_frame_p).convert("RGBA")
-                # 决策 2A：若存在人脸主体且本机支持 macOS 原生 Apple Vision 前景人像分割，预提取人物前景蒙版用于主体压字纵深海报
-                if best_meta.get("face_bbox"):
+                # 决策 2A：若存在真人人脸主体且本机支持 macOS 原生 Apple Vision 前景人像分割，预提取人物前景蒙版用于主体压字纵深海报
+                if best_meta.get("has_real_face", True) and best_meta.get("face_bbox") and not is_code_video:
                     mask_p = td_p / "person_mask.png"
                     if segment_person_mask(best_frame_p, mask_p):
                         try:
@@ -1500,19 +2400,20 @@ def run_step9(
         layouts_cfg = cover_rules.get("cover_3x4_layouts") or {}
         style_entry = load_style_spectrum_entry(eff_style) if eff_style else None
         cover_layout_id = str(((style_entry or {}).get("title_cover_layout") or {}).get("layout_id") or "")
-        use_gbro_poster = (
+        is_code_cover_layout = bool((is_code_video or best_meta.get("is_code_broll")) and not best_meta.get("has_real_face"))
+        use_gbro_poster = (not is_code_cover_layout) and (
             bool(cov_spec)
             or dir_plan_p.is_file()
             or eff_style == "style_02"
             or cover_layout_id not in ("four_corner_editorial",)
         )
-        use_jianying_poster = (not use_gbro_poster) and (cover_layout_id == "jianying_poster_4zone")
+        use_jianying_poster = (not is_code_cover_layout) and (not use_gbro_poster) and (cover_layout_id == "jianying_poster_4zone")
         sub_spec = (style_entry or {}).get("subtitle_spec") or {}
         style_font_cands = sub_spec.get("font_candidates") or pal.get("font_candidates")
-        if use_gbro_poster or is_unified_s02:
-            # 狗哥爆款封面：超粗无衬线方正黑体，硬朗高点击视觉冲击
+        if is_code_cover_layout or use_gbro_poster or is_unified_s02:
+            # 狗哥爆款封面 / 纯代码封面：超粗无衬线方正黑体，硬朗高点击视觉冲击
             style_font_cands = ["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "NotoSansSC-Bold.ttf"]
-        kw_hex_style = "#FFE135" if use_gbro_poster else str(sub_spec.get("keyword_color") or pal.get("accent_hex") or "#FFBF17")
+        kw_hex_style = "#FFE135" if (use_gbro_poster or is_code_cover_layout) else str(sub_spec.get("keyword_color") or pal.get("accent_hex") or "#FFBF17")
 
         card_x1, card_x2 = 80, SAFE_ZONE["x_max"] - 20  # [80, 860] -> w=780
         card_h = 340
@@ -1525,7 +2426,81 @@ def run_step9(
         scrim_draw = ImageDraw.Draw(scrim_layer)
         font_path = find_commercial_font(style_font_cands)
 
-        if use_gbro_poster:
+        if is_code_cover_layout:
+            # 纯代码 / --code-html 封面专版：深色背景虚化压暗 + 顶部安全区独立头牌(y=256..528) + 下方居中圆角展示框(y=548..1458)，
+            # 彻底杜绝大字砸中 HTML <h1> 或底部指标卡，同时 100% 落入 SAFE_ZONE 与 3:4 窗内
+            src_w, src_h = base_img.size
+            crop_top = 110 if src_h >= 1680 else 0
+            crop_bot = min(src_h, 1680)
+            html_crop = base_img.crop((0, crop_top, src_w, max(crop_top + 100, crop_bot)))
+            bg_blur = ImageEnhance.Brightness(base_img.convert("RGB")).enhance(0.18).filter(ImageFilter.GaussianBlur(radius=28))
+            base_img = bg_blur.convert("RGBA")
+            scrim_draw.rectangle([0, 0, CANVAS_WIDTH, CANVAS_HEIGHT], fill=(6, 10, 20, 210))
+
+            safe_x = 84
+            safe_w = SAFE_ZONE["x_max"] - safe_x - 16  # 780px
+            accent_rgb = hex_to_rgba(pal.get("accent_hex") or "#5CE1E6", 255)[:3]
+            if contrast_ratio(accent_rgb, (16, 24, 42)) < 4.5:
+                accent_rgb = (92, 225, 230)
+
+            f_sub_c, fit_sub = _fit_text(
+                draw, cover_sub, font_path, 34, safe_w - 40, min_size=22,
+                stroke_width=0, shadow_dx=0, draw_x=safe_x,
+            )
+            sub_bb = draw.textbbox((0, 0), fit_sub, font=f_sub_c)
+            badge_w = min(safe_w, max(200, int(sub_bb[2] - sub_bb[0]) + 44))
+            badge_h = 52
+            draw.rounded_rectangle(
+                [safe_x, 258, safe_x + badge_w, 258 + badge_h],
+                radius=12, fill=(18, 30, 52, 245), outline=(*accent_rgb, 230), width=2,
+            )
+            draw.text(
+                (safe_x + badge_w // 2, 258 + badge_h // 2 - int(sub_bb[1] // 3)),
+                fit_sub, fill=(*accent_rgb, 255), font=f_sub_c, anchor="mm",
+            )
+
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 82, safe_w, min_size=44,
+                stroke_width=4, shadow_dx=3, draw_x=safe_x, max_right=SAFE_ZONE["x_max"],
+            )
+            draw.text((safe_x + 3, 326 + 4), fit_l1, fill=(0, 0, 0, 235), font=f_l1, stroke_width=4, stroke_fill=(0, 0, 0, 235))
+            draw.text((safe_x, 326), fit_l1, fill=(255, 255, 255, 255), font=f_l1, stroke_width=4, stroke_fill=(0, 0, 0, 255))
+
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, 74, safe_w, min_size=40,
+                stroke_width=4, shadow_dx=3, draw_x=safe_x, max_right=SAFE_ZONE["x_max"],
+            )
+            draw.text((safe_x + 3, 422 + 4), fit_l2, fill=(0, 0, 0, 235), font=f_l2, stroke_width=4, stroke_fill=(0, 0, 0, 235))
+            draw.text((safe_x, 422), fit_l2, fill=(255, 225, 53, 255), font=f_l2, stroke_width=4, stroke_fill=(0, 0, 0, 255))
+            draw.rounded_rectangle([safe_x, 514, safe_x + 180, 519], radius=3, fill=(*accent_rgb, 235))
+
+            # 将底层 HTML 主画面缩放入下方独立展示卡 [y=544..1458]，不与顶部大字或安全区边框冲突
+            cw_s, ch_s = html_crop.size
+            max_cw, max_ch = safe_w, 900
+            sc_card = min(max_cw / float(max(1, cw_s)), max_ch / float(max(1, ch_s)))
+            new_cw = max(120, int(round(cw_s * sc_card)))
+            new_ch = max(160, int(round(ch_s * sc_card)))
+            card_img = html_crop.resize((new_cw, new_ch), Image.Resampling.LANCZOS).convert("RGBA")
+            c_mask = Image.new("L", (new_cw, new_ch), 0)
+            ImageDraw.Draw(c_mask).rounded_rectangle([0, 0, new_cw, new_ch], radius=22, fill=255)
+            card_img.putalpha(c_mask)
+            cx_pos = safe_x + (safe_w - new_cw) // 2
+            cy_pos = 544 + max(0, (max_ch - new_ch) // 2)
+            draw.rounded_rectangle(
+                [cx_pos - 4, cy_pos - 4, cx_pos + new_cw + 4, cy_pos + new_ch + 4],
+                radius=24, fill=(10, 16, 30, 220), outline=(*accent_rgb, 145), width=2,
+            )
+            overlay.alpha_composite(card_img, dest=(cx_pos, cy_pos))
+            draw = ImageDraw.Draw(overlay)
+            card_y = 258
+            l1_bb = draw.textbbox((safe_x, 326), fit_l1, font=f_l1, stroke_width=4)
+            thumb_eval_box = (
+                safe_x - 4,
+                252,
+                min(860, max(safe_x + 360, int(l1_bb[2]) + 16)),
+                524,
+            )
+        elif use_gbro_poster:
             # gbro-cover-design 统一爆款封面：深色柔焦渐变背景 + 清晰正脸人物立体前置 + 上方超粗白字 + 高饱和亮黄警示色块黑字（10% 四边安全区）
             if person_mask_img is not None:
                 # 有人像抠像：轻微压暗背景并柔和边缘，突出前景真人立体质感
@@ -1556,7 +2531,10 @@ def run_step9(
                 face_bot_px = face_top_px + (rfh * CANVAS_HEIGHT if is_norm else rfh)
 
             # 1) 上半部超粗纯白主标题（紧守 [256, 1680] 3:4 窗且绝不压额头眉眼）
-            f_l1, fit_l1 = _fit_text(draw, cover_main_l1, font_path, 96, safe_w, min_size=50)
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 96, safe_w, min_size=50,
+                stroke_width=6, shadow_dx=4, draw_x=safe_x,
+            )
             l1_bb = draw.textbbox((0, 0), fit_l1, font=f_l1, stroke_width=6)
             l1_h = max(68, int(l1_bb[3] - l1_bb[1]))
             l1_y = 264
@@ -1566,7 +2544,10 @@ def run_step9(
             draw.text((safe_x, l1_y), fit_l1, fill=(255, 255, 255, 255), font=f_l1, stroke_width=6, stroke_fill=(0, 0, 0, 255))
 
             # 2) 高饱和亮黄色 #FFE135 警示牌矩形色块 + 超粗纯黑大字（头顶宽裕放标题下方，大头近景落胸前下方绝不遮脸）
-            f_l2, fit_l2 = _fit_text(draw, cover_main_l2, font_path, 76, safe_w - 48, min_size=40)
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, 76, safe_w - 48, min_size=40,
+                stroke_width=0, shadow_dx=0, draw_x=safe_x,
+            )
             l2_bb = draw.textbbox((0, 0), fit_l2, font=f_l2)
             l2_tw = int(l2_bb[2] - l2_bb[0])
             l2_th = max(56, int(l2_bb[3] - l2_bb[1]))
@@ -1592,7 +2573,10 @@ def run_step9(
 
             fit_sub = cover_sub
             if cover_sub and face_top_px < 560 and pill_y >= 1150:
-                f_sub_p, fit_sub = _fit_text(draw, cover_sub, font_path, 38, safe_w, min_size=24)
+                f_sub_p, fit_sub = _fit_text(
+                    draw, cover_sub, font_path, 38, safe_w, min_size=24,
+                    stroke_width=4, shadow_dx=2, draw_x=safe_x,
+                )
                 sub_y = max(pill_y - 54, int(face_bot_px) + 12) if pill_y - int(face_bot_px) >= 92 else pill_y + pill_h + 18
                 if sub_y + 42 <= 1540:
                     draw.text((safe_x + 2, sub_y + 2), fit_sub, fill=(0, 0, 0, 220), font=f_sub_p, stroke_width=4, stroke_fill=(0, 0, 0, 220))
@@ -1617,15 +2601,24 @@ def run_step9(
             safe_w = SAFE_ZONE["x_max"] - 80  # 800px，严格在 [80, 880] 内不触碰右侧栏
             # 起始 y=262，严格落在 3:4 主页封面裁切 [240, 1680] 内部，绝不齐头切字！
             lead_small = "门店真实记录" if track == "store" else "实操真相拆解"
-            f_lead, fit_lead = _fit_text(draw, lead_small, font_path, 46, 420, min_size=28)
+            f_lead, fit_lead = _fit_text(
+                draw, lead_small, font_path, 46, 420, min_size=28,
+                stroke_width=5, shadow_dx=0, draw_x=88,
+            )
             draw.text((88, 262), fit_lead, fill=(255, 255, 255, 255), font=f_lead, stroke_width=5, stroke_fill=(0, 0, 0, 255))
 
-            f_l1, fit_l1 = _fit_text(draw, cover_main_l1, font_path, 106, safe_w - 20, min_size=54)
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 106, safe_w - 20, min_size=54,
+                stroke_width=7, shadow_dx=4, draw_x=84,
+            )
             draw.text((84 + 4, 326 + 6), fit_l1, fill=(0, 0, 0, 220), font=f_l1, stroke_width=7, stroke_fill=(0, 0, 0, 220))
             draw.text((84, 326), fit_l1, fill=(255, 42, 36, 255), font=f_l1, stroke_width=7, stroke_fill=(0, 0, 0, 255))
 
             # 中左区：微倾斜明黄黑边贴纸字（cover_main_l2），严格转换归一化 face_bbox 到像素坐标并钳制右边界 <= 868
-            f_l2, fit_l2 = _fit_text(draw, cover_main_l2, font_path, 80, safe_w - 80, min_size=42)
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, 80, safe_w - 80, min_size=42,
+                stroke_width=6, shadow_dx=3, draw_x=84,
+            )
             l2_tmp = Image.new("RGBA", (safe_w + 80, 180), (0, 0, 0, 0))
             l2_d = ImageDraw.Draw(l2_tmp)
             l2_d.text((28 + 3, 42 + 4), fit_l2, fill=(0, 0, 0, 220), font=f_l2, stroke_width=6, stroke_fill=(0, 0, 0, 220))
@@ -1634,7 +2627,7 @@ def run_step9(
             l2_bb = l2_rot.getbbox()
             if l2_bb:
                 l2_rot = l2_rot.crop(l2_bb)
-            max_rot_w = SAFE_ZONE["x_max"] - 84 - 12
+            max_rot_w = SAFE_ZONE["x_max"] - 84 - 20
             if l2_rot.width > max_rot_w:
                 sc_r = max_rot_w / float(l2_rot.width)
                 l2_rot = l2_rot.resize((max(1, int(l2_rot.width * sc_r)), max(1, int(l2_rot.height * sc_r))), Image.Resampling.LANCZOS)
@@ -1667,17 +2660,24 @@ def run_step9(
                 mid_layer.alpha_composite(l2_rot, dest=(84, l2_y))
 
             # 下方转化区：白字黑边副标 + 红白双色大字（严格落在 y <= 1460 安全区内）
-            f_sub, fit_sub = _fit_text(draw, cover_sub, font_path, 44, safe_w - 20, min_size=26)
+            f_sub, fit_sub = _fit_text(
+                draw, cover_sub, font_path, 44, safe_w - 20, min_size=26,
+                stroke_width=4, shadow_dx=2, draw_x=88,
+            )
             draw.text((88 + 2, 1228 + 3), fit_sub, fill=(0, 0, 0, 220), font=f_sub, stroke_width=4, stroke_fill=(0, 0, 0, 220))
             draw.text((88, 1228), fit_sub, fill=(255, 255, 255, 255), font=f_sub, stroke_width=4, stroke_fill=(0, 0, 0, 255))
 
-            cta_punch = (top_kw[:4] + "实测") if len(top_kw) >= 2 else "一线实拍"
-            f_cta, fit_cta = _fit_text(draw, cta_punch, font_path, 86, safe_w - 20, min_size=46)
+            cta_kw = _semantic_phrase_trim(top_kw, 4)
+            cta_punch = (cta_kw + "实测") if len(cta_kw) >= 2 else "一线实拍"
+            f_cta, fit_cta = _fit_text(
+                draw, cta_punch, font_path, 86, safe_w - 32, min_size=46,
+                stroke_width=6, shadow_dx=3, draw_x=86,
+            )
             split_at = max(1, len(fit_cta) // 2)
             p_left, p_right = fit_cta[:split_at], fit_cta[split_at:]
             draw.text((86 + 3, 1296 + 5), p_left, fill=(0, 0, 0, 225), font=f_cta, stroke_width=6, stroke_fill=(0, 0, 0, 225))
             draw.text((86, 1296), p_left, fill=(255, 36, 56, 255), font=f_cta, stroke_width=6, stroke_fill=(0, 0, 0, 255))
-            lw = int(draw.textbbox((0, 0), p_left, font=f_cta, stroke_width=6)[2])
+            lw = int(draw.textlength(p_left, font=f_cta))
             if p_right:
                 draw.text((86 + lw + 3, 1296 + 5), p_right, fill=(0, 0, 0, 225), font=f_cta, stroke_width=6, stroke_fill=(0, 0, 0, 225))
                 draw.text((86 + lw, 1296), p_right, fill=(255, 255, 255, 255), font=f_cta, stroke_width=6, stroke_fill=(0, 0, 0, 255))
@@ -1702,18 +2702,27 @@ def run_step9(
             kw_rgba = hex_to_rgba(kw_hex_style, 255)
             if contrast_ratio(kw_rgba[:3], (10, 12, 18)) < 5.5:
                 kw_rgba = (255, 214, 55, 255)
-            f_sub, fit_sub = _fit_text(draw, cover_sub, font_path, 36, safe_w - 80, min_size=22)
+            f_sub, fit_sub = _fit_text(
+                draw, cover_sub, font_path, 36, safe_w - 80, min_size=22,
+                stroke_width=0, shadow_dx=0, draw_x=84,
+            )
             sub_bb = draw.textbbox((0, 0), fit_sub, font=f_sub)
             cap_w = min(safe_w, max(240, int(sub_bb[2] - sub_bb[0]) + 56))
             cap_x = 84
             draw.rounded_rectangle([cap_x, 262, cap_x + cap_w, 322], radius=16, fill=(183, 28, 28, 240))
             draw.text((cap_x + cap_w // 2, 292), fit_sub, fill=(255, 255, 255, 255), font=f_sub, anchor="mm")
 
-            f_l1, fit_l1 = _fit_text(draw, cover_main_l1, font_path, 104, safe_w - 20, min_size=52)
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 104, safe_w - 20, min_size=52,
+                stroke_width=7, shadow_dx=4, draw_x=84,
+            )
             draw.text((84 + 4, 344 + 5), fit_l1, fill=(0, 0, 0, 235), font=f_l1, stroke_width=7, stroke_fill=(0, 0, 0, 235))
             draw.text((84, 344), fit_l1, fill=kw_rgba, font=f_l1, stroke_width=7, stroke_fill=(0, 0, 0, 255))
 
-            f_l2, fit_l2 = _fit_text(draw, cover_main_l2, font_path, 78, safe_w - 20, min_size=42)
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, 78, safe_w - 20, min_size=42,
+                stroke_width=5, shadow_dx=3, draw_x=84,
+            )
             draw.text((84 + 3, 1280 + 4), fit_l2, fill=(0, 0, 0, 235), font=f_l2, stroke_width=5, stroke_fill=(0, 0, 0, 235))
             draw.text((84, 1280), fit_l2, fill=(255, 255, 255, 255), font=f_l2, stroke_width=5, stroke_fill=(0, 0, 0, 255))
             card_y = 262
@@ -1725,17 +2734,27 @@ def run_step9(
             gd = ImageDraw.Draw(grad)
             gd.rectangle([0, 0, CANVAS_WIDTH, 475], fill=(8, 10, 14, 215))
             gd.rectangle([0, 1210, CANVAS_WIDTH, CANVAS_HEIGHT], fill=(8, 10, 14, 220))
-            gd.rectangle([68, 252, SAFE_ZONE["x_max"] - 12, 1456], outline=(255, 245, 137, 200), width=3)
+            editorial_right = SAFE_ZONE["x_max"] - 12  # 868px 内框右线
+            gd.rectangle([68, 252, editorial_right, 1456], outline=(255, 245, 137, 200), width=3)
             overlay = Image.alpha_composite(overlay, grad)
             draw = ImageDraw.Draw(overlay)
 
-            safe_w = SAFE_ZONE["x_max"] - 110
-            f_l1, fit_l1 = _fit_text(draw, cover_main_l1, font_path, 96, safe_w, min_size=48)
+            safe_w = editorial_right - 96 - 20
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 96, safe_w, min_size=48,
+                stroke_width=6, shadow_dx=3, draw_x=96, max_right=editorial_right,
+            )
             draw.text((96 + 3, 286 + 4), fit_l1, fill=(0, 0, 0, 235), font=f_l1, stroke_width=6, stroke_fill=(0, 0, 0, 235))
             draw.text((96, 286), fit_l1, fill=(255, 245, 137, 255), font=f_l1, stroke_width=6, stroke_fill=(0, 0, 0, 255))
-            f_l2, fit_l2 = _fit_text(draw, cover_main_l2, font_path, 68, safe_w, min_size=36)
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, 68, safe_w, min_size=36,
+                stroke_width=5, shadow_dx=0, draw_x=96, max_right=editorial_right,
+            )
             draw.text((96, 1252), fit_l2, fill=(255, 255, 255, 255), font=f_l2, stroke_width=5, stroke_fill=(0, 0, 0, 245))
-            f_sub, fit_sub = _fit_text(draw, cover_sub, font_path, 36, safe_w, min_size=22)
+            f_sub, fit_sub = _fit_text(
+                draw, cover_sub, font_path, 36, safe_w, min_size=22,
+                stroke_width=3, shadow_dx=0, draw_x=96, max_right=editorial_right,
+            )
             draw.text((96, 1348), fit_sub, fill=(255, 245, 137, 240), font=f_sub, stroke_width=3, stroke_fill=(0, 0, 0, 230))
             card_y = 276
             l1_w = int(draw.textbbox((0, 0), fit_l1, font=f_l1, stroke_width=6)[2])
@@ -1777,7 +2796,10 @@ def run_step9(
             hx = int(hl_z.get("x", 80))
             hy = int(hl_z.get("y", 330))
             hw = min(int(hl_z.get("max_w", 520)), SAFE_ZONE["x_max"] - hx - 20)
-            f_l1, fit_l1 = _fit_text(draw, cover_main_l1, font_path, int(hl_z.get("size", 88)), hw, min_size=42)
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, int(hl_z.get("size", 88)), hw, min_size=42,
+                stroke_width=6, shadow_dx=3, draw_x=hx,
+            )
             l1_bb_pre = draw.textbbox((hx, hy), fit_l1, font=f_l1, stroke_width=6)
             l1_h_pre = max(60, int(l1_bb_pre[3] - l1_bb_pre[1]))
             l1_box_pre = {"x": float(hx), "y": float(hy), "w": float(max(120, l1_bb_pre[2] - l1_bb_pre[0])), "h": float(l1_h_pre)}
@@ -1813,8 +2835,11 @@ def run_step9(
             draw.rounded_rectangle([ax, ay, ax + cap_w, ay + 58], radius=12, fill=(22, 26, 36, 230), outline=hl_col, width=2)
             draw.text((ax + cap_w // 2, ay + 29), fit_sub, fill=(255, 255, 255, 255), font=f_sub, anchor="mm")
 
-            bw_max = min(int(ban_z.get("max_w", 760)), SAFE_ZONE["x_max"] - bx - 12)
-            f_l2, fit_l2 = _fit_text(draw, cover_main_l2, font_path, int(ban_z.get("size", 68)), bw_max, min_size=36)
+            bw_max = min(int(ban_z.get("max_w", 760)), SAFE_ZONE["x_max"] - bx - 20)
+            f_l2, fit_l2 = _fit_text(
+                draw, cover_main_l2, font_path, int(ban_z.get("size", 68)), bw_max, min_size=36,
+                stroke_width=5, shadow_dx=3, draw_x=bx,
+            )
             draw.text((bx + 3, by + 4), fit_l2, fill=(0, 0, 0, 235), font=f_l2, stroke_width=5, stroke_fill=(0, 0, 0, 235))
             draw.text((bx, by), fit_l2, fill=(255, 255, 255, 255), font=f_l2, stroke_width=5, stroke_fill=(0, 0, 0, 255))
             card_y = hy
@@ -1938,11 +2963,18 @@ def run_step9(
     (pipeline_dir / "09_title_cover.md").write_text(md_content, encoding="utf-8")
     dual_4k_res: Optional[Dict[str, Any]] = None
     if code_cover_4k:
+        dual_title_cand = next(
+            (
+                t for t in titles
+                if t and _semantic_phrase_trim(t, 16) not in (cover_main_l1, cover_main_l2, f"{cover_main_l1}{cover_main_l2}")
+            ),
+            titles[0] if titles else cover_main_l1,
+        )
         dual_4k_res = render_dual_4k_code_covers(
             pipeline_dir,
             kicker=fit_sub,
             hero_lines=[cover_main_l1, cover_main_l2],
-            title=titles[0][:12] if titles else cover_main_l1,
+            title=_semantic_phrase_trim(dual_title_cand, 16),
             palette={
                 "bg": "#05070d",
                 "ink": "#f1f5f9",
@@ -1953,11 +2985,11 @@ def run_step9(
             },
         )
     has_4k = bool(dual_4k_res and dual_4k_res.get("ok"))
-    attr_code = _make_attribution_code(pipeline_dir, titles[0] if titles else hook_clean, eff_style)
+    attr_code = _make_attribution_code(pipeline_dir, titles[0] if titles else hook_for_copy, eff_style)
     copy_pack = build_publish_copy_pack(
         pipeline_dir,
-        title_seed=titles[0] if titles else hook_clean,
-        hook_text=hook_clean,
+        title_seed=titles[0] if titles else hook_for_copy,
+        hook_text=hook_for_copy,
         sentences=sentences,
         keywords=keywords,
         track=track,

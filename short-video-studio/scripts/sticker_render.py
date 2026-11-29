@@ -24,9 +24,19 @@ from __future__ import annotations
 import json
 import hashlib
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    from common import find_bin
+except Exception:  # pragma: no cover
+    from .common import find_bin  # type: ignore
 
 from sticker_assets import resolve_sticker_dir, sticker_sequence
 
@@ -231,7 +241,7 @@ def render_one_layer(
         chain.append(f"{last}fade=t=in:st=0:d=0.001:alpha=1,geq=a='alpha(X,Y)',format=rgba[ak]")
         last = "[ak]"
     chain.append(f"{last}trim=duration={dur:.4f},setpts=PTS-STARTPTS[vo]")
-    _run(["ffmpeg", "-y", "-v", "error", *inputs,
+    _run([find_bin("ffmpeg") or "ffmpeg", "-y", "-v", "error", *inputs,
           "-filter_complex", ";".join(chain), "-map", "[vo]",
           "-t", f"{dur:.4f}", "-r", f"{out_fps:g}",
           "-c:v", "qtrle", "-pix_fmt", "argb", str(out)])
@@ -405,7 +415,7 @@ def overlay_stickers(video_in: Path, layers: List[StickerLayer], video_out: Path
         chain.append(f"{cur}[l{i}]overlay=0:0:format=auto:eof_action=pass:enable='{en}'{nxt}")
         cur = nxt
     graph = ";".join(chain)
-    _run(["ffmpeg", "-y", "-v", "error", *inputs,
+    _run([find_bin("ffmpeg") or "ffmpeg", "-y", "-v", "error", *inputs,
           "-filter_complex", graph, "-map", cur,
           "-map", "0:a?" , "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
           "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",

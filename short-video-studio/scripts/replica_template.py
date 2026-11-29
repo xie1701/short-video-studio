@@ -77,6 +77,9 @@ MAX_COMPOUND_DEPTH = 3
 COMPOUND_LEN_TOL = 0.04
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from common import find_bin
 DECRYPTED_ROOT = ROOT / "forensic" / "decrypted"
 LIBRARY_PATH = ROOT / "short-video-studio" / "assets" / "style_spectrum" / "style_spectrum_library.json"
 
@@ -1279,7 +1282,7 @@ def summarize(template: dict) -> str:
 
 def probe_duration_sec(path: Path | str) -> float:
     try:
-        proc = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+        proc = subprocess.run([find_bin("ffprobe") or "ffprobe", "-v", "error", "-show_entries", "format=duration",
                                "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
         return max(0.0, float((proc.stdout or "").strip() or 0.0))
     except Exception:

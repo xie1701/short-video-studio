@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import math
 import re
@@ -24,6 +25,8 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     DEFAULT_FPS,
+    DELIVERABLE_META_LEAK_PATTERNS,
+    DELIVERABLE_META_RE,
     EDIT_PROFILES,
     EXPORT_CHOICES,
     export_selection,
@@ -38,6 +41,7 @@ from common import (
     ffprobe_media,
     find_bin,
     maybe_reexec_in_venv,
+    plain_cn_clip_purpose,
     read_json,
     review_checks,
     run_cmd,
@@ -50,6 +54,126 @@ if __name__ == "__main__":
 
 
 META_LEAK_RE = re.compile("|".join(LEAK_REGEX_PATTERNS), re.IGNORECASE)
+
+DELIVERABLE_MD_FILES: Tuple[str, ...] = (
+    "09_publish_copy_pack.md",
+    "09_publish_ops.md",
+    "10_blind_review_pack.md",
+    "10_qa_report.md",
+    "decisions_made.md",
+    "11_delivery_summary.md",
+    "09_gbro_cover_prompt.md",
+    "00_进度看板.md",
+)
+
+_QA_PLAIN_REPLACEMENTS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\[黑盒\]\s*"), ""),
+    (re.compile(r"common\.SKIN_YCBCR_RANGE", re.IGNORECASE), "健康肤色自然范围"),
+    (re.compile(r"SKIN_YCBCR_RANGE", re.IGNORECASE), "健康肤色自然范围"),
+    (re.compile(r"Spectral\s+Flux", re.IGNORECASE), "声学起音瞬态"),
+    (re.compile(r"05_subtitles\.final_bbox", re.IGNORECASE), "成片字幕框"),
+    (re.compile(r"our_subtitle", re.IGNORECASE), "成片字幕"),
+    (re.compile(r"source_limited", re.IGNORECASE), "原素材光线限制"),
+    (re.compile(r"\(Spot-Verify\)", re.IGNORECASE), ""),
+    (re.compile(r"Spot-Verify", re.IGNORECASE), "切点逐帧抽查"),
+    (re.compile(r"J/L-cut", re.IGNORECASE), "声画错位顺滑衔接"),
+    (re.compile(r"(?<![A-Za-z0-9])[JL]-cut(?![A-Za-z0-9])", re.IGNORECASE), "声画错位衔接"),
+    (re.compile(r"(?<![A-Za-z0-9])A-?roll(?![A-Za-z0-9])", re.IGNORECASE), "真人出镜镜头"),
+    (re.compile(r"(?<![A-Za-z0-9])B-?roll(?![A-Za-z0-9])", re.IGNORECASE), "穿插实拍画面"),
+    (re.compile(r"(?<![A-Za-z0-9_])none(?![A-Za-z0-9_])", re.IGNORECASE), "无依据"),
+    (re.compile(r"人设"), "个人形象"),
+    (re.compile(r"开篇钩子"), "开头抓人第一句"),
+    (re.compile(r"bridge_bar", re.IGNORECASE), "底部字幕条"),
+    (re.compile(r"steady_hold", re.IGNORECASE), "稳定机位"),
+    (re.compile(r"vf_extra", re.IGNORECASE), "推拉运镜效果"),
+    (re.compile(r"Apple\s+Vision", re.IGNORECASE), "系统画面识读"),
+    (re.compile(r"Faster-Whisper|本地Whisper|Whisper", re.IGNORECASE), "独立语音听写"),
+    (re.compile(r"HyperFrames", re.IGNORECASE), "网页时间线工程"),
+    (re.compile(r"FCPXML", re.IGNORECASE), "通用剪辑工程"),
+    (re.compile(r"BT\.709", re.IGNORECASE), "高清自然色彩标准"),
+    (re.compile(r"(?<![A-Za-z0-9])OCR(?![A-Za-z0-9])", re.IGNORECASE), "画面识字"),
+    (re.compile(r"(?<![A-Za-z0-9])WCAG(?![A-Za-z0-9])", re.IGNORECASE), "清晰对比度"),
+    (re.compile(r"(?<![A-Za-z0-9])IoU(?![A-Za-z0-9])", re.IGNORECASE), "位置重叠度"),
+    (re.compile(r"(?<![A-Za-z0-9])LUFS(?![A-Za-z0-9])", re.IGNORECASE), "音量响度标准"),
+    (re.compile(r"(?<![A-Za-z0-9])dBTP(?![A-Za-z0-9])", re.IGNORECASE), "峰值分贝"),
+    (re.compile(r"(?<![A-Za-z0-9])LRA(?![A-Za-z0-9])", re.IGNORECASE), "音量起伏范围"),
+    (re.compile(r"(?<![A-Za-z0-9])CER(?![A-Za-z0-9])", re.IGNORECASE), "听写差错率"),
+    (re.compile(r"(?<![A-Za-z0-9])ASR(?![A-Za-z0-9])", re.IGNORECASE), "语音听写"),
+    (re.compile(r"(?<![A-Za-z0-9])LUT(?![A-Za-z0-9])", re.IGNORECASE), "风格滤镜"),
+    (re.compile(r"(?<![A-Za-z0-9])EDL(?![A-Za-z0-9])", re.IGNORECASE), "剪辑表"),
+    (re.compile(r"(?:STYLE|style)[_-]?\d+"), "所选画面样式"),
+    (re.compile(r"03_audio_events"), "锁定音轨"),
+    (re.compile(r"SKIPPED_UNAVAILABLE"), "环境未装跳过"),
+    (re.compile(r"face_in_shadow", re.IGNORECASE), "人脸处于阴影或逆光中"),
+    (re.compile(r"insufficient_skin_pixels", re.IGNORECASE), "有效肤色像素偏少"),
+    (re.compile(r"\bsampling_complete\b", re.IGNORECASE), "关键帧抽样未完整完成"),
+    (re.compile(r"\bhero_ratio_passed\b", re.IGNORECASE), "开篇主视觉高度未达标"),
+    (re.compile(r"\bexact_copy_matched\b", re.IGNORECASE), "画面规定文案未全部对齐"),
+    (re.compile(r"\bstep\d+\b", re.IGNORECASE), "对应制作步骤"),
+)
+
+
+def _plain_cn_qa_text(raw: Any) -> str:
+    """将技术体检字段转译为面向用户的通俗大白话，绝不泄漏英文术语、样式编号或本机路径。"""
+    s = str(raw or "").strip()
+    if not s:
+        return s
+    for pat, repl in _QA_PLAIN_REPLACEMENTS:
+        s = pat.sub(repl, s)
+    s = re.sub(r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s`\"')>]+)*", "工作区文件", s)
+    return s.strip()
+
+
+def scan_deliverable_leaks(
+    pipeline_dir: Path,
+    *,
+    include_qa_report_md: bool = True,
+    extra_md_texts: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """扫描面向用户的所有交付物（6 份 Markdown + 09_publish_copy_pack.json）中的黑话/命令/绝对路径。"""
+    leaks: List[str] = []
+
+    def _scan_deliverable_str(src_tag: str, txt: Any) -> None:
+        s = str(txt or "").strip()
+        if not s:
+            return
+        for ln_no, line in enumerate(s.splitlines(), start=1):
+            m = DELIVERABLE_META_RE.search(line)
+            if m:
+                leaks.append(f"{src_tag}:{ln_no}: 命中 '{m.group(0)}' ({line.strip()[:28]})")
+
+    copy_pack_p = pipeline_dir / "09_publish_copy_pack.json"
+    if copy_pack_p.is_file():
+        try:
+            pj = read_json(copy_pack_p)
+            _scan_deliverable_str("09_publish_copy_pack.preferred_title", pj.get("preferred_title"))
+            _scan_deliverable_str("09_publish_copy_pack.preferred_reason", pj.get("preferred_reason"))
+            for plat_k, plat_v in (pj.get("platforms") or {}).items():
+                if not isinstance(plat_v, dict):
+                    continue
+                for ti, tline in enumerate(plat_v.get("titles") or []):
+                    _scan_deliverable_str(f"09_copy.{plat_k}.titles[{ti}]", tline)
+                for field_k in ("copy", "description", "pinned_comment", "hashtags", "body"):
+                    if plat_v.get(field_k):
+                        _scan_deliverable_str(f"09_copy.{plat_k}.{field_k}", plat_v.get(field_k))
+                for pi, p_line in enumerate(plat_v.get("paragraphs") or []):
+                    _scan_deliverable_str(f"09_copy.{plat_k}.paragraphs[{pi}]", p_line)
+        except Exception:
+            pass
+
+    for md_name in DELIVERABLE_MD_FILES:
+        if extra_md_texts and md_name in extra_md_texts:
+            _scan_deliverable_str(md_name, extra_md_texts[md_name])
+            continue
+        if md_name == "10_qa_report.md" and not include_qa_report_md:
+            continue
+        md_p = pipeline_dir / md_name
+        if md_p.is_file():
+            try:
+                _scan_deliverable_str(md_name, md_p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return leaks
 
 
 def _mk_check(
@@ -750,7 +874,7 @@ def inspect_video(
             "0 违规 (超界≤0.04s, 晚入≤1.20s)",
         ))
 
-        # 11. 统一使用 common.LEAK_REGEX_PATTERNS 的零开发词与风格名称露馅审计
+        # 11. 统一使用 common.LEAK_REGEX_PATTERNS + 交付物超集 DELIVERABLE_META_RE 的零开发词与大白话审计
         meta_leaks: List[str] = []
 
         def _scan_text(src_tag: str, txt: Any) -> None:
@@ -772,22 +896,15 @@ def inspect_video(
                 _scan_text(f"09_cover.{k}", cj.get(k))
             for ti, tline in enumerate(cj.get("titles") or []):
                 _scan_text(f"09_cover.titles[{ti}]", tline)
-        copy_pack_p = pipeline_dir / "09_publish_copy_pack.json"
-        if copy_pack_p.exists():
-            pj = read_json(copy_pack_p)
-            for plat_k, plat_v in (pj.get("platforms") or {}).items():
-                if not isinstance(plat_v, dict):
-                    continue
-                for ti, tline in enumerate(plat_v.get("titles") or []):
-                    _scan_text(f"09_copy.{plat_k}.titles[{ti}]", tline)
-                _scan_text(f"09_copy.{plat_k}.body", plat_v.get("body"))
+
+        meta_leaks.extend(scan_deliverable_leaks(pipeline_dir, include_qa_report_md=False))
 
         checks.append(_mk_check(
             "forbidden_meta_text",
             "零开发词与风格名称露馅审计",
             "PASS" if len(meta_leaks) == 0 else "FAIL",
             f"检出 {len(meta_leaks)} 处" + (f" ({meta_leaks[0]})" if meta_leaks else ""),
-            "0 处元数据/风格代号露馅",
+            "0 处元数据/黑话/命令行/本机路径露馅",
         ))
 
         # 11b. 10 秒滑窗残留重说与半截起句复查（正式接入 scan_residual_repeats）
@@ -890,29 +1007,31 @@ def inspect_video(
             if not _ep:
                 checks.append(_mk_check(
                     "ending_complete", "片尾收住了，观众知道下一步做什么", "WARN",
-                    "这一版包装里没有片尾体检（旧流程跑出来的），重跑 step6 就有了",
+                    "这一版包装里没有片尾体检（旧流程跑出来的），重新打包即可补充",
                     "末句收住或已挂收尾卡",
                 ))
                 raise StopIteration
             _card = any(str(e.get("kind")) == "end_card_cta" for e in (_pk.get("visual_elements") or []))
             _fm = _ep.get("framework_map") or {}
+            _ep_plain = lambda txt: re.sub(r"开篇钩子", "开头抓人第一句", re.sub(r"人设", "个人形象", str(txt or "")))
             if _verdict == "closed" or _card:
                 _st = "PASS"
                 _detail = "末句已收住" + ("，并挂了片尾收尾卡" if _card and _verdict != "closed" else "")
             elif _verdict == "soft":
                 _st = "WARN"
-                _detail = str(_ep.get("reason") or "收尾偏软")
+                _detail = _ep_plain(_ep.get("reason") or "收尾偏软")
             else:
                 _st = "FAIL"
-                _detail = str(_ep.get("reason") or "片尾没有收住，也没告诉观众下一步做什么")
+                _detail = _ep_plain(_ep.get("reason") or "片尾没有收住，也没告诉观众下一步做什么")
             if _fm.get("missing"):
-                _detail += f"；台词五格缺：{'、'.join(_fm['missing'])}"
+                _missing_plain = [_ep_plain(m) for m in _fm["missing"]]
+                _detail += f"；台词五格缺：{'、'.join(_missing_plain)}"
             checks.append(_mk_check(
                 "ending_complete",
                 "片尾收住了，观众知道下一步做什么",
                 _st,
                 _detail,
-                "末句是转化指令 / 互动提问 / 金句或人设收尾，或已在片尾挂上收尾卡",
+                "末句是转化指令 / 互动提问 / 金句或个人形象收尾，或已在片尾挂上收尾卡",
             ))
         except StopIteration:
             pass
@@ -2091,13 +2210,65 @@ def inspect_video(
         def _spans_len(spans: List[Tuple[float, float]]) -> float:
             return sum(b - a for a, b in spans)
 
-        fg_hi_spans = _merge_spans([
-            (float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0))
+        cur_theme = str(ks_block.get("theme_profile") or "")
+        has_stage_bridge = any(
+            it.get("base_caption") or it.get("variant") == "bridge_bar"
             for it in ks_items_all
-            if not it.get("base_caption")
-            and it.get("variant") not in {"bridge_bar", "editorial_ticker", "pillar_badge"}
-            and it.get("z_layer", "foreground") == "foreground"
-        ])
+        )
+        if cur_theme == "style_02_unified" or has_stage_bridge:
+            fg_hi_spans = _merge_spans([
+                (float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0))
+                for it in ks_items_all
+                if not it.get("base_caption")
+                and it.get("variant") not in {"bridge_bar", "editorial_ticker", "pillar_badge"}
+                and it.get("z_layer", "foreground") == "foreground"
+            ])
+        else:
+            # --pro-director 原生底字幕模式：仅当舞台前景侵入底部字幕安全线 (y>1140px / y_norm<-0.18)
+            # 或直接输出 >=7 字整句复读文字时判定为双层复读叠字碰撞
+            active_sub_rows = [
+                e for e in (subs.get("entries") or [])
+                if str(e.get("text") or "").strip() and not e.get("suppressed")
+            ]
+
+            def _item_collides_bottom_sub(it: Dict[str, Any]) -> bool:
+                var_k = str(it.get("variant") or "")
+                if it.get("base_caption") or var_k == "bridge_bar":
+                    return False
+                if it.get("z_layer", "foreground") != "foreground":
+                    return False
+                yn_v = it.get("y_norm")
+                cpx = it.get("center_px")
+                if isinstance(cpx, (list, tuple)) and len(cpx) >= 2:
+                    cy_px = float(cpx[1])
+                elif yn_v is not None:
+                    cy_px = 960.0 * (1.0 - float(yn_v))
+                else:
+                    cy_px = 960.0
+                half_h = 135.0 if var_k in {"concept_card", "semantic_diagram_card"} else (
+                    35.0 if var_k in {"editorial_ticker", "pillar_badge"} else 70.0
+                )
+                if (yn_v is not None and float(yn_v) < -0.18) or (cy_px + half_h > 1140.0):
+                    return True
+                if var_k not in {"editorial_ticker", "pillar_badge", "concept_card", "semantic_diagram_card"}:
+                    t_it = _strip_punct_for_len(str(it.get("text_or_asset") or ""))
+                    if len(t_it) >= 7:
+                        s_i, e_i = float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0)
+                        it_set = set(t_it)
+                        for sub_r in active_sub_rows:
+                            ss_r, se_r = float(sub_r.get("start_sec") or 0.0), float(sub_r.get("end_sec") or 0.0)
+                            if min(e_i, se_r) - max(s_i, ss_r) <= 0.15:
+                                continue
+                            t_sub = _strip_punct_for_len(str(sub_r.get("text") or ""))
+                            if len(t_sub) >= 4 and len(it_set & set(t_sub)) / float(max(1, min(len(it_set), len(set(t_sub))))) >= 0.85:
+                                return True
+                return False
+
+            fg_hi_spans = _merge_spans([
+                (float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0))
+                for it in ks_items_all
+                if _item_collides_bottom_sub(it)
+            ])
         base_cap_spans = _merge_spans(
             [
                 (float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0))
@@ -2110,13 +2281,20 @@ def inspect_video(
                 if str(e.get("text") or "").strip() and not e.get("suppressed")
             ]
         )
-        fg_total_sec = _spans_len(fg_hi_spans)
+        # 分母保留非胶囊前景总时长（若全为已避让卡片仍以总舞台时长作基数以防 0/0）
+        fg_denom_spans = _merge_spans([
+            (float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0))
+            for it in ks_items_all
+            if not it.get("base_caption")
+            and it.get("variant") not in {"bridge_bar", "editorial_ticker", "pillar_badge"}
+            and it.get("z_layer", "foreground") == "foreground"
+        ])
+        fg_total_sec = _spans_len(fg_denom_spans) or _spans_len(fg_hi_spans)
         ov_cap_sec = 0.0
         for fa, fb in fg_hi_spans:
             for ba, bb in base_cap_spans:
                 ov_cap_sec += max(0.0, min(fb, bb) - max(fa, ba))
         ov_cap_ratio = (ov_cap_sec / fg_total_sec) if fg_total_sec > 0.05 else 0.0
-        cur_theme = str(ks_block.get("theme_profile") or "")
         dup_limit = 0.01 if cur_theme == "style_02_unified" else 0.05
         if ks_block.get("enabled") and fg_total_sec > 0.05:
             checks.append(_mk_check(
@@ -2192,13 +2370,114 @@ def inspect_video(
         )
 
     for bchk in bb_res["checks"]:
-        checks.append(_mk_check(
+        chk_entry = _mk_check(
             bchk["id"],
             bchk["name"],
             bchk["status"],
             bchk["measured"],
             bchk["threshold"],
-        ))
+        )
+        if bchk["id"] == "bb_export_contracts" and isinstance(bchk.get("detail"), dict):
+            exp_detail = bchk["detail"]
+            chk_entry["generated_failed"] = bool(
+                exp_detail.get("generated_failed_targets")
+                or any(
+                    isinstance(tr, dict) and tr.get("status") == "FAIL" and tr.get("generated")
+                    for tr in (exp_detail.get("targets") or {}).values()
+                )
+            )
+        checks.append(chk_entry)
+
+    code_spec_p = pipeline_dir / "00_code_spec.json"
+    code_ev_p = pipeline_dir / "10_code_verify_evidence.json"
+    if code_spec_p.is_file() or code_ev_p.is_file():
+        if not code_ev_p.is_file():
+            checks.append(_mk_check(
+                "code_verify_evidence",
+                "纯代码画面与规定文案像素抽检",
+                "FAIL",
+                "未生成纯代码画面抽检取证记录，无法确认开篇主视觉尺寸与规定文案是否正确上屏，请先完成画面抽检并重绘调整",
+                "开篇主视觉高度占比与规定文案抽检全部通过",
+            ))
+        else:
+            ev_doc: Optional[Dict[str, Any]] = None
+            ev_err = ""
+            try:
+                loaded_ev = read_json(code_ev_p)
+                if isinstance(loaded_ev, dict):
+                    ev_doc = loaded_ev
+                else:
+                    ev_err = "取证文件内容格式无效"
+            except Exception as exc:
+                ev_err = str(exc)
+            if ev_doc is None:
+                checks.append(_mk_check(
+                    "code_verify_evidence",
+                    "纯代码画面与规定文案像素抽检",
+                    "FAIL",
+                    f"纯代码画面抽检取证文件损坏（{ev_err[:40]}），请重新绘制并抽检",
+                    "开篇主视觉高度占比与规定文案抽检全部通过",
+                ))
+            else:
+                sample_ok = ev_doc.get("sample_checks_passed") is True
+                frames_req = int(ev_doc.get("frames_requested") or 0)
+                frames_smp = int(ev_doc.get("frames_sampled") or 0)
+                hero_ok = bool(ev_doc.get("hero_ratio_passed"))
+                hero_thr = float(ev_doc.get("hero_height_threshold") or 0.0)
+                exact_tot = int(ev_doc.get("exact_copy_total") or 0)
+                exact_hit = int(ev_doc.get("exact_copy_matched") or 0)
+                if sample_ok:
+                    measured_str = (
+                        f"已抽检 {frames_smp}/{frames_req or frames_smp} 个关键帧，主视觉高度占比与规定文案（{exact_hit}/{exact_tot}）全部达标"
+                    )
+                else:
+                    fail_reasons: List[str] = []
+                    covered_fc = set()
+                    if not ev_doc.get("sampling_complete", True) or (frames_req > 0 and frames_smp < frames_req):
+                        fail_reasons.append(f"关键帧抽样不完整（仅采到 {frames_smp}/{frames_req} 帧）")
+                        covered_fc.add("sampling_complete")
+                    if not hero_ok:
+                        max_r = ev_doc.get("max_hero_height_ratio")
+                        ratio_hint = f"，实测 {float(max_r):.0%}" if isinstance(max_r, (int, float)) else ""
+                        fail_reasons.append(f"开篇主视觉高度不足（需达到画面的 {hero_thr:.0%} 以上{ratio_hint}）")
+                        covered_fc.add("hero_ratio_passed")
+                    if exact_tot > exact_hit:
+                        fail_reasons.append(f"画面规定文案仅对上 {exact_hit}/{exact_tot} 句")
+                        covered_fc.add("exact_copy_matched")
+                    for fc in (ev_doc.get("failed_checks") or []):
+                        fc_raw = str(fc).strip()
+                        if not fc_raw or fc_raw in covered_fc:
+                            continue
+                        fc_s = _plain_cn_qa_text(fc_raw)
+                        if fc_s and fc_s not in fail_reasons:
+                            fail_reasons.append(fc_s)
+                    if not fail_reasons:
+                        fail_reasons.append("开篇主视觉尺寸或规定文案抽检未通过")
+                    measured_str = "需要重绘调整画面：" + "；".join(fail_reasons[:4])
+                checks.append(_mk_check(
+                    "code_verify_evidence",
+                    "纯代码画面与规定文案像素抽检",
+                    "PASS" if sample_ok else "FAIL",
+                    measured_str,
+                    "开篇主视觉高度占比达标且规定文案全部核验通过",
+                ))
+
+    from workflow_guard import audit_stops
+    stop_audit = audit_stops(pipeline_dir, require_all=False)
+    stop_notes = []
+    if stop_audit["over_budget"]:
+        stop_notes.append("超预算")
+    if stop_audit["duplicate_stops"]:
+        stop_notes.append("重复停点")
+    checks.append(_mk_check(
+        "interrupt_budget",
+        "最多 3 次打断上限审计",
+        "PASS" if stop_audit["passed"] else "FAIL",
+        f"已用 {stop_audit['count']}/{stop_audit['budget']} 次"
+        + (f" ({', '.join(stop_audit['types'])})" if stop_audit["types"] else "")
+        + (f" [{'、'.join(stop_notes)}]" if stop_notes else ""),
+        f"<= {stop_audit['budget']} 次且同停点不重复",
+    ))
 
     provenance_path = pipeline_dir / "04_source_review.json"
     provenance = source_review_status(read_json(provenance_path)) if provenance_path.is_file() else "NOT_REQUESTED"
@@ -2207,6 +2486,25 @@ def inspect_video(
     requested_exports, export_required = export_selection(export_mode)
     export_check = next((c for c in bb_res["checks"] if c["id"] == "bb_export_contracts"), {})
     export_results = export_check.get("detail", {}).get("targets", {})
+    generated_failed_targets = [
+        name for name in requested_exports
+        if isinstance(export_results.get(name), dict)
+        and export_results[name].get("status") == "FAIL"
+        and (
+            bool(export_results[name].get("generated"))
+            or (pipeline_dir / f"{name}_draft").is_dir()
+            or (name == "jianying" and (pipeline_dir / "jianying_native").is_dir())
+            or (
+                (pipeline_dir / f"{name}_export_status.json").is_file()
+                and (read_json(pipeline_dir / f"{name}_export_status.json") or {}).get("status") == "success"
+            )
+        )
+    ]
+    if generated_failed_targets:
+        for chk in checks:
+            if chk["id"] == "bb_export_contracts":
+                chk["generated_failed"] = True
+                break
     required_package_hashes = {
         name: package_digest(pipeline_dir / f"{name}_draft") for name in requested_exports
         if export_required and export_results.get(name, {}).get("status") == "PASS"
@@ -2303,6 +2601,7 @@ def inspect_video(
     )
     _status_cn = {
         "PASS": "✅ 通过",
+        "WARN": "⚠️ 提醒留意",
         "FAIL": "❌ 未通过",
         "SKIPPED_UNAVAILABLE": "⏭️ 环境未装跳过",
         "NOT_REQUESTED": "➖ 本次未要求",
@@ -2325,13 +2624,18 @@ def inspect_video(
         "black_frames": "全程没有突然黑屏",
         "long_silence": "说话之间没有冷场大空白",
         "av_sync": "画面和声音严格对齐不脱节",
+        "sync_marker": "测试闪帧和提示音对得齐不偏移",
         "subtitle_sync": "字幕出现时间紧贴说话节奏",
-        "cut_alignment": "切画面踩在说话和音乐节拍上",
+        "kinetic_stage_sync": "动态大字节奏覆盖说话并对齐小音效",
+        "cut_on_audio_event": "切画面踩在说话和音乐节拍上",
+        "cut_boundary_cleanliness": "每个镜头开头结尾干干净净、没糊帧没定格",
         "ui_safe_zone": "字幕居中好看、不撞点赞按钮、不留碎字",
-        "shot_rhythm": "镜头长短有起伏、不重复倒播",
-        "first_3s_hook": "开头前 3 秒画面节奏抓人",
-        "sentence_integrity": "没有把话说一半硬切断",
-        "forbidden_meta_text": "画面和文案没有多余乱码或模板字样",
+        "shot_duration_dist": "镜头长短有起伏、不重复倒播、不抢镜头",
+        "broll_semantic_fit": "穿插的实拍或图解画面与当前说话内容对得上",
+        "pip_face_framing": "小窗口或推近画面按人脸取景、不切脸",
+        "first_3s_changes": "开头前 3 秒画面节奏抓人",
+        "aroll_sentence_lock": "没有把话说一半硬切断",
+        "forbidden_meta_text": "画面和文案没有多余乱码、黑话或模板字样",
         "residual_repeat_scan": "没有漏剪的口误重说和半截话",
         "style_lock_intact": "画面样式严格按你选的那套来，没被偷偷改",
         "element_causality_fit": "花字、抠像、大字、结尾卡与音效密度按所选风格习惯控制",
@@ -2341,90 +2645,136 @@ def inspect_video(
         "double_caption_overlap": "重点大字下面不叠第二层复读小字幕",
         "style_typography_unity": "全片字体家族、字号阶梯与色彩高度统一",
         "camera_intent_realized": "导演规划的推拉与特写运镜真实落地到口播镜头",
+        "source_claims": "台词里的报价或证明说法有原始依据可核对",
+        "anim_pixel_audit": "动态图解画面无黑屏、无闪烁、无穿帮",
+        "anim_audio_mux": "图解配音、背景音乐与音效混音清晰不爆音",
+        "anim_commercial_fonts": "图解画面所用字体全部可免费商用",
+        "anim_dual_4k_covers": "横竖双版超清封面已生成且文字对齐",
+        "anim_compliance": "图解台词和画面用词符合平台合规要求",
+        "code_verify_evidence": "纯代码画面主视觉尺寸与规定文案核验通过",
+        "title_card": "开篇或标题图解卡片生成与核验通过",
         "bb_audio_master": "成品声音饱满清晰、无爆音无穿帮",
         "bb_ocr_av_loop": "成片字幕实测正中对齐、字句准确",
         "bb_pixel_readability": "字幕不挡脸且对比清晰好认",
         "bb_color_scope": "人物肤色自然、不过曝不发灰",
         "bb_export_contracts": "可编辑工程包完整不缺素材",
         "bb_meta_leak_ocr": "成片画面干干净净无异常水印",
-        "bb_freeze_frame": "没有卡顿定格死画面",
+        "bb_no_visual_freeze": "没有卡顿定格死画面",
         "bb_cut_spot_verify": "每次切镜画面都有真实变化",
-        "bb_sfx_onset_align": "提示音和画面动作严丝合缝",
+        "bb_sfx_in_window_lift": "提示音和画面动作严丝合缝",
         "bb_blind_asr_proxy": "脱离字幕盲听还原台词清晰准确",
-        "bb_compliance_and_license": "台词文案合规、字体音乐全部可商用",
+        "bb_compliance_and_license": "台词文案合规、素材授权状态已核清",
+        "interrupt_budget": "与你的交互确认控制在 3 次以内、没多打扰",
     }
-    md_lines = [
-        f"# 成片与交付工程体检报告（共 {len(checks)} 项）",
-        "",
-        f"- **一句话大白话结论**：{plain_verdict}",
-        f"- **成片文件**：`{video_path.name}`",
-        f"- **质量状态**：{status_banner}",
-        f"- **统计**：共 {len(checks)} 项 · 通过 `{pass_cnt}` 项 · 未通过 `{fail_cnt}` 项 · 跳过 `{skip_cnt}` 项",
-        "",
-        "## 一、 大白话体验体检表",
-        "",
-        "| 序号 | 体检项目 | 结果 |",
-        "| :---: | :--- | :---: |",
-    ]
-    for i, c in enumerate(checks, start=1):
-        st_label = _status_cn.get(c["status"], c["status"])
-        plain_title = _check_plain_cn.get(c["id"], c["name"])
-        md_lines.append(f"| {i} | {plain_title} | {st_label} |")
-    if manual_checks:
-        manual_readable = "、".join(_manual_cn.get(m, m) for m in manual_checks)
-        md_lines.extend(["", f"- **建议您最后一眼确认**：{manual_readable}"])
-    for target, result in export_results.items():
-        md_lines.extend(f"- {target}：{error}" for error in result.get("errors", []))
-
-    md_lines.extend([
-        "",
-        "<details>",
-        "<summary>展开查看专业工程实测明细（供技术复核）</summary>",
-        "",
-        "| # | 检查项 | 状态 | 实测结果 | 门槛 |",
-        "|:-:|:---|:---:|:---|:---|",
-    ])
-    for i, c in enumerate(checks, start=1):
-        measured = c["measured"].replace("|", "｜")
-        st_label = _status_cn.get(c["status"], c["status"])
-        md_lines.append(f"| {i} | {c['name']} | {st_label} | {measured} | {c['threshold']} |")
-    md_lines.append("</details>")
-
-    md_lines.extend(_per_frame_detail_section(report))
-
-    if "benchmark_comparison" in report:
-        bc = report["benchmark_comparison"]
-        md_lines.extend([
+    def _build_qa_md() -> str:
+        lines = [
+            f"# 成片与交付工程体检报告（共 {len(checks)} 项）",
             "",
-            "## 对标参考节奏对比",
-            f"- 参考片 `{Path(bc['benchmark_file']).name}` 平均单镜时长：`{bc['benchmark_estimated_asl_sec']}s`；本片平均单镜时长：`{bc['our_asl_sec']}s`（差值 `{bc['rhythm_delta_sec']:+.2f}s`）",
-        ])
+            f"- **一句话大白话结论**：{plain_verdict}",
+            f"- **成片文件**：`{video_path.name}`",
+            f"- **质量状态**：{status_banner}",
+            f"- **统计**：共 {len(checks)} 项 · 通过 `{pass_cnt}` 项 · 未通过 `{fail_cnt}` 项 · 跳过 `{skip_cnt}` 项",
+            "",
+            "## 一、 大白话体验体检表",
+            "",
+            "| 序号 | 体检项目 | 结果 |",
+            "| :---: | :--- | :---: |",
+        ]
+        for i, c in enumerate(checks, start=1):
+            st_label = _status_cn.get(c["status"], c["status"])
+            plain_title = _check_plain_cn.get(c["id"], _plain_cn_qa_text(c["name"]))
+            lines.append(f"| {i} | {plain_title} | {st_label} |")
+        if manual_checks:
+            manual_readable = "、".join(_manual_cn.get(m, m) for m in manual_checks)
+            lines.extend(["", f"- **建议您最后一眼确认**：{manual_readable}"])
+        for target, result in export_results.items():
+            target_cn = {"jianying": "剪映可编辑工程", "hyperframes": "网页可编辑工程"}.get(target, target)
+            lines.extend(f"- {target_cn}：{_plain_cn_qa_text(error)}" for error in result.get("errors", []))
 
-    (pipeline_dir / "10_qa_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        lines.extend([
+            "",
+            "<details>",
+            "<summary>展开查看分项实测明细（大白话复核表）</summary>",
+            "",
+            "| # | 检查项 | 状态 | 实测结果 | 达标门槛 |",
+            "|:-:|:---|:---:|:---|:---|",
+        ])
+        for i, c in enumerate(checks, start=1):
+            item_cn = _check_plain_cn.get(c["id"], _plain_cn_qa_text(c["name"]))
+            measured = _plain_cn_qa_text(c["measured"]).replace("|", "｜")
+            thresh = _plain_cn_qa_text(c["threshold"]).replace("|", "｜")
+            st_label = _status_cn.get(c["status"], c["status"])
+            lines.append(f"| {i} | {item_cn} | {st_label} | {measured} | {thresh} |")
+        lines.append("</details>")
+
+        lines.extend(_per_frame_detail_section(report))
+
+        if "benchmark_comparison" in report:
+            bc = report["benchmark_comparison"]
+            lines.extend([
+                "",
+                "## 对标参考节奏对比",
+                f"- 参考片 `{Path(bc['benchmark_file']).name}` 平均单镜时长：`{bc['benchmark_estimated_asl_sec']}s`；本片平均单镜时长：`{bc['our_asl_sec']}s`（差值 `{bc['rhythm_delta_sec']:+.2f}s`）",
+            ])
+        return "\n".join(lines) + "\n"
+
     _write_blind_review_pack(pipeline_dir, video_path, report, edl, subs, audio_events)
+    qa_md_text = _build_qa_md()
+    qa_md_leaks = scan_deliverable_leaks(pipeline_dir, include_qa_report_md=False, extra_md_texts={"10_qa_report.md": qa_md_text})
+    if qa_md_leaks:
+        for chk in checks:
+            if chk["id"] == "forbidden_meta_text":
+                chk["status"] = "FAIL"
+                chk["passed"] = False
+                chk["measured"] = f"检出 {len(qa_md_leaks)} 处 ({qa_md_leaks[0]})"
+                break
+        blocking, unavailable = review_checks(checks, export_mode, strict_asr)
+        all_passed = not blocking
+        pass_cnt = sum(1 for c in checks if c["status"] == "PASS")
+        fail_cnt = sum(1 for c in checks if c["status"] == "FAIL")
+        warn_cnt = sum(1 for c in checks if c["status"] == "WARN")
+        skip_cnt = sum(1 for c in checks if c["status"] == "SKIPPED_UNAVAILABLE")
+        report["all_passed"] = all_passed
+        report["machine_passed"] = all_passed and not manual_checks
+        report["blocking_checks"] = blocking
+        report["approval_status"] = "REJECTED" if not all_passed else report["approval_status"]
+        report["pass_count"] = pass_cnt
+        report["fail_count"] = fail_cnt
+        report["warn_count"] = warn_cnt
+        report["skipped_count"] = skip_cnt
+        status_banner = "❌ **有硬性问题未通过，请先修改再发**" if not all_passed else status_banner
+        plain_verdict = (
+            f"还有 {fail_cnt} 项硬性问题没过（见下表标有「未通过」的行），建议先修好再发，避免发出后被限流或观感打折。"
+            if not all_passed else plain_verdict
+        )
+        write_json(pipeline_dir / "10_qa_report.json", report)
+        qa_md_text = _build_qa_md()
+
+    (pipeline_dir / "10_qa_report.md").write_text(qa_md_text, encoding="utf-8")
     print(f"[qa] {len(checks)} 项质检：{pass_cnt} PASS / {fail_cnt} FAIL / {skip_cnt} SKIP -> 10_qa_report.md")
     return report
 
 
 def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
-    """把三项字幕/肤色黑盒检查的**逐帧实测**落成可读小节（用户要求：具体哪几帧、什么原因）。"""
+    """把三项字幕/肤色逐帧检查的**逐帧实测**落成纯大白话可读小节。"""
     bb = {c["id"]: c for c in (report.get("blackbox_details", {}) or {}).get("checks") or []}
-    lines: List[str] = ["", "## 二、 逐帧实测明细（字幕层 / 可读性 / 肤色）"]
+    lines: List[str] = ["", "## 二、 逐帧实测明细（字幕层 / 清晰度 / 肤色）"]
 
     sub = (bb.get("bb_ocr_av_loop") or {}).get("detail") or {}
     if sub:
+        scope_text = _plain_cn_qa_text(sub.get("scope_cn") or "只核对视频内自己渲染的正片字幕，不含原画面招牌文字")
         lines.extend([
             "",
-            "### 2.1 字幕层（只计我们自己渲染的字幕层）",
-            f"- 判据范围：`{sub.get('scope_cn', '05_subtitles.final_bbox')}`",
-            f"- 字幕条数：`{sub.get('entries_total')}` 条，实测样本 `{sub.get('entries_sampled')}` 条，裁切 OCR `{sub.get('crop_ocr_calls')}` 次",
-            f"- 最大居中偏差：`{sub.get('max_subtitle_center_dev_px')}`px；语音帧字幕覆盖：`{round(float(sub.get('speech_sub_ocr_ratio') or 0)*100, 1)}%`；内容匹配：`{round(float(sub.get('sub_ocr_content_recall') or 0)*100, 1)}%`",
+            "### 2.1 字幕层（只计我们自己生成的正片字幕）",
+            f"- 判据范围：{scope_text}",
+            f"- 字幕条数：`{sub.get('entries_total')}` 条，实测样本 `{sub.get('entries_sampled')}` 条，局部识字核对 `{sub.get('crop_ocr_calls')}` 次",
+            f"- 最大居中偏差：`{sub.get('max_subtitle_center_dev_px')}`px；说话帧字幕覆盖：`{round(float(sub.get('speech_sub_ocr_ratio') or 0)*100, 1)}%`；内容匹配：`{round(float(sub.get('sub_ocr_content_recall') or 0)*100, 1)}%`",
             f"- 画面自带文字（招牌/美术字）与其他非字幕层文字：`{sub.get('excluded_texts_count', 0)}` 处，**不计入本项判定**",
         ])
         rows = sub.get("frames") or []
         if rows:
             lines.extend(["", "<details>", f"<summary>展开逐帧字幕实测表（{len(rows)} 帧）</summary>", "",
-                          "| 帧 | 时间 | 期望字幕 | 裁切OCR | bbox | 居中偏差 | 安全区 | 来源 |",
+                          "| 帧 | 时间 | 期望字幕 | 画面识读结果 | 位置范围 | 居中偏差 | 安全区 | 来源 |",
                           "|:--:|:--:|:---|:---|:---|:--:|:--:|:--|"])
             for row in rows:
                 subs_row = row.get("subs") or []
@@ -2436,27 +2786,28 @@ def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
                     lines.append(
                         f"| {row.get('frame')} | {row.get('t_sec')}s | {s.get('expected_text', '')} | "
                         f"{s.get('ocr_text') or '（未识出）'} | {box[0]},{box[1]}+{box[2]}x{box[3]} | "
-                        f"{s.get('center_dev_px')}px | {'OK' if s.get('in_safe_zone') else '✗越界'} | our_subtitle |"
+                        f"{s.get('center_dev_px')}px | {'合格' if s.get('in_safe_zone') else '✗越界'} | 成片字幕 |"
                     )
             lines.append("</details>")
 
     read = (bb.get("bb_pixel_readability") or {}).get("detail") or {}
     if read:
+        scope_read = _plain_cn_qa_text(read.get("scope_cn") or "只核对成片正片字幕与紧邻背景")
         lines.extend([
             "",
-            "### 2.2 字幕可读性（WCAG 前景 vs 紧邻背景）",
-            f"- 判据范围：`{read.get('scope_cn', '只判字幕层')}`",
+            "### 2.2 字幕可读性（字色与背景明暗对比）",
+            f"- 判据范围：{scope_read}",
             f"- 均值对比度 `{read.get('wcag_mean_contrast')}:1`（样本 {read.get('wcag_samples')}），需 ≥4.5；单帧底线 ≥3.8",
-            f"- 人字最大 IoU `{read.get('max_face_text_iou')}`（阈值 ≤0.02）",
+            f"- 人脸与字幕最大重叠度 `{read.get('max_face_text_iou')}`（阈值 ≤0.02）",
         ])
         pkg_hits = read.get("packaging_face_hits") or []
         if pkg_hits:
-            lines.append(f"- 包装花字压脸（不是字幕层，单列不计入判定）：" + "；".join(pkg_hits))
+            lines.append("- 包装花字压脸（不是字幕层，单列不计入判定）：" + "；".join(_plain_cn_qa_text(x) for x in pkg_hits))
         rows = [r for r in (read.get("frames") or []) if r.get("contrast_ratio") is not None]
         if rows:
             low = [r for r in rows if float(r["contrast_ratio"]) < 3.8]
             lines.extend(["", "<details>", f"<summary>展开逐帧可读性表（{len(rows)} 帧，低于 3.8 的 {len(low)} 帧）</summary>", "",
-                          "| 帧 | 时间 | 字幕 | 字幕框 | 人脸框 | IoU | 对比度 | 背景亮度 |",
+                          "| 帧 | 时间 | 字幕 | 字幕位置 | 人脸位置 | 重叠度 | 清晰对比度 | 背景亮度 |",
                           "|:--:|:--:|:---|:---|:---|:--:|:--:|:--:|"])
             for r in rows:
                 tb = r.get("text_bbox") or [0, 0, 0, 0]
@@ -2470,28 +2821,29 @@ def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
     color = (bb.get("bb_color_scope") or {}).get("detail") or {}
     if color:
         rng = color.get("skin_sector_range") or {}
+        scope_color = _plain_cn_qa_text(color.get("scope_cn") or "只核对真实含人脸镜头的肤色健康范围")
         lines.extend([
             "",
             "### 2.3 肤色与曝光逐镜像素实测",
-            f"- 判据：BT.709 矩阵 + `common.SKIN_YCBCR_RANGE`（cb {rng.get('cb_min')}~{rng.get('cb_max')}，cr {rng.get('cr_min')}~{rng.get('cr_max')}），只对 yy≥40 的有效肤色像素判定",
-            f"- 实测 {color.get('skin_samples_checked')} 个含脸帧：违规 {color.get('skin_sector_violations')}，素材限制标 `source_limited` {color.get('skin_source_limited')}",
-            f"- `{color.get('scope_cn', '')}`",
+            f"- 判据：高清自然肤色健康范围（偏蓝度 {rng.get('cb_min')}~{rng.get('cb_max')}，偏红度 {rng.get('cr_min')}~{rng.get('cr_max')}），仅对有效亮度肤色像素判定",
+            f"- 实测 {color.get('skin_samples_checked')} 个含脸帧：偏色违规 {color.get('skin_sector_violations')}，受原素材逆光/暗光限制 {color.get('skin_source_limited')}",
+            f"- {scope_color}",
         ])
         rows = color.get("frames") or []
         if rows:
             lines.extend(["", "<details>", f"<summary>展开逐帧肤色表（{len(rows)} 帧）</summary>", "",
-                          "| 帧 | 时间 | cb | cr | 亮度p50 | 肤色像素 | 判定 | 原因 |",
+                          "| 帧 | 时间 | 偏蓝度 | 偏红度 | 亮度中位 | 肤色像素 | 判定 | 原因 |",
                           "|:--:|:--:|:--:|:--:|:--:|:--:|:--|:--|"])
             for r in rows:
                 if r.get("source_limited"):
-                    verdict = "source_limited"
-                    why = r.get("source_limited_reason") or "素材限制"
+                    verdict = "原素材光线限制"
+                    why = _plain_cn_qa_text(r.get("source_limited_reason") or "原素材逆光或肤色像素偏少")
                 elif r.get("in_sector"):
-                    verdict = "OK"
+                    verdict = "合格"
                     why = "-"
                 else:
-                    verdict = "✗违规"
-                    why = "调色把肤色推出健康扇区"
+                    verdict = "✗偏色违规"
+                    why = "调色把肤色推偏了自然健康范围"
                 lines.append(
                     f"| {r.get('frame')} | {r.get('t_sec')}s | {r.get('cb')} | {r.get('cr')} | {r.get('y_median')} | "
                     f"{r.get('skin_px_count')} | {verdict} | {why} |"
@@ -2551,8 +2903,39 @@ def _write_blind_review_pack(
     ])
     sents = audio_events.get("sentences") or []
     clips = edl.get("clips") or []
-    step_stride = max(1, len(clips) // 8)
-    for c in clips[::step_stride][:8]:
+
+    def _sample_blind_clips(all_clips: List[Dict[str, Any]], limit: int = 8) -> List[Dict[str, Any]]:
+        if len(all_clips) <= limit:
+            return list(all_clips)
+        selected_idx: set[int] = set()
+        # 按镜头类型分层兜底抽样，确保实拍特写与图解动画卡片绝不会被固定步长漏掉
+        for role_key in ("code_broll", "b_roll", "a_roll", "other"):
+            role_idxs = [
+                idx for idx, clip_item in enumerate(all_clips)
+                if (
+                    str(clip_item.get("track_role") or "")
+                    if str(clip_item.get("track_role") or "") in ("code_broll", "b_roll", "a_roll")
+                    else "other"
+                ) == role_key
+            ]
+            if not role_idxs:
+                continue
+            selected_idx.add(role_idxs[0])
+            if len(role_idxs) >= 3 and len(selected_idx) < limit:
+                selected_idx.add(role_idxs[len(role_idxs) // 2])
+        if len(selected_idx) < limit:
+            stride = max(1, len(all_clips) // limit)
+            for idx in range(0, len(all_clips), stride):
+                if len(selected_idx) >= limit:
+                    break
+                selected_idx.add(idx)
+            for idx in range(len(all_clips)):
+                if len(selected_idx) >= limit:
+                    break
+                selected_idx.add(idx)
+        return [all_clips[i] for i in sorted(selected_idx)[:limit]]
+
+    for c in _sample_blind_clips(clips, limit=8):
         c_in = float(c.get("timeline_in_sec", 0.0))
         c_out = float(c.get("timeline_out_sec", 0.0))
         spoken = [
@@ -2565,7 +2948,7 @@ def _write_blind_review_pack(
             "真人出镜说话" if c.get("track_role") == "a_roll"
             else ("图解动画卡片" if c.get("track_role") == "code_broll" else "实拍特写/空镜")
         )
-        purp = str(c.get("purpose") or role_zh).replace("|", "｜")
+        purp = _plain_cn_qa_text(plain_cn_clip_purpose(c.get("purpose"), c.get("track_role"))).replace("|", "｜")
         lines.append(f"| {c_in:.1f}s–{c_out:.1f}s | {role_zh}：{purp} | {spoken_str.replace('|', '｜')} |")
 
     center_dev = ocr_detail.get("max_subtitle_center_dev_px")
@@ -2608,12 +2991,29 @@ def scan_residual_repeats(
             t1, s1 = clean_segs[j]
             if (t1 - t0) > window_sec:
                 break
+            max_common = (
+                difflib.SequenceMatcher(None, s0, s1).find_longest_match(0, len(s0), 0, len(s1)).size
+                if i != j else len(s0)
+            )
             for k in range(max(0, len(s0) - 4)):
                 gram = s0[k : k + 5]
                 if len(gram) < 5:
                     continue
                 pos = s1.find(gram, k + 5 if i == j else 0)
                 if pos >= 0:
+                    # 排除真实口播中的“顶真/话题延续”修辞（如「别等一个完美的版本才开始」→「完美的版本不会来」）：
+                    # 仅限跨句、前句完整 (>=8字且该5字在句中而非首尾截断)、后句以该短语起头接新谓语 (>=7字)，且最长公共子串 <6字。
+                    is_anadiplosis = bool(
+                        i != j
+                        and max_common < 6
+                        and len(s0) >= 8
+                        and len(s1) >= 7
+                        and pos == 0
+                        and k >= 2
+                        and (k + 5) <= len(s0) - 2
+                    )
+                    if is_anadiplosis:
+                        continue
                     if not ref_clean or ref_clean.count(gram) < 2:
                         dup_phrases.add(gram)
 

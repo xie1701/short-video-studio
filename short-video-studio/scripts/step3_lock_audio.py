@@ -377,10 +377,9 @@ def resolve_dynamic_pause(
 
 
 def find_source_bgm(style_id: Optional[str]) -> Optional[Path]:
-    """按源模版 BGM 曲名在 sound_vibe/user/<style_id>/（及本机挂载目录）里找原曲。
+    """按本风格用户目录 sound_vibe/user/<style_id>/（及本机挂载目录）查找自备原曲。
 
-    匹配规则：文件名包含源曲名（去空格、忽略大小写）即命中。
-    命中即用原曲（像素/听感层面 1:1），否则回落到自带/本机音库。
+    匹配规则：优先匹配 manifest 中记录的命名槽，其次若目录内有其他音频文件则返回首条。
     """
     if not style_id:
         return None
@@ -391,38 +390,36 @@ def find_source_bgm(style_id: Optional[str]) -> Optional[Path]:
     user_dirs = [d for d in user_dirs if d.is_dir()]
     if not user_dirs:
         return None
-    try:
-        manifest = read_json(ASSETS_DIR / "sound_vibe" / "vibe_sound_manifest.json")
-    except Exception:
-        return None
-    node = (manifest.get("styles") or {}).get(str(style_id)) or {}
-    names = [str(n) for n in (node.get("source_bgm_names") or []) if str(n).strip()]
-    if not names:
-        return None
     audio_ext = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg"}
     files = [
         p for d in user_dirs for p in sorted(d.glob("**/*"))
         if p.is_file() and p.suffix.lower() in audio_ext
     ]
+    if not files:
+        return None
+    try:
+        manifest = read_json(ASSETS_DIR / "sound_vibe" / "vibe_sound_manifest.json")
+    except Exception:
+        manifest = {}
+    node = (manifest.get("styles") or {}).get(str(style_id)) or {}
+    names = [str(n) for n in (node.get("source_bgm_names") or []) if str(n).strip()]
     for want in names:
         key = want.replace(" ", "").lower()
         for f in files:
             if key and key in f.stem.replace(" ", "").lower():
                 return f
-    return None
+    return files[0]
 
 
 def _resolve_default_bgm(track: str, style_id: Optional[str] = None) -> Path:
     """统一优先使用随仓 CC0 音库或本机挂载源曲，绝不跨风格借别家曲子。
 
-    顺序：user/<style_id>/ 原曲 → 随仓/本机 local_assets 中的本风格 bgm_wav
-         → 随仓同风格 CC0 .m4a → 静音占位 _no_bgm.wav。
+    顺序：user/<style_id>/ 原曲 → manifest 指定且存在的本风格 bgm_wav
+         → 随仓同风格 CC0 .m4a（style_<NN>_bgm.m4a）→ 静音占位 _no_bgm.wav。
     """
     src = find_source_bgm(style_id)
     if src is not None:
         return src
-    # 只认这个风格自己的 manifest 节点。旧写法在最后写死 `style_01_bgm.m4a`（creator 轨写 style_11），
-    # 于是「源草稿没有 BGM」的风格会静悄悄放上别家的曲子（2026-11-24 实测：整片 BGM 是 style_01 的）。
     node: Dict[str, Any] = {}
     try:
         mf = read_json(ASSETS_DIR / "sound_vibe" / "vibe_sound_manifest.json")
@@ -434,9 +431,9 @@ def _resolve_default_bgm(track: str, style_id: Optional[str] = None) -> Path:
         cand = resolve_asset_path(str(rel), ASSETS_DIR)
         if cand is not None and cand.is_file():
             return cand
-        # 纯净开源分发包未带源草稿 .mp3 时，仅回落到同风格的 CC0 曲目（若有），绝不跨风格借曲
-        if style_id:
-            cc0_same = ASSETS_DIR / "sound_vibe" / "bgm" / f"{style_id}_bgm.m4a"
+    if style_id:
+        for ext in (".m4a", ".wav"):
+            cc0_same = ASSETS_DIR / "sound_vibe" / "bgm" / f"{style_id}_bgm{ext}"
             if cc0_same.is_file():
                 return cc0_same
     # 本风格确实没有 BGM：给一条等长静音占位（下游会按小节循环），绝不再借别家的曲子。
@@ -448,7 +445,7 @@ def _resolve_default_bgm(track: str, style_id: Optional[str] = None) -> Path:
         except Exception:
             pass
     if quiet.is_file():
-        print(f"[step3] [WARN] {style_id or track} 没有自己的 BGM（{node.get('bgm_disabled_reason') or '源草稿里没有'}），"
+        print(f"[step3] [WARN] {style_id or track} 没有自己的 BGM（{node.get('bgm_disabled_reason') or '随仓与本地均无配乐'}），"
               f"整片不放 BGM，用静音占位顶住")
         return quiet
     sid = "style_01" if track == "store" else "style_11"
@@ -501,7 +498,7 @@ def _detect_internal_long_pauses(slice_arr: np.ndarray, sr: int = SR, min_pause_
 
 
 def _snap_tail_to_closed_mouth_valley(arr: np.ndarray, s1: int, sr: int = SR) -> int:
-    """句尾切点在 ±45ms 内向能量最低谷+过零点微滑，减少张嘴/气音截断导致的口型硬跳。"""
+    """句尾切点在 ±45ms 内向音频 RMS 能量最低谷 + 过零点微滑（声学能量谷值检测，非视觉嘴型关键点识别），减少尾音/气音截断导致的硬跳。"""
     win = int(0.045 * sr)
     lo = max(1, s1 - win)
     hi = min(len(arr) - 1, s1 + win)
@@ -517,44 +514,99 @@ def _snap_tail_to_closed_mouth_valley(arr: np.ndarray, s1: int, sr: int = SR) ->
     return snap_to_zero_crossing(arr, valley_idx, int(0.008 * sr))
 
 
-def _build_procedural_intro_sting(out_wav: Path, dur_sec: float = 1.733) -> Optional[Path]:
-    """基于 synth_motion_sfx 无版权程序化合成开篇引子 sting（chime + riser + impact），绝不跨风格借用。"""
+def _build_procedural_intro_sting(
+    out_wav: Path,
+    dur_sec: float = 1.733,
+    style_id: Optional[str] = None,
+) -> Optional[Path]:
+    """生成高质感 CC0 程序化开篇和声律动引子（含温暖和弦铺底 + riser + 落拍 impact，绝不跨风格借用）。"""
     try:
         from synth_motion_sfx import mix_sfx_cues, write_wav_stereo
-        d = max(0.9, min(3.8, float(dur_sec)))
+
+        d = max(0.9, min(4.0, float(dur_sec)))
         cues = [
-            {"t": 0.04, "sfx": "chime", "gain": 0.42, "align": "start"},
-            {"t": max(0.35, d - 0.12), "sfx": "riser", "gain": 0.34, "align": "end"},
+            {"t": 0.04, "sfx": "chime", "gain": 0.36, "align": "start"},
+            {"t": max(0.35, d - 0.14), "sfx": "riser", "gain": 0.32, "align": "end"},
             {"t": max(0.08, d - 0.10), "sfx": "impact", "gain": 0.28, "align": "peak"},
         ]
-        arr = mix_sfx_cues(cues, total_duration_sec=d + 0.12, out_wav=None)
-        n = min(len(arr), max(int(0.6 * SR), int(round(d * SR))))
-        arr = arr[:n].copy()
-        fo = min(len(arr) // 4, int(0.18 * SR))
+        sfx_bed = mix_sfx_cues(cues, total_duration_sec=d + 0.12, out_wav=None)
+        n = min(len(sfx_bed), max(int(0.6 * SR), int(round(d * SR))))
+        arr = sfx_bed[:n].copy().astype(np.float64)
+
+        # 叠加温暖立体声开场和弦铺底与清脆节拍脉冲，与正文主床过渡更自然
+        t = np.arange(n, dtype=np.float64) / SR
+        sid_num = 1
+        if style_id and "_" in str(style_id) and str(style_id).split("_")[1].isdigit():
+            sid_num = int(str(style_id).split("_")[1])
+        root_hz = 220.0 * (2.0 ** ((sid_num % 7) / 12.0))
+        pad_env = np.minimum(1.0, t / 0.12) * np.minimum(1.0, np.maximum(0.0, (d - t) / 0.22))
+        chord = (
+            0.35 * np.sin(2 * math.pi * root_hz * t)
+            + 0.24 * np.sin(2 * math.pi * (root_hz * 1.5) * t)
+            + 0.18 * np.sin(2 * math.pi * (root_hz * 2.0) * t)
+        ) * pad_env * 0.26
+        arr[:, 0] += chord * 0.96
+        arr[:, 1] += chord * 1.04
+
+        fo = min(n // 4, int(0.18 * SR))
         if fo > 2:
-            arr[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
-        return write_wav_stereo(out_wav, arr, sr=SR)
+            arr[-fo:] *= np.linspace(1.0, 0.0, fo)[:, None]
+        pk = float(np.max(np.abs(arr)))
+        if pk > 0.85:
+            arr *= (0.85 / pk)
+        saved = write_wav_stereo(out_wav, arr.astype(np.float32), sr=SR)
+
+        # 同步产出节拍元数据，使双段切分时前奏区同样有合规节拍网格
+        bpm_intro = 112.0 if sid_num in (1, 15, 21, 24) else 96.0
+        beat_step = 60.0 / bpm_intro
+        beats = [round(i * beat_step, 4) for i in range(int(d / beat_step)) if i * beat_step < d - 0.05]
+        downs = beats[::4]
+        try:
+            write_json(
+                out_wav.with_suffix(".json"),
+                {
+                    "style_id": style_id or "procedural_intro",
+                    "bpm": bpm_intro,
+                    "duration_sec": round(n / float(SR), 4),
+                    "beat_times_sec": beats,
+                    "downbeat_times_sec": downs,
+                    "license": "CC0-1.0",
+                },
+            )
+        except Exception:
+            pass
+        return saved
     except Exception:
         return None
 
 
-def _resolve_handoff_intro_bgm(bgm_path: Path, pipeline_dir: Path, dur_sec: float) -> Tuple[Optional[Path], Optional[Path]]:
-    """按本机专属资产 → 内置 CC0 对比床 → 程序化引子的顺序解析 sequential_handoff 前奏音轨。"""
+def _resolve_handoff_intro_bgm(
+    bgm_path: Path,
+    pipeline_dir: Path,
+    dur_sec: float,
+    style_id: Optional[str] = None,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """按本风格专属引子 → 程序化 CC0 和声律动引子解析 sequential_handoff 前奏音轨（绝不跨风格借曲）。"""
+    sid = str(style_id or "").strip()
+    if not sid:
+        m = re.match(r"^(style_\d{2})_", bgm_path.stem)
+        if m:
+            sid = m.group(1)
     la = local_assets_dir(ASSETS_DIR)
     search_dirs = ([la / "sound_vibe" / "bgm"] if la is not None else []) + [ASSETS_DIR / "sound_vibe" / "bgm"]
-    for sdir in search_dirs:
-        if not sdir.is_dir():
-            continue
-        for p in sorted(sdir.glob("style_06_bgm.*")):
-            if p.suffix.lower() in (".mp3", ".m4a", ".wav", ".aac", ".flac") and p.is_file() and p.resolve() != bgm_path.resolve():
-                meta = sdir / "style_06_bgm.json"
-                return p, (meta if meta.is_file() else None)
-    for cname in ("style_03_bgm.m4a", "style_02_bgm.m4a", "style_05_bgm.m4a"):
-        p = ASSETS_DIR / "sound_vibe" / "bgm" / cname
-        if p.is_file() and p.resolve() != bgm_path.resolve():
-            meta = p.with_suffix(".json")
-            return p, (meta if meta.is_file() else None)
-    return _build_procedural_intro_sting(pipeline_dir / "03_intro_handoff.wav", dur_sec=dur_sec), None
+    if sid:
+        for sdir in search_dirs:
+            if not sdir.is_dir():
+                continue
+            for p in sorted(sdir.glob(f"{sid}_intro.*")):
+                if p.suffix.lower() in (".mp3", ".m4a", ".wav", ".aac", ".flac") and p.is_file() and p.resolve() != bgm_path.resolve():
+                    meta = p.with_suffix(".json")
+                    return p, (meta if meta.is_file() else None)
+    intro_wav = _build_procedural_intro_sting(pipeline_dir / "03_intro_handoff.wav", dur_sec=dur_sec, style_id=sid or None)
+    if intro_wav is not None and intro_wav.is_file():
+        meta = intro_wav.with_suffix(".json")
+        return intro_wav, (meta if meta.is_file() else None)
+    return None, None
 
 
 def run_step3(
@@ -843,6 +895,15 @@ def run_step3(
             and seg.get("plan_src_segs") == next_seg.get("plan_src_segs")
         ):
             cur_pause_sec, pause_reason = 0.0, "same_plan_line_join"
+        elif next_seg and cur_pause_sec > 0.0:
+            cur_sm = str(seg.get("source_media") or seg.get("source_audio") or "")
+            nxt_sm = str(next_seg.get("source_media") or next_seg.get("source_audio") or "")
+            if cur_sm and cur_sm == nxt_sm and str(seg.get("voice_source") or "") != "tts":
+                _, next_s0, _ = prepared_slices[s_idx]
+                src_gap_sec = (next_s0 - s1) / float(SR)
+                if src_gap_sec < cur_pause_sec and src_gap_sec <= 0.08:
+                    cur_pause_sec = round(min(cur_pause_sec, max(0.0, src_gap_sec)), 4)
+                    pause_reason = "same_source_tight_gap"
 
         sent_obj = {
             "id": sid,
@@ -951,9 +1012,10 @@ def run_step3(
 
     locked_bgm = aligned_bgm[:total_samples].copy()
 
-    # 消费风格谱 dual_bgm_structure：开篇引子段切换至正文主 BGM（默认 0~2.83s 引子切主曲）
+    # 消费风格谱 dual_bgm_structure：开篇引子段切换至正文主 BGM（支持 style_01, 11, 12, 15, 20, 21, 23, 24）
     dual_bgm_applied = False
     dual_bgm_switch_sec: Optional[float] = None
+    dual_bgm_intro_name: Optional[str] = None
     intro_beats: List[float] = []
     intro_downs: List[float] = []
     active_sid = style_id or load_style_applied(pipeline_dir) or ("style_01" if track == "store" else "style_11")
@@ -965,16 +1027,24 @@ def run_step3(
         db_rule = None
     db_triggers = [str(t) for t in ((db_rule or {}).get("why_appears") or {}).get("triggers") or []]
     dual_cfg = (style_entry or {}).get("dual_bgm_structure") or {}
-    if bool(dual_cfg.get("enabled")) and total_dur >= 6.0 and "intro_overlay_exit" not in db_triggers:
-        intro_sec = max(1.8, min(3.8, float(dual_cfg.get("intro_duration_sec") or 2.83)))
-        snap_cands = [s["end_sec"] for s in locked_sentences if 1.6 <= s["end_sec"] <= 3.8]
+    dual_handoff_enabled = bool(dual_cfg.get("enabled")) or bool(
+        db_rule and db_rule.get("present") and "sequential_handoff" in db_triggers
+    )
+    if dual_handoff_enabled and total_dur >= 4.0 and "intro_overlay_exit" not in db_triggers:
+        raw_intro_sec = float(dual_cfg.get("intro_duration_sec") or 2.83)
+        if total_dur >= 6.0:
+            intro_sec = max(1.8, min(3.8, raw_intro_sec))
+            snap_cands = [s["end_sec"] for s in locked_sentences if 1.6 <= s["end_sec"] <= 3.8]
+        else:
+            intro_sec = max(1.2, min(raw_intro_sec, total_dur * 0.38))
+            snap_cands = [s["end_sec"] for s in locked_sentences if 1.0 <= s["end_sec"] <= total_dur * 0.5]
         if snap_cands:
             intro_sec = min(snap_cands, key=lambda t: abs(t - intro_sec))
-        intro_bgm_p, intro_meta_p = _resolve_handoff_intro_bgm(bgm_path, pipeline_dir, intro_sec)
+        intro_bgm_p, intro_meta_p = _resolve_handoff_intro_bgm(bgm_path, pipeline_dir, intro_sec, style_id=active_sid)
         if intro_bgm_p is not None and intro_bgm_p.is_file() and intro_bgm_p.resolve() != bgm_path.resolve():
             try:
                 intro_arr, _ = load_stereo_wav_np(intro_bgm_p)
-                sw_i = min(total_samples - int(1.0 * SR), max(int(1.2 * SR), int(round(intro_sec * SR))))
+                sw_i = min(total_samples - int(1.0 * SR), max(int(1.0 * SR), int(round(intro_sec * SR))))
                 xf_b = min(int(0.22 * SR), sw_i // 3, (total_samples - sw_i) // 3)
                 if len(intro_arr) < sw_i + xf_b and len(intro_arr) >= max(16, sw_i // 2):
                     intro_arr = np.concatenate([intro_arr, np.zeros(((sw_i + xf_b) - len(intro_arr), 2), dtype=np.float32)], axis=0)
@@ -982,12 +1052,14 @@ def run_step3(
                     i_seg = intro_arr[: sw_i + xf_b].copy()
                     i_rms = float(np.sqrt(np.mean(i_seg ** 2) + 1e-10))
                     m_rms = float(np.sqrt(np.mean(locked_bgm[: sw_i + xf_b] ** 2) + 1e-10))
-                    i_seg *= min(1.8, max(0.4, (m_rms * 0.85) / max(1e-5, i_rms)))
+                    ref_rms = max(0.04, m_rms * 0.88)
+                    i_seg *= min(1.8, max(0.35, ref_rms / max(1e-5, i_rms)))
                     th = np.linspace(0.0, np.pi * 0.5, xf_b, dtype=np.float32)[:, None]
                     locked_bgm[:sw_i] = i_seg[:sw_i]
                     locked_bgm[sw_i : sw_i + xf_b] = i_seg[sw_i : sw_i + xf_b] * np.cos(th) + locked_bgm[sw_i : sw_i + xf_b] * np.sin(th)
                     dual_bgm_applied = True
                     dual_bgm_switch_sec = round(sw_i / float(SR), 4)
+                    dual_bgm_intro_name = intro_bgm_p.name
                     intro_meta = read_json(intro_meta_p) if (intro_meta_p is not None and intro_meta_p.is_file()) else {}
                     i_beats_raw = intro_meta.get("beat_times_sec") or []
                     i_downs_raw = intro_meta.get("downbeat_times_sec") or []
@@ -1000,14 +1072,15 @@ def run_step3(
     # 因果规则驱动双 BGM 前奏 sting（如 style_21 intro_overlay_exit：仅探测本风格专属/用户目录 sting，绝不跨风格借用）
     dual_bgm_meta: Dict[str, Any] = {
         "rule_present": False,
-        "mode": "dual_bgm_structure" if dual_bgm_applied else None,
+        "mode": "sequential_handoff" if dual_bgm_applied else None,
         "applied": bool(dual_bgm_applied),
         "target_switch_sec": dual_bgm_switch_sec,
-        "reason": "已启用双段BGM切换" if dual_bgm_applied else "",
+        "intro_file": dual_bgm_intro_name,
+        "reason": f"已在 0~{dual_bgm_switch_sec:.2f}s 切换开篇引子（{dual_bgm_intro_name}）转入正文主曲" if dual_bgm_applied else "",
     }
     if db_rule and db_rule.get("present"):
         dual_bgm_meta["rule_present"] = True
-        if db_triggers and (not dual_bgm_meta["mode"] or dual_bgm_meta["mode"] == "dual_bgm_structure"):
+        if db_triggers and (not dual_bgm_meta["mode"]):
             dual_bgm_meta["mode"] = db_triggers[0]
     if not dual_bgm_applied and db_rule and db_rule.get("present") and "intro_overlay_exit" in db_triggers and total_dur >= 4.0:
         try:
@@ -1033,7 +1106,7 @@ def run_step3(
             sting_cands.extend(sorted(pipeline_dir.glob(pat)))
         intro_sting_p = next((p for p in sting_cands if p.is_file() and p.resolve() != bgm_path.resolve()), None)
         if intro_sting_p is None:
-            intro_sting_p = _build_procedural_intro_sting(pipeline_dir / "03_intro_sting.wav", dur_sec=target_sw)
+            intro_sting_p = _build_procedural_intro_sting(pipeline_dir / "03_intro_sting.wav", dur_sec=target_sw, style_id=active_sid)
         if intro_sting_p is not None:
             try:
                 sting_arr, _ = load_stereo_wav_np(intro_sting_p)

@@ -575,9 +575,9 @@ def _build_style01_layers(
     l1, l2 = _split_two_lines(main_text, max_first=4 if len(main_text) >= 6 else 6)
     if not l2 and sub_text and sub_text != l1:
         l2 = sub_text[:8]
-        tag = tag_raw[:8] if (tag_raw and tag_raw not in (l1, l2)) else "门店实拍"
+        tag = tag_raw[:8] if (tag_raw and tag_raw not in (l1, l2)) else ""
     else:
-        tag = (sub_text or tag_raw)[:8] if (sub_text or tag_raw) else ("门店实拍" if elem_kind == "center_burst_title" else "")
+        tag = (sub_text or tag_raw)[:8] if (sub_text or tag_raw) else ("核心看点" if elem_kind == "center_burst_title" else "")
 
     cw = 980
     layers: List[Tuple[Image.Image, Tuple[int, int], float]] = []
@@ -674,20 +674,24 @@ def letter_spacing(ov_style: Dict[str, Any], default: float) -> float:
 
 
 def _render_indicator_sticker_png(elem: Dict[str, Any]) -> Image.Image:
-    """程序化渲染无版权指示性贴纸（点赞手势 / 手绘红箭头），支持左/右朝向自适应，画布保持 180x180。"""
+    """程序化渲染无版权指示性贴纸（点赞手势 / 指向型红箭头），支持 left/right/up/down 朝向自适应，画布保持 180x180。"""
     st_kind = str(elem.get("sticker_kind") or "thumbs_up").strip()
     point_dir = str(elem.get("point_dir") or "right").strip().lower()
     w, h = 180, 180
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     if st_kind == "red_arrow":
-        # 醒目弧形红色指引箭头 + 白色内高光 + 深色厚轮廓；根据 point_dir 指向紧邻文字/主体一侧
-        pts = [(28, 34), (56, 22), (118, 92), (140, 74), (154, 146), (82, 134), (102, 114)]
-        d.polygon([(x + 4, y + 5) for x, y in pts], fill=(16, 16, 20, 205))
-        d.polygon(pts, fill=(244, 52, 52, 255), outline=(255, 255, 255, 248))
-        d.line([pts[0], pts[2], pts[4]], fill=(255, 196, 180, 225), width=4)
+        # 水平指向右侧的醒目红色指引箭头 + 白色外轮廓 + 深色阴影；按 point_dir 旋转/翻转指向真实目标
+        pts = [(22, 108), (34, 82), (104, 76), (104, 50), (158, 90), (104, 130), (104, 104)]
+        d.polygon([(x + 3, y + 4) for x, y in pts], fill=(16, 16, 20, 205))
+        d.polygon(pts, fill=(244, 52, 52, 255), outline=(255, 255, 255, 248), width=3)
+        d.line([(34, 94), (106, 88), (142, 90)], fill=(255, 196, 180, 225), width=4)
         if point_dir == "left":
             img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        elif point_dir == "down":
+            img = img.transpose(Image.Transpose.ROTATE_270)
+        elif point_dir == "up":
+            img = img.transpose(Image.Transpose.ROTATE_90)
         return img
     # 默认手绘风点赞手势 + 辐射高光星芒
     rays = [
@@ -1663,7 +1667,7 @@ def render_template_packaging_png(
     # 23. style_21：门店工艺快切 · 门店标签式小签 + 暖黄大字（底部安全区内）
     if family == "high_broll_store_tag":
         l1, l2 = _split_two_lines(main_text, max_first=8)
-        tag_txt = (sub_text or l2 or "门店实拍")[:8]
+        tag_txt = (sub_text or l2 or "核心看点")[:8]
         tag_line = _text_sprite(tag_txt, serif_font, 320, 30, (*pal["text"], 250), spacing_px=letter_spacing(ov_style, 1.5))
         layers = []
         if tag_line is not None:

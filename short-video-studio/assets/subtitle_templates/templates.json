@@ -360,7 +360,7 @@
       "archetype_id": "arch_03_editorial_matte_depth",
       "font_candidates": [
         "AlimamaShuHeiTi-Bold.otf",
-        "SmileySans-Oblique.otf",
+        "SmileySans-Oblique.ttf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -397,8 +397,8 @@
       "font_substitution": {
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
-        "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_font": "Alimama ShuHeiTi",
+        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_05/"
@@ -459,8 +459,8 @@
       "font_substitution": {
         "source_font": "喜鹊古字典体(字节试用版)",
         "source_sub_font": "喜鹊古字典体(字节试用版)",
-        "delivered_font": "Alimama ShuHeiTi",
-        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
+        "delivered_font": "Source Han Serif CN",
+        "delivered_file": "SourceHanSerifCN-Bold.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_06/"
@@ -582,8 +582,8 @@
       "font_substitution": {
         "source_font": "方正超粗黑繁体",
         "source_sub_font": "方正超粗黑繁体",
-        "delivered_font": "Alimama ShuHeiTi",
-        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
+        "delivered_font": "Smiley Sans",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_08/"
@@ -607,7 +607,6 @@
       "archetype_id": "arch_01_tech_ui_console",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -645,7 +644,7 @@
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_09/"
@@ -669,7 +668,6 @@
       "archetype_id": "arch_01_tech_ui_console",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -707,7 +705,7 @@
         "source_font": "知新体",
         "source_sub_font": "知新体",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_10/"
@@ -731,7 +729,6 @@
       "archetype_id": "arch_03_editorial_matte_depth",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -769,7 +766,7 @@
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_11/"
@@ -830,8 +827,8 @@
       "font_substitution": {
         "source_font": "后现代体",
         "source_sub_font": "后现代体",
-        "delivered_font": "Alimama ShuHeiTi",
-        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
+        "delivered_font": "Smiley Sans",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_12/"
@@ -855,7 +852,7 @@
       "archetype_id": "arch_05_cinema_slow_space",
       "font_candidates": [
         "SourceHanSerifCN-Bold.otf",
-        "SmileySans-Oblique.otf",
+        "SmileySans-Oblique.ttf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -892,8 +889,8 @@
       "font_substitution": {
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
-        "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_font": "Source Han Serif CN",
+        "delivered_file": "SourceHanSerifCN-Bold.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_13/"
@@ -917,7 +914,7 @@
       "archetype_id": "arch_01_tech_ui_console",
       "font_candidates": [
         "AlimamaShuHeiTi-Bold.otf",
-        "SmileySans-Oblique.otf",
+        "SmileySans-Oblique.ttf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -954,8 +951,8 @@
       "font_substitution": {
         "source_font": "知新体",
         "source_sub_font": "知新体",
-        "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_font": "Alimama ShuHeiTi",
+        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_14/"
@@ -1162,7 +1159,6 @@
       "archetype_id": "arch_03_editorial_matte_depth",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -1200,7 +1196,7 @@
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_18/"
@@ -1224,7 +1220,6 @@
       "archetype_id": "arch_01_tech_ui_console",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -1262,7 +1257,7 @@
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_19/"
@@ -1324,8 +1319,8 @@
       "font_substitution": {
         "source_font": "喜鹊古字典体(字节试用版)",
         "source_sub_font": "FZCuJinLJW",
-        "delivered_font": "Alimama ShuHeiTi",
-        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
+        "delivered_font": "Source Han Serif CN Heavy",
+        "delivered_file": "SourceHanSerifCN-Heavy.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_20/"
@@ -1411,7 +1406,6 @@
       "archetype_id": "arch_03_editorial_matte_depth",
       "font_candidates": [
         "SmileySans-Oblique.ttf",
-        "SmileySans-Oblique.otf",
         "SourceHanSansCN-Bold.otf",
         "NotoSansCJKsc-Bold.otf"
       ],
@@ -1449,7 +1443,7 @@
         "source_font": "得意黑",
         "source_sub_font": "得意黑",
         "delivered_font": "Smiley Sans",
-        "delivered_file": "SmileySans-Oblique.otf",
+        "delivered_file": "SmileySans-Oblique.ttf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_22/"
@@ -1571,8 +1565,8 @@
       "font_substitution": {
         "source_font": "FZZJ-JHTJW",
         "source_sub_font": "FZZJ-JHTJW",
-        "delivered_font": "Alimama ShuHeiTi",
-        "delivered_file": "AlimamaShuHeiTi-Bold.otf",
+        "delivered_font": "Source Han Serif CN Heavy",
+        "delivered_file": "SourceHanSerifCN-Heavy.otf",
         "license_status": "source_font_required",
         "exact_1to1": false,
         "override_dir": "fonts/style_24/"

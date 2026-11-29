@@ -425,7 +425,7 @@
       const isHook = Boolean(cur.hook);
       const isPortrait = H > W;
       const basePx = isHook
-        ? Math.round(isPortrait ? 76 : 98)
+        ? Math.round(isPortrait ? 58 : 72)
         : Math.round(isPortrait ? 44 : 52);
       const fontFamily = (cur.font || captionFontMode) === "serif" ? fontSerif : fontSans;
       const weight = isHook ? 900 : (cur.font || captionFontMode) === "serif" ? 600 : 500;
@@ -439,7 +439,7 @@
       const fadeOut = 1 - S.prog(t, cur.end - 0.22, cur.end, S.ease.inCubic);
       const alpha = Math.min(fadeIn, fadeOut);
       const posTop = isHook
-        ? Math.round(H * (isPortrait ? 0.64 : 0.68))
+        ? Math.round(H * (isPortrait ? 0.67 : 0.74))
         : Math.round(H * (isPortrait ? 0.69 : 0.875));
       capEl.style.top = `${posTop}px`;
       capEl.style.fontFamily = fontFamily;
@@ -447,7 +447,7 @@
       capEl.style.fontWeight = String(weight);
       capEl.style.opacity = String(S.clamp(alpha, 0, 1));
       capEl.style.textShadow = isHook
-        ? `0 6px 28px rgba(0,0,0,0.85), 0 0 28px ${S.rgba(palette.accent, 0.45)}`
+        ? `0 4px 18px rgba(0,0,0,0.85), 0 0 14px ${S.rgba(palette.accent, 0.25)}`
         : "0 4px 16px rgba(0,0,0,0.88)";
 
       const tokens = parseTaggedText(cur.text);

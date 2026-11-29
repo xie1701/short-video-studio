@@ -447,7 +447,7 @@ def export_script_deliverables(
         f"# 《{title}》口播拍摄执行方案",
         "",
         f"- **适配平台**：{plat_cn} | **全稿字数**：约 `{total_chars}` 字 | **预计口播时长**：约 `{est_sec}` 秒 | **已关联物证**：`{proof_count}` 件",
-        "- **开念纯享稿**：直接打开同目录 `00_口播纯享稿.txt`（零符号干扰，放提词器直接照念）",
+        "- **开念纯享稿**：直接打开同目录 `00_口播纯享稿.txt`（零符号干扰，手机照着念就行）",
         "",
         "## 一、开头 3 选 1 候选（已标出正文兑现位置）",
         *[f"{i}. **【{c.get('type', '候选')}】** {c.get('text', '')}（兑现：{c.get('payoff', '正文展开')}）" for i, c in enumerate(cands[:3], 1)],
@@ -571,7 +571,7 @@ def main() -> None:
             platform=args.platform or "douyin",
             proof_assets=intel.get("proof_assets"),
         )
-        print(f"[raw_intel] 已导出双文件提词稿与拍摄方案 -> {exp['pure_script_txt']}")
+        print(f"[raw_intel] 已导出照念顺口稿与拍摄方案 -> {exp['pure_script_txt']}")
     print(
         f"[raw_intel] 已整理顾客原话 {intel['utterance_count']} 条 / 实拍凭证 {len(intel['proof_assets'])} 件，"
         f"口播稿体检：必改 {lint_res['error_count']} 处 / 建议优化 {lint_res['warn_count']} 处 -> {out_json}"

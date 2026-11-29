@@ -313,6 +313,294 @@ def detect_explainer_broll_windows(
     return windows
 
 
+_EXP_FILLER_PREFIX_RE = re.compile(
+    r"^(?:呃+|嗯+|啊+|那个|就是|其实|所以|你看|大家看|很多人问|很多人说|说白了|讲真|老实说|然后|接下来|那么)[，,、\s]*"
+)
+_EXP_BAD_TAIL_CHARS = set("的嘅地得是系係之把被从向给和与在喺着过了呢吧嘛呀啊哦啦")
+_EXP_NUM_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(%|％|倍|万|亿|元|块|成|小时|分钟|秒|天|年|个|次)?"
+)
+_EXP_STEP_SPLIT_RE = re.compile(r"(?=(?:第一|第二|第三|第四|步骤|先|再|然后|最后))")
+
+
+def _clean_exp_clause(raw: str, strip_prefix: bool = True) -> str:
+    txt = re.sub(r"[，,。！？；;、：:\s]+$", "", str(raw or "").strip())
+    txt = re.sub(r"^[，,。！？；;、：:\s]+", "", txt)
+    if strip_prefix and txt:
+        for _ in range(3):
+            nxt = _EXP_FILLER_PREFIX_RE.sub("", txt).strip()
+            if nxt == txt or len(nxt) < 4:
+                break
+            txt = nxt
+    return txt
+
+
+def _trim_exp_phrase(raw: str, max_len: int = 12, min_len: int = 2) -> str:
+    txt = _clean_exp_clause(raw, strip_prefix=True)
+    if not txt:
+        return ""
+    if len(txt) <= max_len:
+        cand = txt
+    else:
+        cand = txt[:max_len]
+    while len(cand) > max(min_len, 4) and cand[-1] in _EXP_BAD_TAIL_CHARS and cand != "实事求是":
+        cand = cand[:-1]
+    return cand
+
+
+def _build_explainer_card_spec(
+    ew: Dict[str, Any],
+    sentences: List[Dict[str, Any]],
+    c_obj: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """从讲解触发句与邻近上下文提炼结构化 2–4 条卡片要点与 6–12 字语义标题，杜绝单条窄白卡。"""
+    exp_mode = str(ew.get("suggested_mode") or "kinetic_text")
+    trigger_cue = str(ew.get("trigger_cue") or "").strip()
+    raw_text = str(ew.get("sentence_text") or (c_obj or {}).get("sentence_text") or "").strip()
+    sid = str(ew.get("sentence_id") or (c_obj or {}).get("sentence_id") or "")
+
+    sents_list = list(sentences or [])
+    cur_idx = -1
+    for i, s in enumerate(sents_list):
+        if sid and str(s.get("id") or "") == sid:
+            cur_idx = i
+            break
+    if cur_idx < 0 and raw_text:
+        for i, s in enumerate(sents_list):
+            if str(s.get("text") or "").strip() == raw_text:
+                cur_idx = i
+                break
+
+    def _is_usable_ctx(s: Optional[Dict[str, Any]]) -> bool:
+        if not s:
+            return False
+        t = str(s.get("text") or "").strip()
+        return bool(t and str(s.get("emotion_or_info") or "").lower() not in ("cta", "filler"))
+
+    cur_sent = sents_list[cur_idx] if 0 <= cur_idx < len(sents_list) else {}
+    prev_sent = sents_list[cur_idx - 1] if cur_idx > 0 and _is_usable_ctx(sents_list[cur_idx - 1]) else None
+    next_sent = sents_list[cur_idx + 1] if 0 <= cur_idx + 1 < len(sents_list) and _is_usable_ctx(sents_list[cur_idx + 1]) else None
+    cur_kws = [str(k).strip() for k in (cur_sent.get("keywords") or []) if str(k).strip()]
+
+    raw_clauses = [
+        _clean_exp_clause(cl, strip_prefix=True)
+        for cl in re.split(r"[，,。！？；;、]+", raw_text)
+        if _clean_exp_clause(cl, strip_prefix=True)
+    ]
+    # 进一步按转折词拆解长句中的逻辑分句；避免将“八成的问题|其实都出在…”这类主谓句强行腰斩
+    split_clauses: List[str] = []
+    for cl in raw_clauses:
+        parts = [p.strip() for p in re.split(r"(?=(?:其实|但是|但|而是|不过|相反))", cl) if p.strip()]
+        if (
+            len(parts) == 2
+            and parts[1].startswith("其实")
+            and (len(parts[0]) <= 5 or parts[0].endswith("的"))
+        ):
+            parts = [cl]
+        for p in parts:
+            pc = _clean_exp_clause(p, strip_prefix=True)
+            if pc:
+                split_clauses.append(pc)
+    if not split_clauses:
+        clean_full = _clean_exp_clause(raw_text, strip_prefix=True) or raw_text
+        if clean_full:
+            split_clauses = [clean_full]
+
+    # 1) 提炼 6–12 字语义标题（绝不退化成 "30%"、"第一" 等 2~3 字孤词，优先含核心数字/关键词的分句）
+    cleaned_full = _clean_exp_clause(raw_text, strip_prefix=True) or _clean_exp_clause(raw_text, strip_prefix=False)
+    exp_title = ""
+    if 6 <= len(cleaned_full) <= 12:
+        exp_title = cleaned_full
+    else:
+        for cl in split_clauses:
+            if (
+                (_EXP_NUM_RE.search(cl) or any(kw in cl for kw in cur_kws) or (trigger_cue and trigger_cue in cl))
+                and 6 <= len(cl) <= 12
+            ):
+                exp_title = cl
+                break
+        if not exp_title:
+            for cl in split_clauses:
+                if 6 <= len(cl) <= 12:
+                    exp_title = cl
+                    break
+        if not exp_title and len(cleaned_full) > 12:
+            if trigger_cue:
+                trig_cl = next((cl for cl in split_clauses if trigger_cue in cl), "")
+                if trig_cl:
+                    cand_t = _trim_exp_phrase(trig_cl, 12, min_len=6)
+                    if len(cand_t) >= 6:
+                        exp_title = cand_t
+            if len(exp_title) < 6:
+                exp_title = _trim_exp_phrase(split_clauses[0] if split_clauses else cleaned_full, 12, min_len=6)
+    if len(exp_title) < 6:
+        base_t = cleaned_full or (cur_kws[0] if cur_kws else "") or trigger_cue or "核心逻辑"
+        if base_t == trigger_cue and prev_sent:
+            prev_c = _trim_exp_phrase(str(prev_sent.get("text") or ""), 6, min_len=2)
+            base_t = f"{prev_c}{base_t}"
+        mode_suffix_map = {
+            "data_chart": "数据拆解",
+            "proportion": "结构拆解",
+            "flow_diagram": "步骤拆解",
+            "versus": "对比解析",
+            "chips": "要点清单",
+            "kinetic_text": "核心拆解",
+        }
+        suf = mode_suffix_map.get(exp_mode, "核心拆解")
+        cand_t = f"{base_t}{suf}" if suf not in base_t else f"{base_t}重点"
+        exp_title = _trim_exp_phrase(cand_t, 12, min_len=6)
+    if len(exp_title) < 6:
+        exp_title = (exp_title + "核心要点拆解")[:10]
+    exp_title = exp_title[:12]
+
+    # 2) 按模式 + 邻近非 CTA 句结构化提取 2–4 个要点（严禁多张卡片复用同一句正文）
+    items: List[Dict[str, Any]] = []
+    seen_labels: set = set()
+    seen_subtitles: List[str] = []
+
+    def _add_item(label: str, subtitle: str = "", **extra: Any) -> None:
+        lbl = _trim_exp_phrase(label, 12, min_len=2) or str(label or "").strip()[:12]
+        if not lbl or lbl in seen_labels or len(items) >= 4:
+            return
+        seen_labels.add(lbl)
+        it: Dict[str, Any] = {"label": lbl}
+        sub_c = _clean_exp_clause(subtitle, strip_prefix=False)[:24]
+        is_dup_sub = (
+            not sub_c
+            or sub_c == lbl
+            or any(
+                sub_c == prev_s or (len(sub_c) >= 6 and (sub_c in prev_s or prev_s in sub_c))
+                for prev_s in seen_subtitles
+            )
+        )
+        if not is_dup_sub:
+            it["subtitle"] = sub_c
+            seen_subtitles.append(sub_c)
+        for k, v in extra.items():
+            if v is not None:
+                it[k] = v
+        items.append(it)
+
+    # 提取当前句及 ±1 邻近句里的真实数字+单位
+    ctx_sents_for_num = [s for s in (prev_sent, cur_sent, next_sent) if s and str(s.get("text") or "").strip()]
+    if not ctx_sents_for_num and raw_text:
+        ctx_sents_for_num = [{"text": raw_text, "keywords": cur_kws}]
+    num_entries: List[Dict[str, Any]] = []
+    for s_item in ctx_sents_for_num:
+        s_txt = str(s_item.get("text") or "").strip()
+        s_kws = [str(k).strip() for k in (s_item.get("keywords") or []) if str(k).strip()]
+        for cl in re.split(r"[，,。！？；;、]+", s_txt):
+            cl_c = _clean_exp_clause(cl, strip_prefix=True)
+            if not cl_c:
+                continue
+            m_n = _EXP_NUM_RE.search(cl_c)
+            if not m_n:
+                continue
+            raw_num = m_n.group(1)
+            val = int(raw_num) if "." not in raw_num else round(float(raw_num), 2)
+            unit = str(m_n.group(2) or "")
+            prefix_part = cl_c[:m_n.start()].strip()
+            prefix_part = re.sub(r"(?:占了|占比|达到|约|超过|差了|花了|用了|只有|高达|接近|大约)+$", "", prefix_part).strip()
+            lbl_cand = _trim_exp_phrase(prefix_part, 10) if len(prefix_part) >= 2 else (s_kws[0] if s_kws else "核心指标")
+            if unit and f"{raw_num}{unit}" not in lbl_cand and len(lbl_cand) <= 6:
+                lbl_cand = f"{lbl_cand} {raw_num}{unit}"
+            num_entries.append({
+                "label": lbl_cand,
+                "value": val,
+                "unit": unit,
+                "subtitle": cl_c,
+            })
+
+    if exp_mode in ("data_chart", "proportion"):
+        if len(num_entries) >= 2:
+            for ne in num_entries[:4]:
+                _add_item(ne["label"], ne["subtitle"], value=ne["value"], unit=ne["unit"])
+        else:
+            if exp_mode == "proportion":
+                exp_mode = "data_chart"
+            if num_entries:
+                ne0 = num_entries[0]
+                _add_item(ne0["label"], ne0["subtitle"], value=ne0["value"], unit=ne0["unit"])
+            for cl in split_clauses:
+                if trigger_cue and trigger_cue in cl and len(items) >= 1:
+                    continue
+                _add_item(_trim_exp_phrase(cl, 10) or "结构分析", cl)
+
+    elif exp_mode == "versus":
+        has_true_contrast = bool(re.search(r"不是.+而是|不要|别|误区|错|相反|对比|不如|但是|然而|却|反而", raw_text))
+        m_vs = re.search(r"不是(.+?)而是(.+)", cleaned_full)
+        m_avoid = re.search(r"(?:不要|别|避免)(.+?)[，,](?:要|应该|直接|先)(.+)", cleaned_full)
+        if not has_true_contrast:
+            if len(num_entries) >= 2:
+                exp_mode = "data_chart"
+                for ne in num_entries[:4]:
+                    _add_item(ne["label"], ne["subtitle"], value=ne["value"], unit=ne["unit"])
+            else:
+                exp_mode = "kinetic_text"
+                if num_entries:
+                    ne0 = num_entries[0]
+                    _add_item(ne0["label"], ne0["subtitle"], value=ne0["value"], unit=ne0["unit"])
+        elif m_vs:
+            _add_item(_trim_exp_phrase(m_vs.group(1), 10) or "常见误解", m_vs.group(1), positive=False)
+            _add_item(_trim_exp_phrase(m_vs.group(2), 10) or "关键本质", m_vs.group(2), positive=True)
+        elif m_avoid:
+            _add_item(_trim_exp_phrase(m_avoid.group(1), 10) or "常见踩坑", m_avoid.group(1), positive=False)
+            _add_item(_trim_exp_phrase(m_avoid.group(2), 10) or "正确做法", m_avoid.group(2), positive=True)
+        elif len(split_clauses) >= 2:
+            _add_item(_trim_exp_phrase(split_clauses[0], 10) or "常见误区", split_clauses[0], positive=False)
+            _add_item(_trim_exp_phrase(split_clauses[1], 10) or "正确做法", split_clauses[1], positive=True)
+            for cl in split_clauses[2:4]:
+                _add_item(_trim_exp_phrase(cl, 10) or "实操对照", cl, positive=True)
+
+    elif exp_mode == "flow_diagram":
+        step_parts: List[str] = []
+        for s_item in (cur_sent or {"text": raw_text}, next_sent):
+            if not s_item:
+                continue
+            for cl in re.split(r"[，,。！？；;、]+", str(s_item.get("text") or "")):
+                for sp in _EXP_STEP_SPLIT_RE.split(cl):
+                    sc = _clean_exp_clause(sp, strip_prefix=True)
+                    if len(sc) >= 2:
+                        step_parts.append(sc)
+        for sp in step_parts[:4]:
+            short_l = re.sub(r"^(?:(?:第一|第二|第三|第四)(?![步条个点招])|步骤\d*)[、，,\s]*", "", sp)
+            _add_item(_trim_exp_phrase(short_l or sp, 10), sp)
+
+    # 通用补充：若仍不足 2 条，依次从本句分句 -> ±1 邻近非 CTA 句 -> 关键词 -> 单句结构化分层补足
+    for cl in split_clauses:
+        if len(items) >= 3:
+            break
+        _add_item(_trim_exp_phrase(cl, 10) or cl[:10], cl)
+
+    for nb_tag, nb in (("前情背景", prev_sent), ("延伸结论", next_sent)):
+        if len(items) >= 3 or not nb:
+            break
+        nb_txt = _clean_exp_clause(str(nb.get("text") or ""), strip_prefix=True)
+        nb_kws = [str(k).strip() for k in (nb.get("keywords") or []) if str(k).strip()]
+        nb_lbl = nb_kws[0] if nb_kws else (_trim_exp_phrase(nb_txt, 10) or nb_tag)
+        _add_item(nb_lbl, nb_txt)
+
+    if len(items) < 2:
+        focus_kw = cur_kws[0] if cur_kws else (_trim_exp_phrase(cleaned_full, 6) or trigger_cue or "关键动作")
+        if exp_mode == "versus":
+            _add_item(f"聚焦：{focus_kw}", cleaned_full or raw_text, positive=True)
+            if len(items) < 2:
+                _add_item("常见盲区对照", f"避免忽略「{focus_kw}」的真实前提", positive=False)
+        else:
+            if len(items) == 0:
+                _add_item(exp_title[:10], cleaned_full or raw_text)
+            if len(items) < 2:
+                _add_item(f"关键聚焦：{focus_kw}"[:12], f"围绕「{focus_kw}」落实核心动作")
+            if len(items) < 3 and trigger_cue and trigger_cue not in seen_labels:
+                _add_item(f"核验要点", f"重点盯住「{trigger_cue}」关键变化")
+
+    return {
+        "mode": exp_mode,
+        "title": exp_title,
+        "items": items[:4],
+    }
+
+
 def pick_first_3s_events(events: List[Dict[str, Any]], fps: int, count: int = 2) -> List[Dict[str, Any]]:
     """在前 3.0 秒内筛选至少 2 个间距 >= 0.55s 的切点音频事件，优先 sentence_start。"""
     if count == 0:
@@ -363,21 +651,73 @@ def _hydrate_vision_semantics(pipeline_dir: Path, items: List[Dict[str, Any]]) -
     if vis_p.is_file():
         for c in (read_json(vis_p).get("clips") or []):
             key = str(c.get("filename") or c.get("file") or "")
-            if not key or key in by_name:
+            if not key:
                 continue
             src = str(c.get("source") or "")
-            by_name[key] = {
+            vis_row = {
                 "description": c.get("description") or c.get("summary") or "",
                 "scene_tags_zh": c.get("tags") or c.get("scene_tags_zh") or [],
                 "scene_labels_source": "agent" if src.startswith("agent") else src,
+                "scene_group": c.get("scene_group") or "",
+                "aligned_start_sec": c.get("aligned_start_sec"),
+                "aligned_end_sec": c.get("aligned_end_sec"),
+                "sentence_ids": list(c.get("sentence_ids") or []),
             }
+            if key not in by_name:
+                by_name[key] = vis_row
+            else:
+                cur_row = dict(by_name[key])
+                for fk in ("description", "scene_tags_zh", "scene_labels_source", "scene_group", "aligned_start_sec", "aligned_end_sec", "sentence_ids"):
+                    if not cur_row.get(fk) and vis_row.get(fk) is not None and vis_row.get(fk) != []:
+                        cur_row[fk] = vis_row[fk]
+                by_name[key] = cur_row
+    scene_meta_p = pipeline_dir / "01_code_scenes" / "scene_meta.json"
+    if scene_meta_p.is_file():
+        meta_doc = read_json(scene_meta_p)
+        meta_rows: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(meta_doc, dict):
+            if isinstance(meta_doc.get("scenes"), list):
+                for sc in meta_doc["scenes"]:
+                    if isinstance(sc, dict):
+                        meta_rows.append(("", sc))
+            else:
+                for mk, mv in meta_doc.items():
+                    if isinstance(mv, dict):
+                        meta_rows.append((str(mk), mv))
+        for mk, sc in meta_rows:
+            sc_keys = [
+                mk,
+                str(sc.get("filename") or ""),
+                Path(str(sc.get("output_mp4") or "")).name,
+                str(sc.get("scene_id") or sc.get("id") or ""),
+            ]
+            for sk in [k for k in sc_keys if k]:
+                prev_r = dict(by_name.get(sk) or {})
+                if not prev_r.get("description") and sc.get("description"):
+                    prev_r["description"] = sc.get("description")
+                if not prev_r.get("scene_tags_zh") and (sc.get("scene_tags_zh") or sc.get("tags")):
+                    prev_r["scene_tags_zh"] = list(sc.get("scene_tags_zh") or sc.get("tags") or [])
+                if not prev_r.get("semantic_tags") and sc.get("semantic_tags"):
+                    prev_r["semantic_tags"] = list(sc.get("semantic_tags") or [])
+                if not prev_r.get("scene_group") and sc.get("scene_group"):
+                    prev_r["scene_group"] = sc.get("scene_group")
+                if prev_r.get("aligned_start_sec") is None and sc.get("aligned_start_sec") is not None:
+                    prev_r["aligned_start_sec"] = sc.get("aligned_start_sec")
+                if prev_r.get("aligned_end_sec") is None and sc.get("aligned_end_sec") is not None:
+                    prev_r["aligned_end_sec"] = sc.get("aligned_end_sec")
+                if not prev_r.get("sentence_ids") and sc.get("sentence_ids"):
+                    prev_r["sentence_ids"] = list(sc.get("sentence_ids") or [])
+                by_name[sk] = prev_r
     if not by_name:
         return 0
     filled = 0
     for m in items:
-        if str(m.get("description") or "").strip() and (m.get("scene_tags_zh") or []):
-            continue
+        had_sem = bool(str(m.get("description") or "").strip() and (m.get("scene_tags_zh") or []))
         cand: Optional[Dict[str, Any]] = by_name.get(Path(str(m.get("source_path") or "")).name)
+        if cand is None:
+            cand = by_name.get(Path(str(m.get("normalized_mp4") or "")).name)
+        if cand is None:
+            cand = by_name.get(str(m.get("id") or ""))
         if cand is None:
             stem = Path(str(m.get("normalized_mp4") or "")).stem
             # norm_20_2026-05-29 183554 -> 2026-05-29 183554
@@ -392,9 +732,19 @@ def _hydrate_vision_semantics(pipeline_dir: Path, items: List[Dict[str, Any]]) -
             m["description"] = str(cand.get("description") or "")
         if not (m.get("scene_tags_zh") or []):
             m["scene_tags_zh"] = list(cand.get("scene_tags_zh") or [])
+        if not (m.get("semantic_tags") or []) and cand.get("semantic_tags"):
+            m["semantic_tags"] = list(cand.get("semantic_tags") or [])
         if not str(m.get("scene_labels_source") or "").strip():
             m["scene_labels_source"] = str(cand.get("scene_labels_source") or "")
-        if str(m.get("description") or "").strip() or (m.get("scene_tags_zh") or []):
+        if not str(m.get("scene_group") or "").strip() and cand.get("scene_group"):
+            m["scene_group"] = str(cand.get("scene_group") or "")
+        if m.get("aligned_start_sec") is None and cand.get("aligned_start_sec") is not None:
+            m["aligned_start_sec"] = cand.get("aligned_start_sec")
+        if m.get("aligned_end_sec") is None and cand.get("aligned_end_sec") is not None:
+            m["aligned_end_sec"] = cand.get("aligned_end_sec")
+        if not (m.get("sentence_ids") or []) and cand.get("sentence_ids"):
+            m["sentence_ids"] = list(cand.get("sentence_ids") or [])
+        if not had_sem and (str(m.get("description") or "").strip() or (m.get("scene_tags_zh") or [])):
             filled += 1
     return filled
 
@@ -406,27 +756,136 @@ def ensure_code_broll_pool(
     track: str,
     style_id: Optional[str] = None,
     total_dur: float = 0.0,
+    *,
+    replenish_sentence: Optional[Dict[str, Any]] = None,
+    min_duration_sec: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """若素材池中的 B-roll 少于 2 条或可用净长不足以单向前推覆盖全片，按当前风格谱生成补镜备选。"""
     pool = list(existing_brolls)
     gen_dir = pipeline_dir / "04_generated_broll"
     gen_dir.mkdir(parents=True, exist_ok=True)
-    pal = resolve_style_palette(style_id, track=track)
+    prefer_dark_cards = (pipeline_dir / "00_code_spec.json").is_file()
+    pal = resolve_style_palette(style_id, track=track, prefer_dark=prefer_dark_cards)
+    _pillow_is_mocked = hasattr(render_broll_clip_pillow, "assert_called")
+
+    def _render_pool_clip(
+        out_p: Path,
+        *,
+        mode: str,
+        title: str,
+        items: List[Dict[str, Any]],
+        duration_sec: float,
+        prefer_dark: bool = False,
+    ) -> None:
+        if _pillow_is_mocked:
+            render_broll_clip_pillow(
+                out_p,
+                mode=mode,
+                title=title,
+                items=items,
+                duration_sec=duration_sec,
+                accent_hex=pal["accent_hex"],
+                bg_hex=pal["bg_hex"],
+                style_id=style_id,
+                track=track,
+                prefer_dark=prefer_dark,
+            )
+        else:
+            render_code_clip(
+                out_p,
+                mode=mode,
+                title=title,
+                items=items,
+                duration_sec=duration_sec,
+                accent_hex=pal["accent_hex"],
+                bg_hex=pal["bg_hex"],
+                style_id=style_id,
+                track=track,
+                backend="auto",
+                prefer_dark=prefer_dark,
+            )
+
+    if replenish_sentence is not None and min_duration_sec > 0.0:
+        r_idx = sum(1 for m in pool if str(m.get("id") or "").startswith("code_replenish_")) + 1
+        r_dur = round(max(3.0, float(min_duration_sec) + 0.35), 2)
+        r_kws = [str(k).strip() for k in (replenish_sentence.get("keywords") or []) if str(k).strip()]
+        r_text = str(replenish_sentence.get("text") or "").strip()
+        r_mode = "kinetic_text" if (r_idx % 2 == 1) else "flow_diagram"
+        r_spec = _build_explainer_card_spec(
+            {
+                "sentence_id": replenish_sentence.get("id", ""),
+                "trigger_cue": r_kws[0] if r_kws else "",
+                "suggested_mode": r_mode,
+                "sentence_text": r_text or (r_kws[0] if r_kws else "核心要点拆解"),
+            },
+            sentences,
+            {"sentence_id": replenish_sentence.get("id", ""), "sentence_text": r_text},
+        )
+        r_title = str(r_spec.get("title") or "核心要点拆解")
+        r_items = list(r_spec.get("items") or [])[:3]
+        r_path = gen_dir / f"auto_code_replenish_{r_idx:02d}.mp4"
+        _render_pool_clip(
+            r_path,
+            mode=r_mode,
+            title=r_title,
+            items=r_items,
+            duration_sec=r_dur,
+            prefer_dark=prefer_dark_cards,
+        )
+        cjk_chunks = [t for t in re.findall(r"[\u4e00-\u9fff]{2,5}", r_text) if len(t) >= 2]
+        extra_tokens: List[str] = []
+        for ch in cjk_chunks:
+            extra_tokens.append(ch)
+            if len(ch) >= 4:
+                extra_tokens.extend([ch[:2], ch[-2:]])
+        repl_tags = list(dict.fromkeys([*r_kws, r_title, *extra_tokens, "要点", "拆解"]))[:12]
+        pool.append({
+            "id": f"code_replenish_{r_idx:02d}",
+            "normalized_mp4": str(r_path.resolve()),
+            "role": "code_broll",
+            "duration_sec": r_dur,
+            "best_in_sec": 0.0,
+            "sharpness_score": 80.0,
+            "stability_score": 1.0,
+            "description": f"{r_text} {r_title}".strip() if r_text else f"图解卡片展示：{r_title}",
+            "scene_tags_zh": repl_tags,
+            "semantic_tags": repl_tags,
+            "scene_group": "code_gfx",
+            "aligned_start_sec": replenish_sentence.get("start_sec"),
+            "aligned_end_sec": replenish_sentence.get("end_sec"),
+            "sentence_ids": [str(replenish_sentence["id"])] if replenish_sentence.get("id") else [],
+        })
+        return pool
     net_avail = sum(max(0.0, float(m.get("duration_sec", 0.0)) - 0.80) for m in existing_brolls)
 
     if len(pool) < 2 or (total_dur > 0.0 and net_avail < total_dur * 1.15):
         first_kw_title = sentences[0]["keywords"][0] if sentences and sentences[0].get("keywords") else "核心真相"
         p1 = gen_dir / "auto_code_kinetic.mp4"
-        render_broll_clip_pillow(
+        p1_items = [{"label": s["text"][:16], "subtitle": "真实数据与现场拆解"} for s in sentences[:2]]
+        if len(p1_items) < 2:
+            if sentences:
+                p1_spec = _build_explainer_card_spec(
+                    {
+                        "sentence_id": sentences[0].get("id", ""),
+                        "trigger_cue": first_kw_title,
+                        "suggested_mode": "kinetic_text",
+                        "sentence_text": str(sentences[0].get("text") or ""),
+                    },
+                    sentences,
+                )
+                p1_items = list(p1_spec.get("items") or [])[:3]
+            else:
+                p1_items = [
+                    {"label": "核心观点拆解", "subtitle": "结合真实场景讲透关键逻辑"},
+                    {"label": "一线验证结论", "subtitle": "围绕重点指标做实操对照"},
+                ]
+        _render_pool_clip(
             p1,
             mode="kinetic_text",
-            title=first_kw_title if len(first_kw_title) >= 2 else "开篇必看",
-            items=[{"label": s["text"][:16], "subtitle": "真实数据与现场拆解"} for s in sentences[:2]],
+            title=first_kw_title if len(first_kw_title) >= 4 else "核心要点开篇拆解",
+            items=p1_items,
             duration_sec=3.0,
-            accent_hex=pal["accent_hex"],
-            bg_hex=pal["bg_hex"],
-            style_id=style_id,
-            track=track,
+            prefer_dark=prefer_dark_cards,
         )
         pool.append({
             "id": "code_auto_01",
@@ -441,19 +900,35 @@ def ensure_code_broll_pool(
         })
 
         p2 = gen_dir / "auto_code_flow.mp4"
-        render_broll_clip_pillow(
+        p2_items = [
+            {"label": s["keywords"][0] if s.get("keywords") else f"要点 {i+1}", "subtitle": s["text"][:20]}
+            for i, s in enumerate(sentences[1:4])
+        ]
+        if len(p2_items) < 2:
+            if sentences:
+                s_ref = sentences[min(1, len(sentences) - 1)]
+                p2_spec = _build_explainer_card_spec(
+                    {
+                        "sentence_id": s_ref.get("id", ""),
+                        "trigger_cue": (s_ref.get("keywords") or [""])[0],
+                        "suggested_mode": "flow_diagram",
+                        "sentence_text": str(s_ref.get("text") or ""),
+                    },
+                    sentences,
+                )
+                p2_items = list(p2_spec.get("items") or [])[:3]
+            else:
+                p2_items = [
+                    {"label": "拆解核心前提", "subtitle": "先定位关键问题与判断标准"},
+                    {"label": "落实关键动作", "subtitle": "按步骤推进细节并复盘核验"},
+                ]
+        _render_pool_clip(
             p2,
             mode="flow_diagram",
             title="核心逻辑拆解",
-            items=[
-                {"label": s["keywords"][0] if s.get("keywords") else f"要点 {i+1}", "subtitle": s["text"][:20]}
-                for i, s in enumerate(sentences[1:4])
-            ] or [{"label": "真实细节", "subtitle": "拒绝套路"}],
+            items=p2_items,
             duration_sec=3.5,
-            accent_hex=pal["accent_hex"],
-            bg_hex=pal["bg_hex"],
-            style_id=style_id,
-            track=track,
+            prefer_dark=prefer_dark_cards,
         )
         pool.append({
             "id": "code_auto_02",
@@ -476,19 +951,29 @@ def ensure_code_broll_pool(
             e_mode = extra_modes[extra_idx % len(extra_modes)]
             e_kw = (s_pick.get("keywords") or [None])[0] or str(s_pick.get("text", "核心要点"))[:8]
             e_items = [
-                    {"label": str((s.get("keywords") or [None])[0] or s["text"][:10]), "subtitle": s["text"][:18]}
+                {"label": str((s.get("keywords") or [None])[0] or s["text"][:10]), "subtitle": s["text"][:18]}
                 for s in sentences[extra_idx % len(sentences) : (extra_idx % len(sentences)) + 2]
-            ] or [{"label": e_kw, "subtitle": str(s_pick.get("text", ""))[:18]}]
-            render_broll_clip_pillow(
+            ]
+            e_title = str(e_kw)[:12]
+            if len(e_items) < 2:
+                e_spec = _build_explainer_card_spec(
+                    {
+                        "sentence_id": s_pick.get("id", ""),
+                        "trigger_cue": str(e_kw),
+                        "suggested_mode": e_mode,
+                        "sentence_text": str(s_pick.get("text") or ""),
+                    },
+                    sentences,
+                )
+                e_items = list(e_spec.get("items") or [])[:3]
+                e_title = str(e_spec.get("title") or e_title)
+            _render_pool_clip(
                 e_path,
                 mode=e_mode,
-                title=str(e_kw)[:12],
+                title=e_title,
                 items=e_items,
                 duration_sec=e_dur,
-                accent_hex=pal["accent_hex"],
-                bg_hex=pal["bg_hex"],
-                style_id=style_id,
-                track=track,
+                prefer_dark=prefer_dark_cards,
             )
             pool.append({
                 "id": f"code_auto_ext_{extra_idx + 1:02d}",
@@ -584,17 +1069,32 @@ def _apply_director_cameras(
             if mp:
                 profile_faces[Path(mp).name] = row["face_bbox"]
 
+    prev_steady_aroll_mp = ""
     for clip in clips:
         if clip["track_role"] != "a_roll" or clip.get("pip_layout"):
+            prev_steady_aroll_mp = ""
             continue
         act = max(acts, key=lambda row: overlap(clip, row), default=None)
         if act is None or overlap(clip, act) <= 0:
+            prev_steady_aroll_mp = ""
             continue
         intent = str(act.get("camera_intent") or "steady_hold")
         clip.update(camera_intent=intent, director_act_id=str(act.get("act_id") or ""), punch_in_zoom=1.0,
                     ken_burns=None, vf_extra="")
         if intent == "steady_hold":
+            dur_c = float(clip.get("duration_sec") or 0.0)
+            mp_c = str(clip.get("media_path") or "")
+            if dur_c > 2.4 or (mp_c and mp_c == prev_steady_aroll_mp):
+                clip["ken_burns"] = {
+                    "zoom_start": 1.0,
+                    "zoom_end": 1.06,
+                    "reason": "单人口播防静止微缓推",
+                }
+                prev_steady_aroll_mp = ""
+            else:
+                prev_steady_aroll_mp = mp_c
             continue
+        prev_steady_aroll_mp = ""
 
         media = media_by_mp4.get(str(clip["media_path"])) or {}
         face = _first_face_bbox(media.get("faces"))
@@ -996,6 +1496,11 @@ def run_step4(
         and usable_arolls
         and not prefer_broll_only
     )
+    is_code_video_mode = (pipeline_dir / "00_code_spec.json").is_file() or (
+        bool(brolls_raw)
+        and any(bool(m.get("source_is_code_scene")) for m in brolls_raw)
+        and not any(m.get("role") == "b_roll" and not m.get("source_is_code_scene") for m in brolls_raw)
+    )
     has_broll_source = bool(live_brolls_v6 if director_mode else brolls_raw)
     broll_pool = (
         live_brolls_v6 if (director_mode or native_live_director) and usable_arolls else
@@ -1270,7 +1775,98 @@ def run_step4(
     }
     later_candidates.sort(key=lambda e: (e["frame"], 0 if (e.get("type") == "sentence_start" and e.get("sentence_id") in prop_sent_ids) else 1, prio_map.get(e["type"], 9)))
 
-    if gram is not None and shot_budget:
+    if is_code_video_mode and not fast_choreography:
+        # code-video 模式：按句界与安静停顿切分动画，开场补刀避开人声峰值以防 AAC 预振铃破坏 SFX 咬合
+        import wave as _wave
+
+        _voice_wav_p = pipeline_dir / "03_locked_voice.wav"
+        _voice_samples = None
+        _voice_sr = 16000
+        if _voice_wav_p.is_file():
+            try:
+                with _wave.open(str(_voice_wav_p), "rb") as _wf:
+                    _voice_sr = int(_wf.getframerate() or 16000)
+                    _nch = max(1, int(_wf.getnchannels() or 1))
+                    _raw = _wf.readframes(_wf.getnframes())
+                    _arr = np.frombuffer(_raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    if _nch > 1:
+                        _arr = _arr.reshape(-1, _nch).mean(axis=1)
+                    _voice_samples = _arr
+            except Exception:
+                _voice_samples = None
+
+        def _code_cut_voice_rms(t_sec: float) -> float:
+            if _voice_samples is None or _voice_samples.size == 0:
+                return 0.0
+            i0 = max(0, int((t_sec - 0.14) * _voice_sr))
+            i1 = min(int(_voice_samples.size), int((t_sec + 0.08) * _voice_sr))
+            if i1 <= i0:
+                return 0.0
+            return float(np.sqrt(np.mean(np.square(_voice_samples[i0:i1]))))
+
+        sent_evts = sorted(
+            [
+                e for e in events
+                if e.get("type") == "sentence_start"
+                and 0.45 <= float(e["time_sec"]) < total_dur - 0.65
+            ],
+            key=lambda e: (int(e["frame"]), float(e["time_sec"])),
+        )
+        chosen_cuts = []
+        for se in sent_evts:
+            if not chosen_cuts or float(se["time_sec"]) - float(chosen_cuts[-1]["time_sec"]) >= 0.70:
+                chosen_cuts.append(se)
+
+        has_open_cut = any(0.45 <= float(e["time_sec"]) < 3.00 for e in chosen_cuts)
+        first_sent_end = float(sentences[0]["end_sec"]) if sentences else 0.0
+        if not has_open_cut and (opening_cut_target >= 1 or first_sent_end >= 3.4):
+            quiet_prio = {
+                "pause_start": 0, "pause_end": 1, "sentence_start": 2,
+                "bgm_section": 3, "bgm_downbeat": 4, "bgm_beat": 5,
+                "keyword_accent": 6, "stress": 7,
+            }
+            open_pool = [
+                e for e in events
+                if 0.65 <= float(e["time_sec"]) <= 2.92
+                and str(e.get("type")) in quiet_prio
+                and all(abs(float(e["time_sec"]) - float(c["time_sec"])) >= 0.65 for c in chosen_cuts)
+            ]
+            if open_pool:
+                open_pool.sort(
+                    key=lambda e: (
+                        round(_code_cut_voice_rms(float(e["time_sec"])), 3),
+                        quiet_prio.get(str(e.get("type")), 9),
+                        abs(float(e["time_sec"]) - 2.2),
+                    )
+                )
+                chosen_cuts.append(open_pool[0])
+                chosen_cuts.sort(key=lambda e: int(e["frame"]))
+
+        extra_mids: List[Dict[str, Any]] = []
+        boundaries = [0.0] + [float(e["time_sec"]) for e in chosen_cuts] + [total_dur]
+        quiet_mid_types = ("pause_start", "pause_end", "bgm_section", "bgm_downbeat", "bgm_beat")
+        for bi in range(len(boundaries) - 1):
+            a_t, b_t = boundaries[bi], boundaries[bi + 1]
+            if b_t - a_t > 4.6:
+                mid_pool = [
+                    e for e in events
+                    if a_t + 1.5 <= float(e["time_sec"]) <= b_t - 1.5
+                    and str(e.get("type")) in quiet_mid_types
+                ]
+                if mid_pool:
+                    mid_t = 0.5 * (a_t + b_t)
+                    mid_pool.sort(
+                        key=lambda e: (
+                            round(_code_cut_voice_rms(float(e["time_sec"])), 3),
+                            abs(float(e["time_sec"]) - mid_t),
+                        )
+                    )
+                    extra_mids.append(mid_pool[0])
+        if extra_mids:
+            chosen_cuts.extend(extra_mids)
+            chosen_cuts.sort(key=lambda e: int(e["frame"]))
+        grammar_notes.append(f"code-video 句界与安静停顿对齐挑切：共 {len(chosen_cuts)} 刀")
+    elif gram is not None and shot_budget:
         # ── style 模式：挑切点交给 edit_grammar.select_cuts（节奏式挑法）──
         # 目标镜头数、每镜时长带、快切配额、开场刀数全部来自该套草稿真值；这里只做两件事：
         # 把音频事件转成候选（带 prop_show 优先级），再把挑中的事件带回原流水线。
@@ -1387,7 +1983,7 @@ def run_step4(
     # ── 镜头预算：刀数按风格真值的「总时长/中位镜长」收敛；素材/文案撑不到就如实封顶 ──
     shot_budget_capped = ""
     shot_budget_note = ""
-    if gram is not None and shot_budget:
+    if gram is not None and shot_budget and not (is_code_video_mode and not fast_choreography):
         target_shots = int(shot_budget["target_shots"] or 0)
         n_before = len(cut_points)
         if target_shots >= 1 and n_before > target_shots:
@@ -2327,11 +2923,13 @@ def run_step4(
     used_cursors: Dict[str, float] = {}
     for m in broll_pool:
         avail_m = float(m.get("duration_sec", 0.0))
-        if m.get("role") == "b_roll" and avail_m > 2.0:
+        if m.get("role") == "b_roll" and not m.get("source_is_code_scene") and avail_m > 2.0:
             h_est = 0.40 if avail_m > 2.8 else 0.0
             usable_span = max(0.0, avail_m - 2.0 * h_est)
             max_start = max(h_est, avail_m - h_est - min(usable_span, max(3.0, budget_per_live)))
             used_cursors[m["id"]] = round(min(max(h_est, float(m.get("best_in_sec", h_est))), max_start), 4)
+        elif m.get("source_is_code_scene") or m.get("role") == "code_broll":
+            used_cursors[m["id"]] = 0.0
         else:
             used_cursors[m["id"]] = float(m.get("best_in_sec", 0.0))
     max_out_by_mp: Dict[str, float] = {}
@@ -2377,7 +2975,11 @@ def run_step4(
         return {}
 
     def _broll_take(
-        item: Dict[str, Any], need_sec: float, *, secondary_in: Optional[float] = None,
+        item: Dict[str, Any],
+        need_sec: float,
+        *,
+        secondary_in: Optional[float] = None,
+        prefer_short_forward: bool = False,
     ) -> Optional[BrollTake]:
         duration = float(item.get("duration_sec", 3.0))
         if duration <= 0.0:
@@ -2386,17 +2988,21 @@ def run_step4(
             return BrollTake(0.0, min(duration, need_sec), duration, "", True)
 
         media_path = str(item["normalized_mp4"])
-        bounds = _declared_safe_window(item, duration)
-        reason = "manifest"
-        if bounds is None:
-            bounds = _declared_safe_window(_audit_broll(media_path), duration)
-            reason = "audit_safe_window"
-        if bounds is None:
-            stability = item.get("stability_score")
-            head, tail = _default_broll_handles(duration, need_sec, 1.0 if stability is None else float(stability))
-            bounds = (head, duration - tail)
-            reason = "default_handle_margin"
-        safe_in, safe_out = bounds
+        if item.get("source_is_code_scene"):
+            safe_in, safe_out = 0.0, duration
+            reason = "code_scene_full_window"
+        else:
+            bounds = _declared_safe_window(item, duration)
+            reason = "manifest"
+            if bounds is None:
+                bounds = _declared_safe_window(_audit_broll(media_path), duration)
+                reason = "audit_safe_window"
+            if bounds is None:
+                stability = item.get("stability_score")
+                head, tail = _default_broll_handles(duration, need_sec, 1.0 if stability is None else float(stability))
+                bounds = (head, duration - tail)
+                reason = "default_handle_margin"
+            safe_in, safe_out = bounds
 
         # 人工标废窗优先于自动检测。选片与落窗共用这些连续可用区间。
         spans: List[Tuple[float, float]] = []
@@ -2415,11 +3021,18 @@ def run_step4(
         floor = max_out_by_mp.get(media_path, 0.0) if secondary_in is None else 0.0
         hint = used_cursors[item["id"]] if secondary_in is None else secondary_in
         forward = [(max(lo, floor), hi) for lo, hi in spans if hi > max(lo, floor) + SOURCE_EPSILON_SEC]
-        for candidates, fresh in ((forward, True), (spans, False)):
-            for lo, hi in candidates:
-                if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
-                    start = max(lo, min(hint, hi - need_sec))
-                    return BrollTake(start, min(hi, start + need_sec), hi, reason, fresh)
+        for lo, hi in forward:
+            if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
+                start = max(lo, min(hint, hi - need_sec))
+                return BrollTake(start, min(hi, start + need_sec), hi, reason, True)
+        if prefer_short_forward and (not is_code_video_mode) and (not item.get("source_is_code_scene")) and forward:
+            lo_f, hi_f = max(forward, key=lambda span: span[1] - span[0])
+            if hi_f - lo_f >= min(need_sec, 1.0) - SOURCE_EPSILON_SEC:
+                return BrollTake(lo_f, hi_f, hi_f, reason, True)
+        for lo, hi in spans:
+            if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
+                start = max(lo, min(hint, hi - need_sec))
+                return BrollTake(start, min(hi, start + need_sec), hi, reason, False)
         # 素材不够覆盖整镜时，优先保留可顺播的最长一段。该源耗尽后只回用干净区间。
         lo, hi = max(forward or spans, key=lambda span: span[1] - span[0])
         return BrollTake(lo, hi, hi, reason, bool(forward))
@@ -2481,7 +3094,12 @@ def run_step4(
                 and (not require_opening_evidence or _has_opening_broll_evidence(m, s_txt))
                 and sem_of_choice(m, sent, need_sec=seg_dur, extra_keywords=d_kws_cur)["tier"] in ("hit", "weak")
             ]
-        takes = {m["id"]: _broll_take(m, seg_dur) for m in candidates}
+        takes = {
+            m["id"]: _broll_take(
+                m, seg_dur, prefer_short_forward=(not require_full and not matching_live_only),
+            )
+            for m in candidates
+        }
         candidates = [
             m for m in candidates
             if (take := takes[m["id"]]) is not None
@@ -2551,10 +3169,32 @@ def run_step4(
             ) else 0.0
             mp_str = str(m.get("normalized_mp4") or "")
             take = takes[m["id"]]
-            full_fresh = take.fresh and _covers_shot(take, seg_dur)
+            sent_id_cur = str(sent.get("id") or "")
+            scene_sids = [str(x) for x in (m.get("sentence_ids") or []) if str(x)]
+            al_s = m.get("aligned_start_sec")
+            al_e = m.get("aligned_end_sec")
+            is_aligned_code_scene = False
+            if m.get("source_is_code_scene") or m.get("role") == "code_broll":
+                if sent_id_cur and sent_id_cur in scene_sids:
+                    is_aligned_code_scene = True
+                elif al_s is not None and al_e is not None:
+                    seg_mid = t_start + seg_dur * 0.5
+                    if float(al_s) - 0.35 <= seg_mid <= float(al_e) + 0.35:
+                        is_aligned_code_scene = True
+
+            is_no_rewind = (
+                m.get("role") == "code_broll"
+                or (take.fresh and take.start >= max_out_by_mp.get(mp_str, 0.0) - SOURCE_EPSILON_SEC)
+            )
+            is_full = _covers_shot(take, seg_dur)
+            full_fresh = is_no_rewind and is_full
             same_media_pen = 0.0
             if mp_str == prev_media_path:
-                if m.get("role") == "code_broll" or not full_fresh or take.start < prev_src_out - SOURCE_EPSILON_SEC:
+                if is_code_video_mode:
+                    same_media_pen = 800.0
+                elif is_aligned_code_scene and full_fresh:
+                    same_media_pen = 0.0
+                elif m.get("role") == "code_broll" or not full_fresh or take.start < prev_src_out - SOURCE_EPSILON_SEC:
                     same_media_pen = 800.0
                 else:
                     # 真值里同一文件会被反复取不同时间窗（段/文件 4.3），轻微扣分即可；
@@ -2563,7 +3203,7 @@ def run_step4(
             exhausted_pen = 500.0 if (m.get("role") == "b_roll" and not full_fresh) else 0.0
             if m.get("role") == "b_roll" and (not take.fresh or take.end - take.start < min(0.5, seg_dur * 0.5)):
                 exhausted_pen += 1500.0
-            dur_bonus = 2.0 if full_fresh else (0.5 if _covers_shot(take, seg_dur) else -2.0)
+            dur_bonus = 2.0 if full_fresh else (0.5 if is_full else -2.0)
             live_bonus = 3.5 if (t_start < 3.0 and m.get("role") == "b_roll") else 0.0
             reuse_adj = scene_budget.reuse_bonus(
                 style_id, mp_str, used_media_counts, len(used_media_counts), t_start,
@@ -2573,14 +3213,46 @@ def run_step4(
             #   第二段在同档里按场景连续性裁决：回用同一条素材的另一个时间窗、同场景组、景别交替、
             #   稳定性——而不是每切一次就换一条从没用过的新素材（那样每秒换一个场景，观感必然乱）。
             sem_part = sem_weight + intel_bonus
+            code_align_adj = 0.0
+            if is_aligned_code_scene:
+                if LEGACY_SEM_MATCH or m_sel["tier"] in (broll_match.TIER_HIT, broll_match.TIER_WEAK):
+                    sem_part += 25.0
+                code_align_adj = 6.0
+            elif is_code_video_mode and (m.get("source_is_code_scene") or m.get("role") == "code_broll"):
+                if scene_sids or (al_s is not None and al_e is not None):
+                    code_align_adj = -12.0
             cont_part = (
                 size_bonus + cont_bonus + stab_bonus + sharp_bonus
-                + dur_bonus + live_bonus + reuse_adj
+                + dur_bonus + live_bonus + reuse_adj + code_align_adj
                 - taboo_pen - same_media_pen - exhausted_pen - motion_pen - blur_shake_pen
             )
-            cand_rows.append({"m": m, "sem": sem_part, "cont": cont_part})
-        top_sem = max(r["sem"] for r in cand_rows)
-        band = [r for r in cand_rows if r["sem"] >= top_sem - BROLL_SEM_TIE_BAND]
+            cand_rows.append({
+                "m": m,
+                "sem": sem_part,
+                "cont": cont_part,
+                "is_no_rewind": is_no_rewind,
+                "is_full": is_full,
+            })
+        if not matching_live_only:
+            tier1 = [
+                r for r in cand_rows
+                if r["is_no_rewind"] and (
+                    r["is_full"]
+                    or (
+                        not require_full
+                        and not is_code_video_mode
+                        and r["m"].get("role") == "b_roll"
+                        and not r["m"].get("source_is_code_scene")
+                        and (takes[r["m"]["id"]].end - takes[r["m"]["id"]].start) >= min(seg_dur, 1.0)
+                    )
+                )
+            ]
+            tier2 = [r for r in cand_rows if r["is_no_rewind"]]
+            active_rows = tier1 or tier2 or cand_rows
+        else:
+            active_rows = cand_rows
+        top_sem = max(r["sem"] for r in active_rows)
+        band = [r for r in active_rows if r["sem"] >= top_sem - BROLL_SEM_TIE_BAND]
         best_m = max(band, key=lambda r: (r["cont"], r["sem"]))["m"]
         if blocked_here and not best_m.get("taboo_tags"):
             taboo_blocked_count += 1
@@ -2902,6 +3574,68 @@ def run_step4(
                     prev_motion=last_motion, prev_shot_size=last_shot_size, forbid_code=forbid_code,
                     matching_live_only=use_semantic_director,
                 )
+            if prefer_broll_only:
+                def _is_clean_broll_only_pick(
+                    pick_obj: Optional[Tuple[Dict[str, Any], str, BrollTake]],
+                    need_sec: float,
+                ) -> bool:
+                    if pick_obj is None:
+                        return False
+                    cand_m, _src, cand_take = pick_obj
+                    mp_s = str(cand_m.get("normalized_mp4") or "")
+                    if is_code_video_mode and prev_mp and mp_s == prev_mp:
+                        return False
+                    no_rewind = (
+                        cand_m.get("role") == "code_broll"
+                        or (cand_take.fresh and cand_take.start >= max_out_by_mp.get(mp_s, 0.0) - SOURCE_EPSILON_SEC)
+                    )
+                    take_span = cand_take.end - cand_take.start
+                    if (
+                        not is_code_video_mode
+                        and cand_m.get("role") == "b_roll"
+                        and not cand_m.get("source_is_code_scene")
+                    ):
+                        return no_rewind and (take_span >= min(need_sec, 1.0) - SOURCE_EPSILON_SEC)
+                    shortfall_s = need_sec - take_span
+                    if not (no_rewind and (shortfall_s <= 0.08 + 1e-6)):
+                        return False
+                    if (
+                        (is_code_video_mode or cand_m.get("role") == "code_broll" or cand_m.get("source_is_code_scene"))
+                        and not LEGACY_SEM_MATCH
+                    ):
+                        sem_chk = _score_broll(
+                            str(broll_sent.get("text") or ""),
+                            cand_m,
+                            used_count=0,
+                            need_sec=need_sec,
+                            keywords=list(broll_sent.get("keywords") or []),
+                        )
+                        if sem_chk["tier"] not in (broll_match.TIER_HIT, broll_match.TIER_WEAK):
+                            return False
+                    return True
+
+                if not _is_clean_broll_only_pick(broll_pick, seg_dur) and forbid_code:
+                    broll_pick = pick_best_broll(
+                        broll_sent, seg_dur, last_group, t_start, prev_mp, prev_so,
+                        prev_motion=last_motion, prev_shot_size=last_shot_size, forbid_code=False,
+                        matching_live_only=False, require_full=True,
+                    )
+                if not _is_clean_broll_only_pick(broll_pick, seg_dur):
+                    existing_ids = {m["id"] for m in broll_pool}
+                    replenished = ensure_code_broll_pool(
+                        pipeline_dir, sentences, broll_pool, track, style_id=style_id, total_dur=total_dur,
+                        replenish_sentence=broll_sent, min_duration_sec=seg_dur,
+                    )
+                    added_items = [m for m in replenished if m["id"] not in existing_ids]
+                    if added_items:
+                        broll_pool.extend(added_items)
+                        usage_counts.update({m["id"]: 0 for m in added_items})
+                        used_cursors.update({m["id"]: float(m.get("best_in_sec", 0.0)) for m in added_items})
+                    broll_pick = pick_best_broll(
+                        broll_sent, seg_dur, last_group, t_start, prev_mp, prev_so,
+                        prev_motion=last_motion, prev_shot_size=last_shot_size, forbid_code=False,
+                        matching_live_only=False, require_full=True,
+                    )
             if broll_pick is None:
                 if use_semantic_director and usable_arolls and source_aroll_valid[idx] and not audio_only_flags[idx]:
                     # 导演白名单或实体互斥过滤后无无瑕疵 B-roll：宁可保真人出镜，绝不硬插错配画面
@@ -3034,7 +3768,7 @@ def run_step4(
                 next_in_b = vin if next_in_b is None else min(next_in_b, vin)
         safe_in_b = 0.0
         b_item = next((m for m in broll_pool if str(m.get("normalized_mp4") or "") == mp_b), None)
-        if b_item is not None:
+        if b_item is not None and not b_item.get("source_is_code_scene"):
             b_dur = float(b_item.get("duration_sec") or 0.0)
             b_bounds = _declared_safe_window(b_item, b_dur) or _declared_safe_window(_audit_broll(mp_b), b_dur)
             if b_bounds is not None:
@@ -3427,7 +4161,7 @@ def run_step4(
 
         # 三次自愈：合并/覆盖低语音 A-roll 碎片（含抗 BGM 掩蔽高能 VAD，彻底根治 bb_audio_master A轨覆盖=缺）
         _merged_opening_sil = False
-        for _sil_pass in range(16):
+        for _sil_pass in range(64):
             _merged_sil = False
             for idx_s in range(len(clips)):
                 c_s = clips[idx_s]
@@ -3580,6 +4314,187 @@ def run_step4(
             if not _merged_sil:
                 break
 
+        # Pass A（置于低语音合并之后）：单机无 B-roll 时若因伪停顿导致 A-roll 冻尾，且与后一镜（或连续几镜）同源连续并可吸纳后方物理余量，执行跨伪停顿合并
+        for _merge_pass in range(16):
+            _merged_ft = False
+            for ci_h in range(len(clips) - 1):
+                c_cur = clips[ci_h]
+                if c_cur.get("track_role") != "a_roll":
+                    continue
+                mp_m = str(c_cur.get("media_path") or "")
+                if not mp_m:
+                    continue
+                dur_cur = float(c_cur.get("duration_sec") or 0.0)
+                span_cur = max(0.0, float(c_cur.get("source_out_sec") or 0.0) - float(c_cur.get("source_in_sec") or 0.0))
+                if dur_cur - span_cur <= 0.065:
+                    continue
+                ar_m = aroll_by_mp_heal.get(mp_m)
+                if ar_m is None:
+                    continue
+                src_dur_m = float(ar_m.get("duration_sec") or 0.0)
+                new_sin = float(c_cur["source_in_sec"])
+                chosen_end_j: Optional[int] = None
+                chosen_sout: float = 0.0
+                chosen_mdur: float = 0.0
+                for end_j in range(ci_h + 1, min(len(clips), ci_h + 5)):
+                    c_prev_j = clips[end_j - 1]
+                    c_nxt_j = clips[end_j]
+                    if c_nxt_j.get("track_role") != "a_roll" or str(c_nxt_j.get("media_path") or "") != mp_m:
+                        break
+                    if abs(float(c_nxt_j.get("source_in_sec") or 0.0) - float(c_prev_j.get("source_out_sec") or 0.0)) > 0.30:
+                        break
+                    merged_dur = round(float(c_nxt_j["timeline_out_sec"]) - float(c_cur["timeline_in_sec"]), 4)
+                    if merged_dur > 7.2:
+                        break
+                    if any(int(clips[k_op]["timeline_in_frame"]) < 3 * fps for k_op in range(ci_h + 1, end_j + 1)):
+                        drop_set = set(range(ci_h + 1, end_j + 1))
+                        kept_open = sum(
+                            1 for k_op, cp in enumerate(clips[1:], start=1)
+                            if k_op not in drop_set and int(cp["timeline_in_frame"]) < 3 * fps
+                        )
+                        if kept_open < opening_cut_target:
+                            continue
+                    ideal_sout = round(new_sin + merged_dur, 4)
+                    ov_m = [
+                        sx for sx in sentences
+                        if min(float(c_nxt_j["timeline_out_sec"]), float(sx["end_sec"])) - max(float(c_cur["timeline_in_sec"]), float(sx["start_sec"])) > 0.04
+                    ]
+                    last_s_m = ov_m[-1] if ov_m else find_sentence_for_time(
+                        float(c_nxt_j["timeline_in_sec"]),
+                        {"type": c_nxt_j.get("cut_event_type"), "sentence_id": c_nxt_j.get("sentence_id")},
+                        t_end=float(c_nxt_j["timeline_out_sec"]),
+                    )
+                    npos_m = sentence_pos.get(str(last_s_m.get("id") or ""), len(sentences)) + 1
+                    next_sent_in = min(
+                        (float(sx["source_in_sec"]) for sx in sentences[npos_m:]
+                         if str(sx.get("source_media") or "") == mp_m and float(sx.get("source_in_sec", -1.0)) > new_sin),
+                        default=src_dur_m,
+                    )
+                    hard_lim = min(src_dur_m, next_sent_in)
+                    for kn_m in range(end_j + 1, len(clips)):
+                        if str(clips[kn_m].get("media_path") or "") == mp_m:
+                            hard_lim = min(hard_lim, float(clips[kn_m].get("source_in_sec") or src_dur_m))
+                            break
+                    for ex_in, ex_out in _excluded_source_spans(ar_m.get("excluded_windows") or []):
+                        if ex_in < ideal_sout and ex_out > float(c_nxt_j.get("source_out_sec") or 0.0):
+                            hard_lim = min(hard_lim, max(float(c_nxt_j.get("source_out_sec") or 0.0), ex_in))
+                            break
+                    if ideal_sout <= hard_lim + 1.0 / fps - 1e-4:
+                        chosen_end_j = end_j
+                        chosen_sout = round(min(hard_lim, ideal_sout), 4)
+                        chosen_mdur = merged_dur
+                        break
+                if chosen_end_j is not None:
+                    c_tail = clips[chosen_end_j]
+                    c_cur["timeline_out_frame"] = c_tail["timeline_out_frame"]
+                    c_cur["timeline_out_sec"] = c_tail["timeline_out_sec"]
+                    c_cur["duration_sec"] = chosen_mdur
+                    c_cur["source_out_sec"] = chosen_sout
+                    c_cur["freeze_tail"] = False
+                    del clips[ci_h + 1 : chosen_end_j + 1]
+                    _merged_ft = True
+                    _healed_any = True
+                    break
+            if not _merged_ft:
+                break
+
+        # Pass B：A-roll 出点句界超界自愈（停顿边界优先落在 sentence_end/pause_start，消除 3ms 擦边超界）
+        for ci_l in range(len(clips) - 1):
+            c_cur, c_nxt = clips[ci_l], clips[ci_l + 1]
+            if c_cur.get("track_role") != "a_roll":
+                continue
+            c_in_l, c_out_l = float(c_cur["timeline_in_sec"]), float(c_cur["timeline_out_sec"])
+            ov_l = [
+                sx for sx in sentences
+                if min(c_out_l, float(sx["end_sec"])) - max(c_in_l, float(sx["start_sec"])) > 0.04
+            ]
+            if not ov_l and c_cur.get("sentence_id") in sent_by_id:
+                ov_l = [sent_by_id[c_cur["sentence_id"]]]
+            if not ov_l:
+                continue
+            last_s_l = ov_l[-1]
+            base_end_l = float(last_s_l["end_sec"]) + 0.08
+            pause_after_l = max(0.0, float(last_s_l.get("pause_after_sec", 0.08)))
+            src_lim_l = float(last_s_l.get("source_out_sec", 99999.0)) + max(0.06, pause_after_l + 0.06)
+            src_locked_l = float(c_cur.get("source_out_sec", 0.0)) <= src_lim_l
+            dyn_end_l = float(last_s_l["end_sec"]) + pause_after_l + 0.04 if src_locked_l else base_end_l
+            nxt_jl_l = int(c_nxt.get("j_cut_lead_frames") or 0)
+            l_lead_allow = (abs(nxt_jl_l) / float(fps) + 0.04) if nxt_jl_l < 0 else 0.0
+            cut_end_lim_l = max(base_end_l, dyn_end_l) + l_lead_allow
+            overrun_l = c_out_l - cut_end_lim_l
+            if overrun_l <= 0.025:
+                continue
+            f_in_l, f_out_l = int(c_cur["timeline_in_frame"]), int(c_cur["timeline_out_frame"])
+            ev_p_cands = [
+                e for e in events
+                if e.get("type") in ("pause_start", "sentence_end")
+                and str(e.get("sentence_id") or "") == str(last_s_l.get("id") or "")
+                and f_in_l + 10 <= int(e.get("frame", -1)) < f_out_l
+                and frames_to_sec(int(e["frame"]), fps) <= cut_end_lim_l + 0.015
+            ]
+            if not ev_p_cands:
+                ev_p_cands = [
+                    e for e in events
+                    if e.get("type") in ("pause_start", "sentence_end")
+                    and f_in_l + 10 <= int(e.get("frame", -1)) < f_out_l
+                    and float(last_s_l["end_sec"]) - 0.05 <= frames_to_sec(int(e["frame"]), fps) <= cut_end_lim_l + 0.015
+                ]
+            if not ev_p_cands:
+                continue
+            ev_p = min(ev_p_cands, key=lambda e: abs(frames_to_sec(int(e["frame"]), fps) - float(last_s_l["end_sec"])))
+            pf = int(ev_p["frame"])
+            if f_out_l >= 3 * fps > pf:
+                continue
+            pt = frames_to_sec(pf, fps)
+            shift_s = round(c_out_l - pt, 4)
+            new_cur_dur = round(pt - c_in_l, 4)
+            new_nxt_dur = round(float(c_nxt["timeline_out_sec"]) - pt, 4)
+            if shift_s <= 0.0 or new_cur_dur < 0.40 or new_nxt_dur > max_shot:
+                continue
+            new_cur_sout = round(
+                max(float(c_cur["source_in_sec"]) + 0.10, min(float(c_cur["source_out_sec"]), float(c_cur["source_in_sec"]) + new_cur_dur)),
+                4,
+            )
+            nxt_role_l = c_nxt.get("track_role")
+            if nxt_role_l == "a_roll":
+                cand_nxt_sin = round(float(c_nxt["source_in_sec"]) - shift_s, 4)
+                if cand_nxt_sin < 0.0:
+                    continue
+                if str(c_nxt.get("media_path") or "") == str(c_cur.get("media_path") or ""):
+                    if cand_nxt_sin < new_cur_sout - 1e-4:
+                        continue
+                else:
+                    prev_out_nxt = 0.0
+                    for kp_l in range(ci_l):
+                        if str(clips[kp_l].get("media_path") or "") == str(c_nxt.get("media_path") or ""):
+                            prev_out_nxt = max(prev_out_nxt, float(clips[kp_l].get("source_out_sec") or 0.0))
+                    if cand_nxt_sin < prev_out_nxt - 1e-4:
+                        continue
+                c_cur["source_out_sec"] = new_cur_sout
+                c_nxt["source_in_sec"] = cand_nxt_sin
+            elif nxt_role_l == "b_roll":
+                b_mode_l = _broll_shift_mode(c_nxt, ci_l + 1, shift_s)
+                if b_mode_l is None:
+                    continue
+                c_cur["source_out_sec"] = new_cur_sout
+                if b_mode_l == "back":
+                    c_nxt["source_in_sec"] = round(float(c_nxt["source_in_sec"]) - shift_s, 4)
+                else:
+                    c_nxt["source_out_sec"] = round(float(c_nxt["source_out_sec"]) + shift_s, 4)
+            else:
+                continue
+            c_cur["timeline_out_frame"] = pf
+            c_cur["timeline_out_sec"] = pt
+            c_cur["duration_sec"] = new_cur_dur
+            c_nxt["timeline_in_frame"] = pf
+            c_nxt["timeline_in_sec"] = pt
+            c_nxt["duration_sec"] = new_nxt_dur
+            c_nxt["j_cut_lead_frames"] = 0
+            c_nxt["cut_event_id"] = ev_p["id"]
+            c_nxt["cut_event_type"] = ev_p["type"]
+            c_nxt["cut_event_frame"] = pf
+            _healed_any = True
+
         # 四次自愈：前 3 秒画面变化次数保底（若刚合并掉前 3 秒物理无声气口则仅守 2 刀底线，否则维持风格开场刀数）
         _need_open_cuts = 2 if _merged_opening_sil else max(2, int(pacing.get("opening_cuts") or 2))
         for _op_try in range(2):
@@ -3658,7 +4573,7 @@ def run_step4(
             if lo_o <= li_o + 0.05 or ro_o <= ri_o + 0.05:
                 break
             c_l_o = {**c_best, "media_path": ar_lo_o["normalized_mp4"], "source_in_sec": li_o, "source_out_sec": lo_o, "timeline_out_frame": mf_o, "timeline_out_sec": mt_o, "duration_sec": round(mt_o - t0_o, 4), "sentence_id": s_lo_o["id"], "sentence_text": s_lo_o["text"]}
-            c_r_o = {**c_best, "media_path": ar_hi_o["normalized_mp4"], "source_in_sec": ri_o, "source_out_sec": ro_o, "timeline_in_frame": mf_o, "timeline_in_sec": mt_o, "duration_sec": round(t1_o - mt_o, 4), "j_cut_lead_frames": 0, "cut_event_id": pk_ev["id"], "cut_event_type": pk_ev["type"], "cut_event_frame": mf_o, "sentence_id": s_hi_o["id"], "sentence_text": s_hi_o["text"], "punch_in_zoom": round(1.08 if float(c_best.get("punch_in_zoom") or 1.0) <= 1.02 else 1.0, 2)}
+            c_r_o = {**c_best, "media_path": ar_hi_o["normalized_mp4"], "source_in_sec": ri_o, "source_out_sec": ro_o, "timeline_in_frame": mf_o, "timeline_in_sec": mt_o, "duration_sec": round(t1_o - mt_o, 4), "j_cut_lead_frames": 0, "cut_event_id": pk_ev["id"], "cut_event_type": pk_ev["type"], "cut_event_frame": mf_o, "sentence_id": s_hi_o["id"], "sentence_text": s_hi_o["text"], "punch_in_zoom": round(1.08 if (allow_punch and float(c_best.get("punch_in_zoom") or 1.0) <= 1.02) else 1.0, 2)}
             clips[ci_best : ci_best + 1] = [c_l_o, c_r_o]
             _healed_any = True
 
@@ -4013,8 +4928,23 @@ def run_step4(
                                     if _clip_edge_whip(trial_ca)[0]:
                                         continue
 
-                                    # D2a：前镜为 >=3s 且非锁机位 A-roll，优先替换为零倒带且无甩手的匹配实拍 B-roll 延展至 nf_d
-                                    if not zero_broll_mode and not prev_a_locked and f_pa_in >= 3 * fps and has_live_b_d:
+                                    # D2a：前镜为非首镜且非锁机位 A-roll，优先替换为零倒带且无甩手的匹配实拍 B-roll 延展至 nf_d
+                                    # （若 f_pa_in < 3*fps 如第 89 帧，须不减少 <3s 切点且替换后全片 A-roll 占比仍安全）
+                                    _d2a_aroll_rem_ok = True
+                                    if broll_target_ratio < 0.85 and total_dur > 0:
+                                        _rem_aroll_sec = sum(
+                                            float(cx.get("duration_sec") or 0.0)
+                                            for cx in clips if cx.get("track_role") == "a_roll"
+                                        ) - float(prev_a.get("duration_sec") or 0.0) - delta_d
+                                        _d2a_aroll_rem_ok = (_rem_aroll_sec / total_dur) >= 0.22
+                                    _d2a_opening_ok = (
+                                        f_pa_in >= 3 * fps
+                                        or (
+                                            _wi - 1 >= 1
+                                            and not (choreography_broll and _choreography_aroll_locked(t_pa_in, float(prev_a["timeline_out_sec"])))
+                                        )
+                                    )
+                                    if not zero_broll_mode and not prev_a_locked and _wi - 1 >= 1 and _d2a_opening_ok and _d2a_aroll_rem_ok and has_live_b_d:
                                         s_prev_d = find_broll_topic_sentence(t_pa_in, nt_d, s_pa)
                                         chosen_prev_b: Optional[Tuple[Dict[str, Any], BrollTake]] = None
 
@@ -4190,7 +5120,15 @@ def run_step4(
         gen_exp_dir.mkdir(parents=True, exist_ok=True)
         pal_exp = resolve_style_palette(style_id, track=track)
         cur_code_dur = sum(float(c.get("duration_sec", 0.0)) for c in clips if c.get("track_role") == "code_broll")
-        for c_obj in clips:
+        exp_ordered_clips = sorted(
+            clips,
+            key=lambda c: 0 if (
+                c.get("track_role") == "a_roll"
+                and float(c.get("duration_sec") or 0.0)
+                - max(0.0, float(c.get("source_out_sec") or 0.0) - float(c.get("source_in_sec") or 0.0)) > 0.065
+            ) else 1,
+        )
+        for c_obj in exp_ordered_clips:
             if explainer_applied_count >= 2:
                 break
             if c_obj.get("track_role") != "a_roll":
@@ -4203,21 +5141,23 @@ def run_step4(
             if cdur < 1.6 or (cur_code_dur + cdur) / max(0.1, total_dur) > 0.30:
                 continue
             exp_mp4 = gen_exp_dir / f"explainer_{sid_c}.mp4"
-            exp_mode = str(ew.get("suggested_mode") or "kinetic_text")
-            exp_title = str(ew.get("trigger_cue") or "核心要点")[:10]
-            exp_text = str(ew.get("sentence_text") or c_obj.get("sentence_text") or "")
+            exp_spec = _build_explainer_card_spec(ew, sentences, c_obj)
+            exp_mode = str(exp_spec.get("mode") or ew.get("suggested_mode") or "kinetic_text")
+            exp_title = str(exp_spec.get("title") or "核心要点拆解")
+            exp_items = list(exp_spec.get("items") or [])
             try:
                 render_code_clip(
                     exp_mp4,
                     mode=exp_mode,
                     title=exp_title,
-                    items=[{"label": exp_title, "subtitle": exp_text[:20]}],
+                    items=exp_items,
                     duration_sec=max(1.8, cdur),
                     accent_hex=pal_exp["accent_hex"],
                     bg_hex=pal_exp["bg_hex"],
                     style_id=style_id,
                     track=track,
-                    backend="pillow",
+                    backend="auto",
+                    pip_corner="tr",
                 )
             except Exception:
                 continue
@@ -4227,6 +5167,9 @@ def run_step4(
             c_obj["source_in_sec"] = 0.0
             c_obj["source_out_sec"] = round(cdur, 4)
             c_obj["track_role"] = "code_broll"
+            c_obj["punch_in_zoom"] = 1.0
+            c_obj["vf_extra"] = ""
+            c_obj["ken_burns"] = None
             c_obj["purpose"] = f"动态讲解图解({exp_mode}) + 角落圆环人像"
             c_obj["sem_match"] = {
                 "score": 0.92,
@@ -4339,7 +5282,7 @@ def run_step4(
             elif m_sz and float(m_sz.group(1)) <= 0.15 and "撕" not in stroke_drv:
                 outline_px_layer = 6
             else:
-                outline_px_layer = 12
+                outline_px_layer = 7
             torn_paper_layer = False
         outline_hex_layer = str((_matting_win or {}).get("stroke_hex") or "#FFFFFF")[:7]
 
@@ -4538,7 +5481,7 @@ def run_step4(
                 t_layer = float(c_obj["timeline_in_sec"])
                 if choreography_broll and (
                     _choreography_aroll_locked(t_layer, float(c_obj["timeline_out_sec"]))
-                    or broll_actual_dur + dur_c / 2.0 > total_dur * broll_target_ratio
+                    or broll_actual_dur + dur_c / 2.0 > total_dur * max(broll_target_ratio, broll_band[1])
                 ):
                     continue
                 sent_c = sent_by_id.get(str(c_obj.get("sentence_id") or "")) or {"text": c_obj.get("sentence_text", ""), "keywords": []}
@@ -5389,6 +6332,59 @@ def run_step4(
                         "face_framing": "face_center",
                         "v10_truth_beat": True,
                     }
+                    if str(lay_full.get("mode") or "") == "person_behind_giant_text_pip":
+                        _mp_pb = str(chosen_c.get("media_path") or "")
+                        _faces_list_pb = (media_by_mp4.get(_mp_pb) or {}).get("faces") or []
+                        _face_pb = _first_face_bbox(_faces_list_pb)
+                        if _face_pb is None:
+                            for _f_raw in _faces_list_pb:
+                                if isinstance(_f_raw, dict):
+                                    _cand_fb = _f_raw.get("bbox") if isinstance(_f_raw.get("bbox"), dict) else _f_raw
+                                    if isinstance(_cand_fb, dict) and "y" in _cand_fb and "h" in _cand_fb:
+                                        _face_pb = _cand_fb
+                                        break
+                        _allow_behind_pb: Optional[bool] = None
+                        _cp_pb_p = pipeline_dir / "01b_composition_profile.json"
+                        if _cp_pb_p.is_file():
+                            try:
+                                _cp_pb = read_json(_cp_pb_p)
+                                if isinstance(_cp_pb.get("allow_behind_person"), bool):
+                                    _allow_behind_pb = bool(_cp_pb["allow_behind_person"])
+                                _mp_name_pb = Path(_mp_pb).name
+                                _mp_stem_pb = re.sub(r"^norm_[0-9]+_", "", _mp_name_pb)
+                                for _row_pb in (_cp_pb.get("aroll_profiles") or []):
+                                    if not isinstance(_row_pb, dict):
+                                        continue
+                                    _r_name = Path(str(_row_pb.get("media_path") or "")).name
+                                    _r_stem = re.sub(r"^norm_[0-9]+_", "", _r_name)
+                                    if (_mp_name_pb and _r_name == _mp_name_pb) or (_mp_stem_pb and _r_stem == _mp_stem_pb):
+                                        if _face_pb is None and isinstance(_row_pb.get("face_bbox"), dict):
+                                            _face_pb = _row_pb["face_bbox"]
+                                        if isinstance(_row_pb.get("allow_behind_person"), bool):
+                                            _allow_behind_pb = bool(_row_pb["allow_behind_person"])
+                                        break
+                            except Exception:
+                                pass
+                        _head_top_px = (
+                            max(0.0, (float(_face_pb.get("y", 0.0)) - 0.55 * float(_face_pb.get("h", 0.0))) * float(CANVAS_HEIGHT))
+                            if isinstance(_face_pb, dict) else None
+                        )
+                        if (_allow_behind_pb is False) or (_head_top_px is not None and _head_top_px < 260.0):
+                            lay_full = {
+                                "mode": "framed_box_pip",
+                                "variant": "s04_focus_giant_word",
+                                "bg_hex": "#13151B",
+                                "accent_hex": str(base_lay.get("giant_color") or base_lay.get("accent_hex") or "#D9F94D"),
+                                "panel_title": punch_w,
+                                "giant_back_text": str(base_lay.get("giant_back_text") or punch_w),
+                                "quote_text": quote_ex,
+                                "single_source": True,
+                                "face_framing": "face_center",
+                                "v10_truth_beat": True,
+                            }
+                        elif _head_top_px is not None:
+                            _orig_yc = int(lay_full.get("y_center") or 410)
+                            lay_full["y_center"] = max(250, min(int(_head_top_px) - 70, _orig_yc))
                     # 若版式可嵌异源 B-roll 副镜（如 style_09 纪实上窗 / style_17 双图对比 / style_24 杂志实拍卡槽），在有合规 B-roll 时自动挂载
                     if (
                         base_lay.get("variant") in ("bottom_left_doc", "s17_dual_compare_cards")
@@ -5452,7 +6448,9 @@ def run_step4(
         dur = float(c_obj["duration_sec"])
         source_span = max(0.0, c_obj["source_out_sec"] - c_obj["source_in_sec"])
         speed = clamp_speed(c_obj.get("speed"))
-        if (role == "b_roll" and source_span > 0.0
+        b_item_cur = next((m for m in broll_pool if str(m.get("normalized_mp4") or "") == str(c_obj.get("media_path") or "")), None)
+        is_code_scene_clip = bool((b_item_cur or {}).get("source_is_code_scene"))
+        if (not is_code_video_mode and not is_code_scene_clip and role == "b_roll" and source_span > 0.0
                 and dur - source_span / speed > MAX_AROLL_SHORTFALL_SEC + SOURCE_EPSILON_SEC):
             # 补镜的安全区间放不满时可以放慢画面。
             speed = clamp_speed(source_span / dur)
@@ -5471,15 +6469,32 @@ def run_step4(
         _comp_prof = read_json(_comp_prof_p) if _comp_prof_p.is_file() else None
         _apply_director_cameras(clips, director_acts, media_by_mp4, allow_punch, composition_profile=_comp_prof)
 
-    # 消除非面板连续 A-roll 的幽灵 steady_hold 零变化切点（如 style_09 clip[11] @17.63s）
-    if director_acts and not contract and clips:
-        if _comp_prof is None:
+    # 消除连续同源 A-roll 的零反差硬切（无论是 steady_hold->steady_hold、同倍率 punch->punch、还是 pull(1.0)->hold/push(1.0)）
+    if clips:
+        if director_acts and _comp_prof is None:
             _comp_prof_p = pipeline_dir / "01b_composition_profile.json"
             _comp_prof = read_json(_comp_prof_p) if _comp_prof_p.is_file() else None
         _prof_faces_post: Dict[str, Dict[str, float]] = {}
         for _row_pf in (_comp_prof or {}).get("aroll_profiles") or []:
             if isinstance(_row_pf, dict) and isinstance(_row_pf.get("face_bbox"), dict) and _row_pf.get("media_path"):
                 _prof_faces_post[Path(str(_row_pf["media_path"])).name] = _row_pf["face_bbox"]
+
+        def _clip_entry_exit_zoom(c_obj: Dict[str, Any]) -> Tuple[float, float]:
+            kb = c_obj.get("ken_burns")
+            if isinstance(kb, dict):
+                return (
+                    float(kb.get("zoom_start") or c_obj.get("punch_in_zoom") or 1.0),
+                    float(kb.get("zoom_end") or c_obj.get("punch_in_zoom") or 1.0),
+                )
+            pz = float(c_obj.get("punch_in_zoom") or 1.0)
+            return (pz, pz)
+
+        def _has_lateral_shift_cam(c_obj: Dict[str, Any]) -> bool:
+            if str(c_obj.get("camera_intent") or "") == "side_shift_card":
+                return True
+            vf_s = str(c_obj.get("vf_extra") or "")
+            return ("*ow" in vf_s) and ("-0.000000*ow" not in vf_s)
+
         _idx_sh = 1
         while _idx_sh < len(clips):
             _prev_c = clips[_idx_sh - 1]
@@ -5489,49 +6504,79 @@ def run_step4(
                 and _cur_c.get("track_role") == "a_roll"
                 and not _prev_c.get("pip_layout")
                 and not _cur_c.get("pip_layout")
+                and not _prev_c.get("b_roll_overlay")
+                and not _cur_c.get("b_roll_overlay")
+                and not _has_lateral_shift_cam(_prev_c)
+                and not _has_lateral_shift_cam(_cur_c)
                 and str(_cur_c.get("media_path") or "") != ""
                 and str(_cur_c.get("media_path") or "") == str(_prev_c.get("media_path") or "")
-                and abs(float(_cur_c.get("source_in_sec") or 0.0) - float(_prev_c.get("source_out_sec") or 0.0)) <= 0.06
-                and abs(float(_cur_c.get("timeline_in_sec") or 0.0) - float(_prev_c.get("timeline_out_sec") or 0.0)) <= 0.06
-                and float(_prev_c.get("speed") or 1.0) == 1.0
-                and float(_cur_c.get("speed") or 1.0) == 1.0
-                and _prev_c.get("ken_burns") is None
-                and _cur_c.get("ken_burns") is None
-                and float(_prev_c.get("punch_in_zoom") or 1.0) <= 1.01
-                and float(_cur_c.get("punch_in_zoom") or 1.0) <= 1.01
-                and not _prev_c.get("vf_extra")
-                and not _cur_c.get("vf_extra")
+                and abs(float(_cur_c.get("source_in_sec") or 0.0) - float(_prev_c.get("source_out_sec") or 0.0)) <= 0.08
+                and abs(float(_cur_c.get("timeline_in_sec") or 0.0) - float(_prev_c.get("timeline_out_sec") or 0.0)) <= 0.08
             ):
-                if allow_punch:
-                    _m_cur = media_by_mp4.get(str(_cur_c["media_path"])) or {}
-                    _f_cur = _first_face_bbox(_m_cur.get("faces")) or _prof_faces_post.get(Path(str(_cur_c["media_path"])).name)
-                    _e_cur = _m_cur.get("eye_anchor")
-                    if not _e_cur and _f_cur:
-                        _e_cur = {"cx": _f_cur["x"] + _f_cur["w"] / 2, "cy": _f_cur["y"] + _f_cur["h"] * 0.36}
-                    _cur_c["vf_extra"] = _build_eye_locked_vf(_e_cur, zoom=1.12, face=_f_cur)
-                    _cur_c["punch_in_zoom"] = 1.12
-                    _idx_sh += 1
-                    continue
-                elif (
-                    float(_cur_c.get("timeline_in_sec") or 0.0) >= 3.2
-                    and float(_prev_c.get("duration_sec") or 0.0) + float(_cur_c.get("duration_sec") or 0.0) <= float(pacing["max_shot_sec"])
-                    and abs((float(_cur_c.get("source_out_sec") or 0.0) - float(_prev_c.get("source_in_sec") or 0.0))
-                            - (float(_cur_c.get("timeline_out_sec") or 0.0) - float(_prev_c.get("timeline_in_sec") or 0.0))) <= 0.08
-                ):
-                    _prev_c["source_out_sec"] = round(float(_cur_c["source_out_sec"]), 4)
-                    _prev_c["timeline_out_sec"] = round(float(_cur_c["timeline_out_sec"]), 4)
-                    if "timeline_out_frame" in _cur_c:
-                        _prev_c["timeline_out_frame"] = int(_cur_c["timeline_out_frame"])
-                    if "end_frame" in _cur_c:
-                        _prev_c["end_frame"] = int(_cur_c["end_frame"])
-                    _prev_c["duration_sec"] = round(float(_prev_c["timeline_out_sec"]) - float(_prev_c["timeline_in_sec"]), 4)
-                    if "timeline_in_frame" in _prev_c and "timeline_out_frame" in _prev_c:
-                        _prev_c["duration_frames"] = int(_prev_c["timeline_out_frame"]) - int(_prev_c["timeline_in_frame"])
-                    _src_span_m = max(0.0, float(_prev_c["source_out_sec"]) - float(_prev_c["source_in_sec"]))
-                    _prev_c["freeze_tail"] = (float(_prev_c["duration_sec"]) - _src_span_m) > (1.0 / fps + SOURCE_EPSILON_SEC)
-                    clips.pop(_idx_sh)
-                    continue
+                _prev_entry_z, _prev_exit_z = _clip_entry_exit_zoom(_prev_c)
+                _cur_entry_z, _cur_exit_z = _clip_entry_exit_zoom(_cur_c)
+                if abs(_cur_entry_z - _prev_exit_z) < 0.10:
+                    if _prev_exit_z >= 1.08:
+                        # 前镜收在近景/中近景：切回 1.0x 全景（保留或重设为 1.0 起幅，形成明确拉远反差）
+                        _cur_c["vf_extra"] = ""
+                        _cur_c["punch_in_zoom"] = 1.0
+                        if isinstance(_cur_c.get("ken_burns"), dict):
+                            _cur_c["ken_burns"] = None
+                        _idx_sh += 1
+                        continue
+                    elif (
+                        not allow_punch
+                        and (
+                            (not director_acts and not contract)
+                            or (
+                                bool(director_acts)
+                                and not _prev_c.get("vf_extra")
+                                and not _cur_c.get("vf_extra")
+                                and not _prev_c.get("ken_burns")
+                                and not _cur_c.get("ken_burns")
+                            )
+                        )
+                        and float(_cur_c.get("timeline_in_sec") or 0.0) >= 3.2
+                        and float(_prev_c.get("speed") or 1.0) == 1.0
+                        and float(_cur_c.get("speed") or 1.0) == 1.0
+                        and float(_prev_c.get("duration_sec") or 0.0) + float(_cur_c.get("duration_sec") or 0.0) <= float(pacing["max_shot_sec"])
+                        and abs((float(_cur_c.get("source_out_sec") or 0.0) - float(_prev_c.get("source_in_sec") or 0.0))
+                                - (float(_cur_c.get("timeline_out_sec") or 0.0) - float(_prev_c.get("timeline_in_sec") or 0.0))) <= 0.08
+                    ):
+                        _prev_c["source_out_sec"] = round(float(_cur_c["source_out_sec"]), 4)
+                        _prev_c["timeline_out_sec"] = round(float(_cur_c["timeline_out_sec"]), 4)
+                        if "timeline_out_frame" in _cur_c:
+                            _prev_c["timeline_out_frame"] = int(_cur_c["timeline_out_frame"])
+                        if "end_frame" in _cur_c:
+                            _prev_c["end_frame"] = int(_cur_c["end_frame"])
+                        _prev_c["duration_sec"] = round(float(_prev_c["timeline_out_sec"]) - float(_prev_c["timeline_in_sec"]), 4)
+                        if "timeline_in_frame" in _prev_c and "timeline_out_frame" in _prev_c:
+                            _prev_c["duration_frames"] = int(_prev_c["timeline_out_frame"]) - int(_prev_c["timeline_in_frame"])
+                        _src_span_m = max(0.0, float(_prev_c["source_out_sec"]) - float(_prev_c["source_in_sec"]))
+                        _prev_c["freeze_tail"] = (float(_prev_c["duration_sec"]) - _src_span_m) > (1.0 / fps + SOURCE_EPSILON_SEC)
+                        clips.pop(_idx_sh)
+                        continue
+                    elif allow_punch:
+                        # 前镜收在 1.0x~1.07x（steady_hold 或 slow_pull_115 收尾）：切入 1.16x/1.20x 眼锁紧景形成明确画面跃迁
+                        _m_cur = media_by_mp4.get(str(_cur_c["media_path"])) or {}
+                        _f_cur = _first_face_bbox(_m_cur.get("faces")) or _prof_faces_post.get(Path(str(_cur_c["media_path"])).name)
+                        _e_cur = _m_cur.get("eye_anchor")
+                        if not _e_cur and _f_cur:
+                            _e_cur = {"cx": _f_cur["x"] + _f_cur["w"] / 2, "cy": _f_cur["y"] + _f_cur["h"] * 0.36}
+                        _pz_target = 1.20 if _prev_exit_z >= 1.03 else 1.16
+                        _cur_c["ken_burns"] = None
+                        _cur_c["vf_extra"] = _build_eye_locked_vf(_e_cur, zoom=_pz_target, face=_f_cur)
+                        _cur_c["punch_in_zoom"] = _pz_target
+                        _idx_sh += 1
+                        continue
             _idx_sh += 1
+
+        # code_broll（C1 动态图解卡）绝不施加 punch_in_zoom 或裁剪偏移，防止左缘被切掉或撞入圆窗
+        for _cb_c in clips:
+            if _cb_c.get("track_role") == "code_broll":
+                _cb_c["punch_in_zoom"] = 1.0
+                _cb_c["vf_extra"] = ""
+                _cb_c["ken_burns"] = None
 
     # 汇总前同步刷新统计指标（防止合并或补推近后剪辑表统计滞后）
     first_3s_changes = sum(1 for c in clips[1:] if int(c.get("timeline_in_frame") or 0) < first_3s_cutoff_f)

@@ -73,7 +73,10 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
     --output <项目目录>/pipeline/00_raw_intel.json
   ```
   仅在核实记录确实来自真实客户导出时才加 `--verified-customer-export`。价格、数据、对比与实拍承诺可用 `--sources-json` 关联原件，格式见 [references/pipeline-schemas.md](references/pipeline-schemas.md)。
-- **入口 1（从零策划实拍）**：梳理账号主页四件套与受众定位 → 按三阶段配比生成大白话 4 周发片计划 → 逐条过「事件一句话」自检并写大白话口播稿 → 用 `generate_shot_card.py` 生成带 SVG 构图示意的手机拍摄卡。
+- **入口 1（从零策划实拍）**：梳理账号主页四件套与受众定位（`scripts/plan_account_calendar.py`）→ 按三阶段配比生成大白话 4 周发片计划（内建「事件一句话」必填与黑话清零校验）→ 逐条过「事件一句话」自检并写大白话口播稿 → 用 `scripts/generate_shot_card.py` 生成带 SVG 构图示意的手机拍摄卡。无 `--raw-dir` 时直接跑 `run_pipeline.py --entry new` 即可直出全套策划包与 `00_confirm_plan.md`（不生成假素材）：
+  ```bash
+  python3 scripts/run_pipeline.py --account <账号> --entry new --track <store|creator> --industry <general|catering|auto_repair> --stage <1|2|3> --offer "<主打卖点>" --topic "<首轮话题>"
+  ```
 - **入口 2（带实拍素材进来）**：运行素材深度盘点（高动态/Log 探测、锐度/防抖锁定最佳入点、景别/运镜分析、人脸与显著性感知、生成缩略接触表），输出 `00_inventory.json` 与 `00_shot_log.json` 反推选题：
   ```bash
   python3 scripts/inventory_media.py --input-dir <原素材目录> --output <项目目录>/pipeline/00_inventory.json --track <store|creator>
@@ -113,7 +116,7 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
    ```bash
    python3 scripts/run_pipeline.py --account <账号> --raw-dir <原素材目录> --track <store|creator> --mode lock-preview
    ```
-   拍板后可用 `workflow_guard.py lock --pipeline-dir <dir>` 上锁，再按需走 `--mode render-locked`（锁定出片）、`--mode reedit-visuals`（只改画面音轨不动）或 `--mode relock-voice`（改词重锁音轨）。仅在真实向用户发起确认时调用 `workflow_guard.py record-stop`。
+   拍板后可用 `workflow_guard.py lock --pipeline-dir <dir>` 上锁，再按需走 `--mode render-locked`（锁定出片）、`--mode reedit-visuals`（只改画面音轨不动）或 `--mode relock-voice`（改词重锁音轨）。`run_pipeline.py` 在真实交接停点自动幂等调用 `record_stop_once` 记账，批跑/CI 可加 `--non-interactive`（或设 `SVS_NON_INTERACTIVE=1`）走 `rehearsal=True`；`qa_inspector.py` 强制审计 `interrupt_budget`（≤ 3 次且不重复）。
 
 ---
 
@@ -179,6 +182,8 @@ python3 scripts/run_pipeline.py \
   --track <store|creator> \
   --mode <plan-only|full|code-video|knowledge-animation|lock-preview|reedit-visuals|relock-voice|patch-lines|render-locked> \
   [--style-id style_01] \
+  [--pro-director] \
+  [--non-interactive] \
   [--require-plan-confirm] \
   [--keep-edl] \
   [--no-flower-text] \
@@ -210,9 +215,9 @@ python3 scripts/qa_inspector.py --pipeline-dir <pipeline目录> [--sync-window <
   - 任务包与校验：`python3 scripts/director_plan.py build-tasks --pipeline-dir <pipeline目录> --style-id <style_id>`（输出锁音口播逐字声学表与 `03b_director_prompt.md`），编排 `03b_director_plan.json` 后用 `python3 scripts/director_plan.py apply-plan` 核查零错；
   - 带总谱出片：`python3 scripts/run_pipeline.py --director-plan <03b_director_plan.json>`。`style_02` 采用统一现代粗黑体单层一体化舞台（L1/L2/L3 标尺、0 复读、8 大复合排版原语与 `jump_closeup` 锁眼硬切特写）。
 - **真居中对称字幕铁律**：全套渲染、剪映、HyperFrames 与白盒/黑盒质检统一锁死 `X = 540px` 正中对称带 `[220, 860]`（宽 `640px`）与 `Y = 1310px` 基准（自动 7 点避脸），绝不发生左偏或右撞点赞栏。
-- **真实物理音景与现场动作声**：实拍流水线统一采用 `assets/sound_vibe/` CC0 真实录制乐段（波形校准真实起拍）与物理音效，支持开场→正文双段配乐切换、特写镜现场动作声轻混（`-10dB`）及三轨防削波总线控制（`-14.0 ±1.5 LUFS`、真峰值 `≤ -1.0 dBTP`）；知识动画与动态图解辅以 `synth_motion_sfx.py` 15 种无版权动效拟音。
+- **真实物理音景与现场动作声**：实拍流水线统一采用 `assets/sound_vibe/` CC0 真实录制乐段（波形校准真实起拍）与物理音效，支持开场→正文双段配乐切换、特写镜现场动作声轻混（`-10dB`）及三轨防削波总线控制（`-14.0 ±1.5 LUFS`、真峰值 `≤ -0.5 dBTP`）；知识动画与动态图解辅以 `synth_motion_sfx.py` 15 种无版权动效拟音。
 - **视觉语义与封面**：支持高动态/常见 Log 色彩还原、横转竖人脸智能居中构图、53% 特写动态配比、景别与运镜防撞墙语法、全片情绪+眼部锐度选帧封面（9:16 + 3:4 防裁切 + 180px 真实像素对比度校验 + macOS Apple Vision 可选人物前景压字）。
-- **独立双层质检与盲审取证包**：`qa_inspector.py` + `independent_verifier.py` 执行白盒契约 + 单遍解码黑盒校验（含 540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听复核与商业授权清查），同时生成一页式大白话《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg`）。
+- **独立双层质检与盲审取证包**：`qa_inspector.py` + `independent_verifier.py` 执行白盒契约（含 `interrupt_budget` 打断上限审计）+ 单遍解码黑盒校验（含 540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听、`jianying_native` 原生草稿离线校验与商业授权清查），同时生成一页式大白话《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg`）。
 - **按源接线（不妥协版）**：想做到像素级/听感级 1:1，把源模版原版资产放进三个位置即可，代码会自动优先命中并在产物里标注：① 字体 `assets/style_spectrum/fonts/<style_id>/`（文件名含源字体族名，如 `知新体-Bold.otf`；命中后 `05_subtitles.json` 里 `font_exact_match: true`，否则回落可商用替代并给出放置路径提示）；② BGM `assets/sound_vibe/user/<style_id>/`（文件名含源曲名，如 `复合片段5.wav`）；③ 音效 `assets/sound_vibe/user/<style_id>/<role>.(wav|mp3|m4a)`，role 取 `transition/accent/ui/receipt`，命中角色会记进 `user_original_sfx_roles`。
 - **两条工程交付路线**：`export_jianying.py` 出的是**烘焙版**（FCPXML + 透明 PNG 图层，`manifest.json` 里 `export_kind: baked_interchange`、`text_editable: false`，导入后文字不能改）；要改字走 `export_jianying_native.py` 出**原生草稿**（`draft_content.json` + `draft_meta_info.json` + 相对路径素材，字幕与花字是真文字素材，字体族沿用源模版的 `source_font_family`，字号/描边/底框/位置按实测写入）。原生草稿结构可用 `dev_tools/verify_native_draft.py` 对解密后的真草稿逐键自证（顶层键/素材表/各轨 segment/文字素材/视频素材零缺失）。HyperFrames 样板 `apply_style_spectrum.py --export-hyperframes` 也按单套风格生成（巨字 hook + 顶栏/画中画 + 按源字数上限切的字幕行 + 底框/描边/调色近似），不再是通用标题加一行字。
 - **调色与画面特效只认源草稿真值**：三段曲线按「源分位→目标分位」直连（`black_lift` 可抬黑位），闭环校准最多 5 轮、判据是**特效之前**的 p05/p50/p95；验收器 `dev_tools/verify_grade_calibration.py`（自校 + 中性迁移两种口径，均要求残差 ≤12 级）。画面特效只做源 `effect` 轨里真有的那几段：24 套里仅 `style_02/04/08/15/17/20/21` 有（暗角/怀旧边框/不规则黑框/荧幕噪点/颤抖/聚光灯/模糊），其余 17 套一条不加；特效带 `window`，只在源时间窗内生效。真值由 `dev_tools/build_effect_usage.py` 从解密草稿生成 `forensic/effect_usage.json`，漂移由 `verify_style_parity.py` 的 `effects vs source track` 拦截。聚光灯用 `geq` 径向遮罩真挖亮圈，不再是暗角顶替。

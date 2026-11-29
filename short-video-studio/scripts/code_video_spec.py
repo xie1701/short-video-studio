@@ -37,6 +37,205 @@ from common import (
 )
 
 
+_CLAUSE_PREFIX_RE = re.compile(
+    r"^(?:呃+|嗯+|啊+|那个|就是|其实|所以|而是|但是|但|不过|另外|而且|同时|然后|接下来|那么|你看|大家看)[，,、\s]*"
+)
+_CLAUSE_BAD_TAIL = set("的嘅地得是系係之把被从向给和与在喺着过了呢吧嘛呀啊哦啦更很最比")
+
+
+def extract_scene_clause(raw_text: str, max_chars: int = 12, min_chars: int = 5) -> str:
+    """从台词或短句中提炼完整语义分句/词界短语，杜绝 [:24] 机械腰斩半词。"""
+    txt = re.sub(r"[“”‘’\"'（）()《》【】\[\]]+", "", str(raw_text or "")).strip()
+    txt = re.sub(r"[，,。！？；;、：:\s]+$", "", txt)
+    txt = re.sub(r"^[，,。！？；;、：:\s]+", "", txt)
+    if not txt:
+        return ""
+
+    def _strip_prefix(s: str) -> str:
+        out = s.strip()
+        for _ in range(2):
+            nxt = _CLAUSE_PREFIX_RE.sub("", out).strip()
+            if nxt == out or len(nxt) < 4:
+                break
+            out = nxt
+        return out
+
+    clauses: List[str] = []
+    for part in re.split(r"[，,。！？；;、·•]+", txt):
+        p_clean = _strip_prefix(part)
+        if p_clean:
+            clauses.append(p_clean)
+    if not clauses:
+        clauses = [_strip_prefix(txt) or txt]
+
+    # 优先选长度落在 [min_chars, max_chars] 的完整语义分句（偏向动作/结论句）
+    for cl in clauses:
+        if min_chars <= len(cl) <= max_chars and not cl.endswith(("?", "？")) and "点个赞" not in cl and "评论区" not in cl:
+            return cl
+    for cl in clauses:
+        if min_chars <= len(cl) <= max_chars:
+            return cl
+
+    # 没有恰好落在长度窗内的分句：对首条/最优分句按词界安全裁剪
+    cand_src = next((c for c in clauses if len(c) > max_chars), clauses[0])
+    if len(cand_src) <= max_chars:
+        return cand_src
+    try:
+        import jieba  # type: ignore
+        tokens = [t for t in jieba.lcut(cand_src, cut_all=False) if t]
+    except Exception:
+        tokens = re.findall(r"\d+(?:\.\d+)?[%％秒天年个次步条万亿]?|[A-Za-z0-9]+|[\u4e00-\u9fff]", cand_src)
+
+    # 合并紧邻数字与量词单位，防把 "3秒" 切开
+    merged_tokens: List[str] = []
+    i_t = 0
+    while i_t < len(tokens):
+        tok = tokens[i_t]
+        if (
+            tok.isdigit()
+            and i_t + 1 < len(tokens)
+            and re.match(r"^(?:%|％|秒|天|年|个|次|步|条|点|招|万|亿|倍|元|块)$", tokens[i_t + 1])
+        ):
+            merged_tokens.append(tok + tokens[i_t + 1])
+            i_t += 2
+            continue
+        merged_tokens.append(tok)
+        i_t += 1
+
+    acc = ""
+    for tok in merged_tokens:
+        if len(acc) + len(tok) > max_chars:
+            break
+        acc += tok
+    if len(acc) < min_chars:
+        acc = cand_src[:max_chars]
+    while len(acc) > min_chars and acc[-1] in _CLAUSE_BAD_TAIL:
+        acc = acc[:-1]
+    return acc.strip() or cand_src[:max_chars]
+
+
+def build_clean_exact_copy(
+    texts: List[str],
+    *,
+    title: str = "",
+    max_chars: int = 12,
+    max_items: int = 6,
+) -> List[str]:
+    """生成完整、无截断残词的 exact_copy 白名单列表，确保与屏幕渲染文字一致。"""
+    out: List[str] = []
+    seen_norm: set = set()
+
+    def _add(raw: str) -> None:
+        cl = extract_scene_clause(raw, max_chars=max_chars)
+        if not cl:
+            return
+        norm = re.sub(r"\s+", "", cl).casefold()
+        if not norm or norm in seen_norm:
+            return
+        seen_norm.add(norm)
+        out.append(cl)
+
+    if title:
+        _add(title)
+    for t in (texts or []):
+        if len(out) >= max_items:
+            break
+        _add(t)
+    return out
+
+
+def build_code_video_spec(
+    title: str,
+    one_idea: str,
+    out_dir: Path,
+    sentences: Optional[List[Dict[str, Any]]] = None,
+    duration_sec: float = 15.0,
+    width: int = CANVAS_WIDTH,
+    height: int = CANVAS_HEIGHT,
+    fps: int = DEFAULT_FPS,
+    style_id: str = "style_14",
+    track: str = "store",
+    exact_copy: Optional[List[str]] = None,
+    facts: Optional[List[Dict[str, str]]] = None,
+    asset_paths: Optional[List[Path]] = None,
+) -> Dict[str, Any]:
+    """基于真实句界与语义分句构建可直出 OCR 核验的 00_code_spec.json。"""
+    sents = [dict(s) for s in (sentences or []) if str(s.get("show") or s.get("text") or "").strip()]
+    sections: List[Dict[str, Any]] = []
+    if sents:
+        max_secs = 8
+        if len(sents) <= max_secs:
+            groups = [[s] for s in sents]
+        else:
+            step_n = (len(sents) + max_secs - 1) // max_secs
+            groups = [sents[i:i + step_n] for i in range(0, len(sents), step_n)]
+        while len(groups) >= 2:
+            short_i = next(
+                (
+                    i for i, g in enumerate(groups)
+                    if (float(g[-1].get("end_sec", 0.0)) - float(g[0].get("start_sec", 0.0))) < 2.6
+                ),
+                None,
+            )
+            if short_i is None:
+                break
+            if short_i + 1 < len(groups):
+                groups[short_i] = groups[short_i] + groups[short_i + 1]
+                groups.pop(short_i + 1)
+            else:
+                groups[short_i - 1] = groups[short_i - 1] + groups[short_i]
+                groups.pop(short_i)
+        total_d = round(max(3.0, float(duration_sec)), 3)
+        cur_t = 0.0
+        for gi, grp in enumerate(groups):
+            raw_s = str(grp[0].get("show") or grp[0].get("text") or title).strip()
+            clause = extract_scene_clause(raw_s, max_chars=12) or extract_scene_clause(title, max_chars=12) or "核心要点"
+            g_start = round(cur_t, 3)
+            if gi == len(groups) - 1:
+                g_end = total_d
+            else:
+                raw_end = float(grp[-1].get("end_sec", g_start + 2.5))
+                nxt_start = float(groups[gi + 1][0].get("start_sec", raw_end))
+                g_end = round(max(g_start + 1.2, min(total_d - 0.8, (raw_end + nxt_start) * 0.5)), 3)
+            sd = round(max(0.8, g_end - g_start), 3)
+            cur_t = g_end
+            sections.append({
+                "id": f"sec_{gi+1:02d}",
+                "name": clause,
+                "start_sec": g_start,
+                "end_sec": g_end,
+                "duration_sec": sd,
+                "hold_sec": sd,
+                "mode": "kinetic_text",
+                "visual_state": "卡片结构化要点展开",
+                "on_screen_text": clause,
+                "items": [{"label": clause, "subtitle": extract_scene_clause(one_idea, max_chars=18)}],
+                "is_title": gi == 0,
+                "transition_to_next": "硬切至下一要点" if gi < len(groups) - 1 else "尾帧收束定格",
+            })
+    clean_copy = list(exact_copy) if exact_copy else build_clean_exact_copy(
+        [s.get("on_screen_text", "") for s in sections] or [str(s.get("show") or s.get("text") or "") for s in sents],
+        title=title,
+        max_chars=12,
+        max_items=8,
+    )
+    return init_code_spec(
+        title=extract_scene_clause(title, max_chars=14) or title[:14],
+        one_idea=one_idea,
+        out_dir=out_dir,
+        duration_sec=duration_sec,
+        width=width,
+        height=height,
+        fps=fps,
+        style_id=style_id,
+        track=track,
+        sections=sections or None,
+        exact_copy=clean_copy,
+        facts=facts,
+        asset_paths=asset_paths,
+    )
+
+
 def estimate_reading_hold_sec(text: str, is_title: bool = False) -> float:
     """估算屏幕文案最低可读停留时长：中文 chars/4.5 + 1.5s，英文 letters/15 + 1.5s（混排合并计）。"""
     clean = re.sub(r"[\s，。！？、；：“”‘’（）().,!?;:\"'《》【】\[\]\-]+", "", str(text or ""))
@@ -135,6 +334,8 @@ def init_code_spec(
         t1 = round(min(3.5, target_dur * 0.25), 2)
         t3 = round(min(4.0, target_dur * 0.27), 2)
         t2 = round(max(2.0, target_dur - t1 - t3), 2)
+        t_clean = extract_scene_clause(title, max_chars=12) or title[:12]
+        idea_clean = extract_scene_clause(one_idea, max_chars=12) or one_idea[:12]
         sections = [
             {
                 "id": "sec_01",
@@ -144,8 +345,8 @@ def init_code_spec(
                 "duration_sec": t1,
                 "mode": "kinetic_text",
                 "visual_state": "大字标题弹簧弹出 + 重点胶囊高亮",
-                "on_screen_text": title[:16],
-                "items": [{"label": title[:16], "subtitle": one_idea[:22]}],
+                "on_screen_text": t_clean,
+                "items": [{"label": t_clean, "subtitle": extract_scene_clause(one_idea, max_chars=18)}],
                 "is_title": True,
                 "transition_to_next": "共享主题色强调条横向滑入下一幕",
             },
@@ -157,8 +358,8 @@ def init_code_spec(
                 "duration_sec": t2,
                 "mode": "kinetic_text",
                 "visual_state": "核心命题逐层展开",
-                "on_screen_text": one_idea[:18],
-                "items": [{"label": one_idea[:18]}],
+                "on_screen_text": idea_clean,
+                "items": [{"label": idea_clean}],
                 "is_title": False,
                 "transition_to_next": "切入结论卡",
             },
@@ -172,7 +373,7 @@ def init_code_spec(
                 "visual_state": "步骤卡片逐级高亮与收尾定格停留",
                 "on_screen_text": "核心结论一目了然",
                 "items": [
-                    {"label": "真实结论", "subtitle": one_idea[:22]},
+                    {"label": "真实结论", "subtitle": extract_scene_clause(one_idea, max_chars=18)},
                 ],
                 "is_title": False,
                 "transition_to_next": "尾帧平稳定格",
@@ -180,7 +381,11 @@ def init_code_spec(
         ]
 
     eff_copy = list(exact_copy or [s.get("on_screen_text", "") for s in sections if s.get("on_screen_text")])
-    if title and title not in eff_copy:
+    if exact_copy is None and title:
+        t_head = extract_scene_clause(title, max_chars=12) or title
+        if t_head and t_head not in eff_copy:
+            eff_copy.insert(0, t_head)
+    elif title and title not in eff_copy:
         eff_copy.insert(0, title)
 
     font_path = find_commercial_font()
@@ -431,11 +636,14 @@ def verify_code_video_evidence(
     if dur > 0.2:
         t_open = round(min(0.80, max(0.25, dur * 0.12)), 2)
         sample_points.append(("open_hook", t_open, "开篇第一眼主视觉"))
-        for idx, sec in enumerate(sections[:6], start=1):
-            st = float(sec.get("start_sec", 0.0))
-            en = float(sec.get("end_sec", min(dur, st + float(sec.get("duration_sec", 3.0)))))
-            t_mid = round(max(0.2, min(dur - 0.1, (st + en) * 0.5)), 2)
-            sample_points.append((str(sec.get("id") or f"sec_{idx:02d}"), t_mid, str(sec.get("on_screen_text") or sec.get("name") or "")))
+        if sections:
+            for idx, sec in enumerate(sections[:10], start=1):
+                st = float(sec.get("start_sec", 0.0))
+                en = float(sec.get("end_sec", min(dur, st + float(sec.get("duration_sec", 3.0)))))
+                t_mid = round(max(0.2, min(dur - 0.1, (st + en) * 0.5)), 2)
+                sample_points.append((str(sec.get("id") or f"sec_{idx:02d}"), t_mid, str(sec.get("on_screen_text") or sec.get("name") or "")))
+        else:
+            sample_points.append(("mid_body", round(max(0.3, dur * 0.5), 2), "中段主体画面"))
 
     frame_evidences: List[Dict[str, Any]] = []
     all_ocr_texts: List[str] = []
@@ -486,6 +694,8 @@ def verify_code_video_evidence(
     matched_copy = []
     for copy in exact_copy:
         normalized = re.sub(r"\s+", "", copy).casefold()
+        if not normalized:
+            continue
         prefix = r"(?<![\d.])" if normalized[0].isdigit() else ""
         suffix = r"(?!\d|\.\d|[%％])" if normalized[-1].isdigit() else ""
         pattern = re.compile(prefix + re.escape(normalized) + suffix)
@@ -504,6 +714,25 @@ def verify_code_video_evidence(
     sampling_complete = bool(sample_points) and len(frame_evidences) == len(sample_points)
     ocr_complete = sampling_complete and len(screen_texts) == len(frame_evidences)
     copy_ok = not exact_copy or (ocr_complete and len(matched_copy) == len(exact_copy))
+    unmatched_copy = [c for c in exact_copy if c not in matched_copy]
+    checks = [
+        {
+            "name": "sampling_complete",
+            "passed": sampling_complete,
+            "detail": f"{len(frame_evidences)}/{len(sample_points)} 抽帧成功",
+        },
+        {
+            "name": "hero_ratio_passed",
+            "passed": hero_ok,
+            "detail": f"open_hook 前景高占比 {round(float((open_frame or {}).get('hero_height_ratio') or 0.0), 3)} vs 阈值 {min_req_ratio}",
+        },
+        {
+            "name": "exact_copy_matched",
+            "passed": copy_ok,
+            "detail": f"OCR 命中 {len(matched_copy)}/{len(exact_copy)} 条规定文案",
+        },
+    ]
+    failed_checks = [c["name"] for c in checks if not c["passed"]]
 
     strips_p = pipeline_dir / "10_action_strips.jpg"
     strips_meta = "未生成"
@@ -528,8 +757,11 @@ def verify_code_video_evidence(
         "hero_ratio_passed": hero_ok,
         "hero_height_threshold": min_req_ratio,
         "sample_checks_passed": sampling_complete and hero_ok and copy_ok,
+        "checks": checks,
+        "failed_checks": failed_checks,
         "exact_copy_total": len(exact_copy),
         "exact_copy_matched": len(matched_copy),
+        "unmatched_copy": unmatched_copy,
         "matched_copy_samples": matched_copy[:6],
         "facts_total": len(facts),
         "facts_status": "PENDING_HUMAN" if facts else "NOT_APPLICABLE",
@@ -544,6 +776,7 @@ def generate_verify_template(
     pipeline_dir: Path,
     spec_path: Optional[Path] = None,
     video_path: Optional[Path] = None,
+    evidence: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """基于 00_code_spec.json 与实际成片执行像素级自动取证，生成填满真实测量证据的 VERIFY.md。"""
     sp = spec_path or (pipeline_dir / "00_code_spec.json")
@@ -578,7 +811,7 @@ def generate_verify_template(
             pass
 
 
-    ev = verify_code_video_evidence(pipeline_dir, spec, v_cand)
+    ev = evidence if evidence is not None else verify_code_video_evidence(pipeline_dir, spec, v_cand)
     frames = ev["frame_evidences"]
     opening = next((frame for frame in frames if frame["id"] == "open_hook"), None)
     opening_summary = "未取得开篇画面，几何检查不可用。"

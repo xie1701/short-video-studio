@@ -450,7 +450,7 @@
         "accent_hex": "#FF3B30",
         "stroke_hex": "#000000",
         "stroke_width": 10,
-        "tag_label": "门店招牌"
+        "tag_label": ""
       },
       "requires_aroll": "required",
       "allow_explainer_pip": false,
@@ -10630,7 +10630,7 @@
         ],
         "sfx_per_min_target": 46.1,
         "visual_per_min_target": 32,
-        "broll_overlay_ratio_target": 0.756
+        "broll_overlay_ratio_target": 0.86
       },
       "assets": {
         "lut_cube": "luts/style_21.cube"
@@ -10645,7 +10645,7 @@
       },
       "is_default_store_style": false,
       "is_default_creator_style": false,
-      "broll_overlay_ratio_target": 0.756,
+      "broll_overlay_ratio_target": 0.86,
       "broll_ambient_sound_policy": {
         "enabled": true,
         "gain_db": -10.0,
@@ -10800,8 +10800,8 @@
       },
       "broll_target_hard": false,
       "broll_target_band_pct": [
-        60.6,
-        90.6
+        75.0,
+        98.0
       ],
       "flower_text_spec": {
         "font_size_1080p_px": null,
@@ -11122,7 +11122,7 @@
         ],
         "sfx_per_min_target": 33.2,
         "visual_per_min_target": 32,
-        "broll_overlay_ratio_target": 0.41
+        "broll_overlay_ratio_target": 0.85
       },
       "assets": {
         "lut_cube": "luts/style_22.cube"
@@ -11137,7 +11137,7 @@
       },
       "is_default_store_style": false,
       "is_default_creator_style": false,
-      "broll_overlay_ratio_target": 0.41,
+      "broll_overlay_ratio_target": 0.85,
       "broll_ambient_sound_policy": {
         "enabled": false,
         "gain_db": -10.0,
@@ -11312,8 +11312,8 @@
       },
       "broll_target_hard": false,
       "broll_target_band_pct": [
-        26.0,
-        56.0
+        75.0,
+        98.0
       ],
       "flower_text_spec": {
         "font_size_1080p_px": null,
@@ -11612,7 +11612,7 @@
         ],
         "sfx_per_min_target": 17.2,
         "visual_per_min_target": 32,
-        "broll_overlay_ratio_target": 0.464
+        "broll_overlay_ratio_target": 0.88
       },
       "assets": {
         "lut_cube": "luts/style_23.cube"
@@ -11627,7 +11627,7 @@
       },
       "is_default_store_style": false,
       "is_default_creator_style": false,
-      "broll_overlay_ratio_target": 0.464,
+      "broll_overlay_ratio_target": 0.88,
       "broll_ambient_sound_policy": {
         "enabled": true,
         "gain_db": -10.0,
@@ -11799,8 +11799,8 @@
       },
       "broll_target_hard": false,
       "broll_target_band_pct": [
-        31.4,
-        61.4
+        78.0,
+        99.0
       ],
       "flower_text_spec": {
         "font_size_1080p_px": 72,
@@ -12122,7 +12122,7 @@
         ],
         "sfx_per_min_target": 31.3,
         "visual_per_min_target": 31,
-        "broll_overlay_ratio_target": 0.548
+        "broll_overlay_ratio_target": 0.92
       },
       "assets": {
         "lut_cube": "luts/style_24.cube"
@@ -12137,7 +12137,7 @@
       },
       "is_default_store_style": false,
       "is_default_creator_style": false,
-      "broll_overlay_ratio_target": 0.548,
+      "broll_overlay_ratio_target": 0.92,
       "broll_ambient_sound_policy": {
         "enabled": false,
         "gain_db": -10.0,
@@ -12308,8 +12308,8 @@
       },
       "broll_target_hard": false,
       "broll_target_band_pct": [
-        39.8,
-        69.8
+        80.0,
+        100.0
       ],
       "flower_text_spec": {
         "font_size_1080p_px": null,

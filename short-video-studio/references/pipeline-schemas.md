@@ -9,6 +9,7 @@
 | 步骤 | 产出的标准文件 | 核心职责 |
 | :--- | :--- | :--- |
 | 进度与教练 | `00_progress_card.json` + `00_progress_card.md` | 5 类小白掌控感实时进度状态、下一步操作选项与跨天续接存档 |
+| 入口1策划（可选） | `00_account_positioning.md` + `00_account_positioning.json` + `00_content_calendar_4w.md` + `00_content_calendar_4w.json` + `shot_card.md` + `shot_card.json` | 账号主页四件套定位、4 周大白话内容日历（「事件一句话」+ 黑话清零校验）与带 SVG 构图示意的手机拍摄卡 |
 | 一手原材（可选） | `00_raw_intel.json` + `00_script_lint.md` + `00_口播纯享稿.txt` + `00_拍摄执行方案.md` | 同行评论/客服原话痛点萃取、真实物证索引、剧本四轮口语审稿与双文件解耦导出 |
 | 风格谱（可选） | `style_spectrum_applied.json` | 24 套风格谱完整运行时配置（含画中画模式、巨字规格、BGM/SFX 路由与镜头分布） |
 | 入口2（可选） | `00_inventory.json` + `00_shot_log.json` | HDR/VFR诊断、物理锐度/抖动锁精华入点 `best_in_sec`、人脸双眼/显著性/OCR日志与选题反推 |
@@ -23,7 +24,7 @@
 | Step 8 | `08_mixed_master.wav` + `08_stem_nosfx.wav` + `08_voice_master.wav` + `08_bgm_ducked.wav` + `08_sfx_master.wav` + `08_sfx_audit_window.json` + `08_mix_metrics.json` | 广播人声链 + 双频段闪避 + 特写现场动作声轻混 + 总线防削波三轨解耦 + `-14.0 ±1.5 LUFS` 混音 |
 | Step 9 | `09_title_cover.md` + `09_title_cover.json` + `09_cover.jpg` + `09_cover_3x4.jpg` + `09_cover_360px_feed.jpg` + `09_ui_safe_preview.jpg` + `09_publish_copy_pack.{md,json}` (+ `09_cover_land_4k.png` / `09_cover_port_4k.png`) | 全片情绪+眼部锐度优选封面、3:4 防裁切封面、360px 手机信息流模拟小图、UI 遮罩预览、分平台发布文案包及可选双比例 4K 代码封面 |
 | 出片 | `output_preview.mp4` / `output_final.mp4` / `jianying_draft/` / `hyperframes_draft/` | 本地 MP4 渲染（支持双源 `-i` 真画中画与并发分镜编码）+ 相对 URL FCPXML + 原生 HyperFrames Studio |
-| 质检与盲审 | `10_qa_report.json` + `10_qa_report.md` + `10_blind_review_pack.md` | **全套白盒 + 单遍解码黑盒门禁**（三态 `PASS \| FAIL \| SKIPPED_UNAVAILABLE`，含残留重说扫描、540px OCR 居中实测、True Peak `≤ -1.0 dBTP`）与一页式《独立盲审取证包》 |
+| 质检与盲审 | `10_qa_report.json` + `10_qa_report.md` + `10_blind_review_pack.md` | **全套白盒 + 单遍解码黑盒门禁**（三态 `PASS \| FAIL \| SKIPPED_UNAVAILABLE`，含 `interrupt_budget` 3 次打断审计、残留重说扫描、540px OCR 居中实测、True Peak `≤ -0.5 dBTP`、`jianying_native` 原生草稿离线校验）与一页式《独立盲审取证包》 |
 | 交付与清理 | `out/*` + `11_delivery_summary.md` + `review_player.html` + `10_action_strips.jpg` (+ `VERIFY.md`) + `tidy_report.json` | 交付物同步入 `out/` + 离线打点审片 + 单次 `select` 动作连拍条 + 默认清理大体积过程文件并保留锁轨 ASSETS 以支撑 `reedit-visuals` |
 | 进化闭环 | `content-log/weekly_review_<track>.md` + `content-log/account_profile_<track>.json` | 按 `--account` 与 `--track` 双重隔离复盘，同条件分子/分母对账、对照实验评估与掉点反查 EDL 镜头 |
 

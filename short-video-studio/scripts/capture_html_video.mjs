@@ -26,7 +26,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const argv = process.argv.slice(2);
 const opt = (key, defVal = null) => {
@@ -192,18 +194,90 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
   const qParts = ["render=1", String(queryStr || "").trim()].filter(Boolean);
   const targetUrl = `http://127.0.0.1:${port}/${pageName.replace(/^\/+/, "")}?${qParts.join("&")}`;
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-  await page.waitForFunction(
-    () => {
-      const hasSeek =
-        typeof window.seek === "function" ||
-        (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
-      return Boolean(hasSeek && window.READY === true);
-    },
-    null,
-    { timeout: 60000 }
-  );
+  const expectsCustomReady = await page.evaluate(() => {
+    const hasCustomScript = Boolean(
+      document.querySelector('script[src*="stage_clock"], script[src*="visual_kit"], script[src*="gsap"], script[src*="lottie"]')
+    );
+    const hasHook =
+      typeof window.seek === "function" ||
+      Boolean(window.__timelines && window.__timelines.main) ||
+      window.READY === true;
+    return hasCustomScript || hasHook;
+  });
 
-  const meta = await page.evaluate(() => {
+  if (expectsCustomReady) {
+    await page.waitForFunction(
+      () => {
+        const hasSeek =
+          typeof window.seek === "function" ||
+          (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
+        return Boolean(hasSeek && window.READY === true);
+      },
+      null,
+      { timeout: 60000 }
+    );
+  } else {
+    // Plain HTML file without window.READY/window.seek: give inline scripts up to 1.5s, otherwise install deterministic shim
+    try {
+      await page.waitForFunction(
+        () => {
+          const hasSeek =
+            typeof window.seek === "function" ||
+            (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
+          return Boolean(hasSeek && window.READY === true);
+        },
+        null,
+        { timeout: 1500 }
+      );
+    } catch {
+      await page.evaluate(() => {
+        const hasSeek =
+          typeof window.seek === "function" ||
+          (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
+        if (!hasSeek || window.READY !== true) {
+          window.__SVS_PLAIN_SHIM = true;
+          const urlParams = new URLSearchParams(window.location.search || "");
+          const shimDur = Number(urlParams.get("dur") || urlParams.get("duration") || window.DUR || 5) || 5;
+          const shimFps = Number(urlParams.get("fps") || 30) || 30;
+          window.__SVS_STAGE_META = window.__SVS_STAGE_META || {
+            width: window.innerWidth || 1080,
+            height: window.innerHeight || 1920,
+            fps: shimFps,
+            duration: shimDur,
+            scenes: [],
+          };
+          const userSeek = typeof window.seek === "function" ? window.seek : null;
+          window.seek = async function (tSec, ft) {
+            const tVal = Math.max(0, Number(tSec) || 0);
+            const tMs = tVal * 1000;
+            if (document.fonts && document.fonts.ready) {
+              await document.fonts.ready.catch(() => {});
+            }
+            if (typeof document.getAnimations === "function") {
+              for (const anim of document.getAnimations()) {
+                try {
+                  if (anim.playState === "running" || anim.playState === "pending") {
+                    anim.pause();
+                  }
+                  anim.currentTime = tMs;
+                } catch {}
+              }
+            }
+            document.documentElement.style.setProperty("--svs-t", String(tVal));
+            if (userSeek) {
+              await userSeek(tVal, ft);
+            } else if (typeof window.onSeek === "function") {
+              await window.onSeek(tVal, ft);
+            }
+            void (document.body && document.body.offsetHeight);
+          };
+          window.READY = true;
+        }
+      });
+    }
+  }
+
+  const pageMeta = await page.evaluate(() => {
     const m = window.__SVS_STAGE_META || {};
     return {
       width: Number(m.width || window.innerWidth || 1080),
@@ -211,14 +285,26 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
       fps: Number(m.fps || 30),
       duration: Number(m.duration || window.DUR || 3),
       scenes: Array.isArray(m.scenes) ? m.scenes : [],
+      plainShim: Boolean(window.__SVS_PLAIN_SHIM),
     };
   });
-  return { context, page, errors, meta };
+  const plainShim = Boolean(pageMeta.plainShim);
+  const meta = {
+    width: pageMeta.width,
+    height: pageMeta.height,
+    fps: pageMeta.fps,
+    duration: pageMeta.duration,
+    scenes: pageMeta.scenes,
+  };
+  return { context, page, errors, meta, plainShim };
 }
 
 async function seekPage(page, t, frameCenterT = null) {
   await page.evaluate(
     async ([curT, ft]) => {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready.catch(() => {});
+      }
       if (typeof window.seek === "function") {
         await window.seek(curT, ft);
       } else if (window.__timelines && window.__timelines.main) {
@@ -226,6 +312,7 @@ async function seekPage(page, t, frameCenterT = null) {
       }
       const imgs = Array.from(document.querySelectorAll("img"));
       await Promise.all(imgs.map((im) => (im.complete ? Promise.resolve() : im.decode().catch(() => {}))));
+      void (document.body && document.body.offsetHeight);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     },
     [t, frameCenterT === null ? t : frameCenterT]
@@ -283,8 +370,20 @@ async function diffPngBuffers(browser, bufA, bufB) {
   );
 }
 
+function resolveFfmpegBin() {
+  const envBin = (process.env.FFMPEG_BIN || "").trim();
+  if (envBin) return envBin;
+  const binName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  const vendorCand = path.resolve(SCRIPT_DIR, "..", "vendor", "bin", binName);
+  if (fs.existsSync(vendorCand)) {
+    const chk = spawnSync(vendorCand, ["-version"], { timeout: 5000, stdio: "ignore" });
+    if (chk.status === 0) return vendorCand;
+  }
+  return "ffmpeg";
+}
+
 function measureSmokePixels(mp4File, frameCount) {
-  const ffmpegBin = process.env.FFMPEG_BIN || "ffmpeg";
+  const ffmpegBin = resolveFfmpegBin();
   const probe = spawnSync(
     ffmpegBin,
     ["-v", "error", "-i", mp4File, "-vf", "scale=64:64,format=gray", "-f", "rawvideo", "-"],
@@ -408,7 +507,7 @@ async function captureSingleTask(browser, task, chromeBin) {
       totalFrames = checkpoints.length;
     }
 
-    const ffmpegBin = process.env.FFMPEG_BIN || "ffmpeg";
+    const ffmpegBin = resolveFfmpegBin();
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const vfList = [];
     if (blurN > 1 && !smokeCheckpoints) {
@@ -449,9 +548,10 @@ async function captureSingleTask(browser, task, chromeBin) {
       ffStderr += d.toString();
     });
 
+    const animMode = opened.plainShim ? "allow" : "disabled";
     const shotOpts = useJpeg && !alpha
-      ? { type: "jpeg", quality: 96, animations: "disabled" }
-      : { type: "png", animations: "disabled", omitBackground: alpha };
+      ? { type: "jpeg", quality: 96, animations: animMode }
+      : { type: "png", animations: animMode, omitBackground: alpha };
     const effectiveBlur = smokeCheckpoints ? 1 : blurN;
     for (let idx = 0; idx < totalFrames; idx++) {
       if (ffClosed || errors.length > 0) break;
@@ -524,18 +624,27 @@ async function runVerifyPureFunction(browser, projectDir, pageName, W, H, queryS
     for (const sc of meta.scenes || []) {
       if (typeof sc.start === "number") ts.push(Number(Math.min(dur - 0.01, sc.start + 0.001).toFixed(4)));
     }
+    const animMode = opened.plainShim ? "allow" : "disabled";
     const checks = [];
     let failed = 0;
-    for (const t of [...new Set(ts)]) {
+    const uniqTs = [...new Set(ts)];
+    if (uniqTs.length > 0) {
+      // Cold warmup pass so Chromium font atlas / GPU glyph cache settles before a1 vs a2/a3
+      for (const warmT of uniqTs) {
+        await seekPage(page, warmT, warmT);
+      }
+      await page.screenshot({ type: "png", animations: animMode });
+    }
+    for (const t of uniqTs) {
       await seekPage(page, t, t);
-      const a1 = await page.screenshot({ type: "png", animations: "disabled" });
+      const a1 = await page.screenshot({ type: "png", animations: animMode });
       await seekPage(page, t, t);
-      const a2 = await page.screenshot({ type: "png", animations: "disabled" });
+      const a2 = await page.screenshot({ type: "png", animations: animMode });
       const jumpT = Number(((t + dur * 0.5) % dur).toFixed(4));
       await seekPage(page, jumpT, jumpT);
-      await page.screenshot({ type: "png", animations: "disabled" });
+      await page.screenshot({ type: "png", animations: animMode });
       await seekPage(page, t, t);
-      const a3 = await page.screenshot({ type: "png", animations: "disabled" });
+      const a3 = await page.screenshot({ type: "png", animations: animMode });
 
       const d12 = await diffPngBuffers(browser, a1, a2);
       const d13 = await diffPngBuffers(browser, a1, a3);
@@ -585,12 +694,13 @@ async function runStillsSheet(browser, projectDir, pageName, W, H, queryStr, mod
       for (let t = 0; t < dur; t += st) times.push([Number(t.toFixed(3)), `${t.toFixed(2)}s`]);
     }
 
+    const animMode = opened.plainShim ? "allow" : "disabled";
     const items = [];
     for (const [t, label] of times) {
       const tt = Math.max(0, Math.min(dur - 0.001, t));
       await seekPage(page, tt, tt);
       const fp = path.join(outDir, `still_${tt.toFixed(3).replace(".", "_")}s.png`);
-      const buf = await page.screenshot({ type: "png", animations: "disabled" });
+      const buf = await page.screenshot({ type: "png", animations: animMode });
       fs.writeFileSync(fp, buf);
       items.push({ t: tt, label, file: fp, b64: buf.toString("base64") });
     }

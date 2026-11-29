@@ -34,6 +34,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from common import (
     DEFAULT_FPS,
+    LEAK_REGEX_PATTERNS,
     SCENE_CUT_THRESHOLD,
     SUBTITLE_DEFAULT_Y_CENTER,
     compute_bt709_luma,
@@ -42,6 +43,7 @@ from common import (
     find_bin,
     find_commercial_font,
     load_style_applied,
+    load_style_spectrum_entry,
     maybe_reexec_in_venv,
     parse_fps,
     read_json,
@@ -122,12 +124,20 @@ DELIVERABLE_SYNC_FILES = (
     "09_title_cover.json",
     "09_publish_copy_pack.md",
     "09_publish_copy_pack.json",
+    "09_publish_ops.md",
     "09_hook_variants.json",
     "05_subtitles.srt",
     "05_subtitle_check.txt",
     "03_blind_audio.m4a",
+    "00_inventory.md",
     "00_contact_sheet.jpg",
     "00_confirm_plan.md",
+    "00_account_positioning.md",
+    "00_account_positioning.json",
+    "00_content_calendar_4w.md",
+    "00_content_calendar_4w.json",
+    "shot_card.md",
+    "shot_card.json",
     "00_script_lint.md",
     "00_口播纯享稿.txt",
     "00_拍摄执行方案.md",
@@ -487,6 +497,35 @@ def record_stop(pipeline_dir: Path, stop_type: str, summary: str = "", rehearsal
         "summary": summary,
         "at": _now_iso(),
         "rehearsal": bool(rehearsal),
+        "source": "human_interaction",
+    })
+    write_json(pipeline_dir / LOCK_FILENAME, st)
+    return st
+
+
+def record_stop_once(pipeline_dir: Path, stop_type: str, summary: str = "", rehearsal: bool = False) -> Dict[str, Any]:
+    """幂等记录打断停点：同 stop_type 同模式已存在时刷新摘要与时间而不重复入列（防返工触发 duplicate_stops）。"""
+    if stop_type not in STOP_TYPES:
+        raise ValueError(f"stop_type 必须为 {STOP_TYPES} 之一")
+    st = _load_lock_state(pipeline_dir)
+    items = st.setdefault("interruptions", [])
+    is_reh = bool(rehearsal)
+    for item in items:
+        if (
+            item.get("source") == "human_interaction"
+            and item.get("type") == stop_type
+            and bool(item.get("rehearsal")) == is_reh
+        ):
+            if summary:
+                item["summary"] = summary
+            item["at"] = _now_iso()
+            write_json(pipeline_dir / LOCK_FILENAME, st)
+            return st
+    items.append({
+        "type": stop_type,
+        "summary": summary,
+        "at": _now_iso(),
+        "rehearsal": is_reh,
         "source": "human_interaction",
     })
     write_json(pipeline_dir / LOCK_FILENAME, st)
@@ -1299,6 +1338,14 @@ def tidy_workspace(
     return rep
 
 
+def _safe_style_label(style_id: str, track: str) -> str:
+    entry = load_style_spectrum_entry(style_id) if style_id else None
+    name = str((entry or {}).get("style_name_cn") or "").strip()
+    if name and not any(re.search(p, name, re.IGNORECASE) for p in LEAK_REGEX_PATTERNS):
+        return name
+    return "门店实在实景款" if track == "store" else "个人清亮口播款"
+
+
 def render_progress_card(
     pipeline_dir: Path,
     user_type: Optional[str] = None,
@@ -1561,16 +1608,17 @@ def render_progress_card(
         if _sid_applied:
             from style_lock import audit_pipeline as _audit_style_lock
             _sl = _audit_style_lock(pipeline_dir)
+            _style_label = _safe_style_label(_sid_applied, eff_track)
             if _sl.get("ok"):
                 _waived = _sl.get("waived") or []
                 style_line = (
-                    f"🎨 **画面样式**：`{_sid_applied}` 完全按你选的这套执行"
+                    f"🎨 **画面样式**：`{_style_label}` 完全按你选的这套执行"
                     + (f"（你同意过的偏离：{', '.join(_waived)}）" if _waived else "，一个字都没改")
                 )
             else:
                 _names = "、".join(d["cn"] for d in (_sl.get("deviations") or [])[:3])
                 style_line = (
-                    f"🎨 **画面样式**：`{_sid_applied}` 有 {len(_sl.get('deviations') or [])} 处不是这套标准里的值"
+                    f"🎨 **画面样式**：`{_style_label}` 有 {len(_sl.get('deviations') or [])} 处不是这套标准里的值"
                     f"（{_names}），我没经你同意不该这么改 → 先说要不要改回去"
                 )
     except Exception:
@@ -1628,6 +1676,7 @@ def main() -> None:
     p_rs.add_argument("--type", required=True, choices=STOP_TYPES)
     p_rs.add_argument("--summary", default="")
     p_rs.add_argument("--rehearsal", action="store_true")
+    p_rs.add_argument("--once", action="store_true", help="幂等写入：同停点存在时仅更新摘要而不重复入列")
 
     p_as = sub.add_parser("audit-stops")
     p_as.add_argument("--pipeline-dir", required=True)
@@ -1678,7 +1727,8 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.cmd == "record-stop":
-        st = record_stop(Path(args.pipeline_dir), args.type, args.summary, args.rehearsal)
+        fn = record_stop_once if args.once else record_stop
+        st = fn(Path(args.pipeline_dir), args.type, args.summary, args.rehearsal)
         print(f"[workflow] 已记录停点 {args.type} ({len(st['interruptions'])}/{BUDGET})")
     elif args.cmd == "audit-stops":
         res = audit_stops(Path(args.pipeline_dir), require_all=args.require_all)

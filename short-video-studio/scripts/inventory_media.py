@@ -27,6 +27,7 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from common import (
     ALL_MEDIA_EXTS,
+    DELIVERABLE_META_RE,
     MEDIA_EXTS,
     ensure_image_decodable,
     WORK_DIR_NAME,
@@ -673,59 +674,263 @@ def _assess_av_grades(
     return audio_grade, video_grade, reasons
 
 
+def _humanize_md_clip_name(
+    name: str,
+    *,
+    clip: Optional[Dict[str, Any]] = None,
+    index: Optional[int] = None,
+) -> str:
+    """将含相机编号/内部工程前缀（如 broll_/code_broll_/DJI_）的文件名转成面向用户的大白话标签，00_inventory.json 原路径不变。"""
+    raw = str(name or "").strip()
+    if not raw or not DELIVERABLE_META_RE.search(raw):
+        return raw
+    role = str((clip or {}).get("suggested_role") or "")
+    prefix = "出镜镜头" if role == "a_roll_candidate" else "补拍画面"
+    idx_tag = f"#{index}" if index is not None else ""
+    zh_tags = [
+        str(t).strip()
+        for t in ((clip or {}).get("scene_tags_zh") or (clip or {}).get("semantic_tags") or [])
+        if str(t).strip() and not DELIVERABLE_META_RE.search(str(t))
+    ]
+    if zh_tags:
+        label = f"{prefix}{idx_tag}（{zh_tags[0][:8]}）"
+    else:
+        stem = Path(raw).stem
+        cleaned = re.sub(
+            r"(?i)^(?:code[_-]?b[_-]?roll|b[_-]?roll|a[_-]?roll|dji|img|mvi|dsc)[_-]*",
+            "",
+            stem,
+        ).strip("_- ")
+        if cleaned and not DELIVERABLE_META_RE.search(cleaned):
+            label = f"{prefix}{idx_tag}（{cleaned[:14]}）"
+        else:
+            label = f"{prefix}{idx_tag}" if idx_tag else f"该{prefix}"
+    if DELIVERABLE_META_RE.search(label):
+        return f"第{index}条素材" if index is not None else "部分镜头"
+    return label
+
+
+def _extract_inventory_visual_profile(clips: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """从盘点镜头中汇总真实观测到的主体、场景、光线、景别与动作特征。"""
+    generic_tags = {
+        "真人出镜", "空镜特写", "暗调质感", "明亮环境", "环境空镜", "人物出镜",
+        "特写", "空镜", "中景", "全景", "实拍", "镜头", "片段", "视频",
+    }
+    usable = [c for c in clips if c.get("video_grade") != "ng"]
+    subjects: List[str] = []
+    seen_subj: set[str] = set()
+    ocr_samples: List[str] = []
+    seen_ocr: set[str] = set()
+    dark_cnt = bright_cnt = backlit_cnt = over_cnt = 0
+    closeup_cnt = medium_cnt = wide_cnt = 0
+    moving_cnt = action_apex_cnt = face_cnt = 0
+    shaky_names: List[str] = []
+    dark_names: List[str] = []
+    blurry_names: List[str] = []
+
+    def _add_subj(tok: str) -> None:
+        s = str(tok or "").strip()
+        if not s or len(s) < 2 or s in generic_tags or s in seen_subj:
+            return
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", s):
+            return
+        seen_subj.add(s)
+        subjects.append(s)
+
+    for c in usable:
+        desc = str(c.get("description") or "").strip()
+        if desc:
+            _add_subj(desc[:18])
+        for t in (c.get("scene_tags_zh") or []):
+            _add_subj(str(t))
+        for t in (c.get("manual_tags") or []):
+            _add_subj(str(t))
+        for t in (c.get("semantic_tags") or []):
+            _add_subj(str(t))
+        for txt in (c.get("ocr_texts") or []):
+            ts = str(txt or "").strip()
+            if len(ts) >= 2 and ts not in seen_ocr and not re.fullmatch(r"[A-Za-z0-9_.-]+", ts):
+                seen_ocr.add(ts)
+                ocr_samples.append(ts[:16])
+
+        q = c.get("quality") or {}
+        exp = str(q.get("exposure") or "normal")
+        luma = q.get("avg_luma")
+        if exp == "underexposed" or (isinstance(luma, (int, float)) and luma < 85):
+            dark_cnt += 1
+            dark_names.append(str(c.get("filename") or ""))
+        elif exp == "overexposed":
+            over_cnt += 1
+        elif exp == "high_contrast_backlit":
+            backlit_cnt += 1
+            dark_names.append(str(c.get("filename") or ""))
+        elif isinstance(luma, (int, float)) and luma > 165:
+            bright_cnt += 1
+
+        shot = str(c.get("shot_size") or "medium")
+        if shot == "closeup":
+            closeup_cnt += 1
+        elif shot == "wide":
+            wide_cnt += 1
+        else:
+            medium_cnt += 1
+
+        if str(c.get("camera_motion") or "static") != "static":
+            moving_cnt += 1
+        if float(c.get("action_apex_sec") or 0.0) > 0.0:
+            action_apex_cnt += 1
+        if c.get("faces"):
+            face_cnt += 1
+        if float(c.get("stability_score") or 1.0) < 0.55:
+            shaky_names.append(str(c.get("filename") or ""))
+        sharp = float(c.get("sharpness_score") or 0.0)
+        if 0.0 < sharp < 22.0:
+            blurry_names.append(str(c.get("filename") or ""))
+
+    if backlit_cnt >= max(1, len(usable) // 2):
+        lighting_style = "逆光高反差（适合情绪氛围或剪影开场，人物出镜需补正面光）"
+        lighting_short = "逆光强对比"
+    elif dark_cnt > bright_cnt and dark_cnt >= max(1, len(usable) // 2):
+        lighting_style = "暗调质感（适合讲深夜备料、厚重工艺或硬核内幕）"
+        lighting_short = "暗调质感"
+    elif over_cnt >= max(1, len(usable) // 2):
+        lighting_style = "高光偏亮（建议略压亮部，突出细节质感）"
+        lighting_short = "偏亮高光"
+    elif bright_cnt >= max(1, len(usable) // 2):
+        lighting_style = "明亮通透（适合清清楚楚晒材质、比细节、讲干货）"
+        lighting_short = "明亮通透"
+    else:
+        lighting_style = "光线自然均衡（实拍真实感强）"
+        lighting_short = "自然光"
+
+    return {
+        "usable_count": len(usable),
+        "subjects": subjects[:8],
+        "ocr_samples": ocr_samples[:4],
+        "lighting_style": lighting_style,
+        "lighting_short": lighting_short,
+        "shot_counts": {"closeup": closeup_cnt, "medium": medium_cnt, "wide": wide_cnt},
+        "moving_count": moving_cnt,
+        "action_apex_count": action_apex_cnt,
+        "face_clip_count": face_cnt,
+        "shaky_names": [x for x in shaky_names if x][:3],
+        "dark_names": [x for x in dark_names if x][:3],
+        "blurry_names": [x for x in blurry_names if x][:3],
+    }
+
+
 def recommend_angle(
     clips: List[Dict[str, Any]],
     track: str,
     raw_intel: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """结合素材盘点与一手客户原材 00_raw_intel.json，反推最稳妥的选题结构建议。"""
+    """结合盘点画面主体/场景/光线/景别/动作特征与一手原材 00_raw_intel.json，反推具体贴合的选题与拍摄建议。"""
     has_aroll = any(c["suggested_role"] == "a_roll_candidate" and c.get("video_grade") != "ng" for c in clips)
     total_dur = round(sum(c["duration_sec"] for c in clips), 2)
     broll_count = sum(1 for c in clips if c["suggested_role"] == "b_roll_candidate" and c.get("video_grade") != "ng")
 
-    pain_kws = (raw_intel or {}).get("pain_keywords", [])
-    questions = (raw_intel or {}).get("customer_questions", [])
+    pain_kws = [str(k).strip() for k in ((raw_intel or {}).get("pain_keywords") or []) if str(k).strip()]
+    questions = [str(q).strip() for q in ((raw_intel or {}).get("customer_questions") or []) if str(q).strip()]
     proof_cnt = len((raw_intel or {}).get("proof_assets", []))
+
+    vp = _extract_inventory_visual_profile(clips)
+    subjs = vp["subjects"]
+    ocrs = vp["ocr_samples"]
+    subj_str = "、".join(subjs[:3]) if subjs else ("实拍出镜现场" if has_aroll else "真实工作场景")
+    lead_subj = subjs[0] if subjs else (pain_kws[0] if pain_kws else ("出镜现场" if has_aroll else "实景特写"))
+    sc = vp["shot_counts"]
+    has_action = vp["action_apex_count"] > 0 or vp["moving_count"] > 0
+    action_phrase = "动态操作瞬间" if has_action else ("近距离特写" if sc["closeup"] > 0 else "现场实景画面")
+    light_short = vp["lighting_short"]
+    ocr_hint = f"（画面中还拍到了「{ocrs[0]}」等真实字样可作凭据）" if ocrs else ""
 
     if track == "store":
         if has_aroll:
-            formula = "晒真实产品和凭据细节 → 亮出老板脾气和做事底线 → 让人信你愿意进店"
-            hook = f"开头直接回应客人最担心的事「{questions[0][:22]}」" if questions else "开头先说一句反常识真话，或直接点破客人最怕踩的坑（例如：干这行这么多年，只守一条底线…）"
-            a_level = "建信任（让人记住你靠谱）/ 打消顾虑（促人咨询进店）"
-            script_type = "给进店理由 / 晒干活过程"
-            viral_element = "算钱对比 / 揭秘内幕"
+            formula = (
+                f"先用「{lead_subj}」{light_short}{action_phrase}留住同城路人 → "
+                f"真人出镜结合「{subj_str}」讲透门道与真成本{ocr_hint} → "
+                "结尾亮出老板做事底线和具体到店/咨询理由"
+            )
+            if questions:
+                hook = f"开头一边切「{lead_subj}」{action_phrase}，一边直接回应客人最担心的事「{questions[0][:22]}」"
+            elif pain_kws:
+                hook = f"开头先给「{lead_subj}」真实近景，直接点破客人常踩的「{pain_kws[0][:12]}」误区"
+            else:
+                hook = f"前 3 秒把最抓眼的「{lead_subj}」{action_phrase}推到最前，配一句直击成本或选料的老板真话"
+            a_level = "建信任（用实景与门道让人记住你靠谱）/ 促咨询进店"
+            script_type = f"围绕「{lead_subj}」晒干活门道 / 算成本对比"
+            viral_element = "真凭实据算细账 / 反常识内幕" if (proof_cnt > 0 or ocrs) else "过程拆解 / 真假细节对比"
         else:
-            formula = "借同城或行业大家关心的话题拉人 → 配高质感细节画面和实景 → 配音讲透门道 → 结尾亮出老板底线"
-            hook = "第一眼给最带劲的真实特写画面，配一句让人意外的行业真话"
-            a_level = "拉新（让更多同城路人刷到认识你）"
-            script_type = "晒干活过程 / 聊本地同城"
-            viral_element = "前后反差 / 稀奇内幕"
+            formula = (
+                f"前 3 秒用「{lead_subj}」{light_short}{action_phrase}打头阵 → "
+                f"依次串联「{subj_str}」细节画面配音讲清工艺与门道{ocr_hint} → "
+                "结尾给出同城客人一看就懂的选择标准"
+            )
+            if questions:
+                hook = f"第一眼放「{lead_subj}」{action_phrase}，画外音直接答「{questions[0][:22]}」"
+            else:
+                hook = f"第一眼直接切「{lead_subj}」{light_short}{action_phrase}，配一句让人意外的行业实话"
+            a_level = "同城拉新（靠真实画面留住附近路人）"
+            script_type = f"「{lead_subj}」无出镜实景解说 / 同城避坑"
+            viral_element = "过程前后反差 / 行家选料门道"
     else:
         if has_aroll:
-            formula = "用大家最关心的话题把人拉住 → 讲具体事件和细节筛出对口观众 → 顺带立住个人观点 → 抛问题让评论区聊起来"
-            hook = f"直接拿评论区大家追问最多的问题「{questions[0][:22]}」反着讲" if questions else "开头用「别再……」反常识句式，直接打掉外行常想错的误区"
-            a_level = "拉新（让更多人认识你）/ 建信任（记住你的观点）"
-            script_type = "聊行业看法 / 教实用知识"
-            viral_element = "前后反差 / 揭秘内幕"
+            formula = (
+                f"前 3 秒从「{lead_subj}」切入点破大众误区 → "
+                f"穿插「{subj_str}」真实画面讲清具体经历与关键细节{ocr_hint} → "
+                "给出可照着做的判断标准，并留一个问题让评论区争起来"
+            )
+            if questions:
+                hook = f"出镜直接拿大家追问最多的「{questions[0][:22]}」反着讲，同时穿插「{lead_subj}」画面"
+            elif pain_kws:
+                hook = f"开头用「别再……」句式打掉关于「{pain_kws[0][:12]}」的常见错觉，顺势带出「{lead_subj}」"
+            else:
+                hook = f"前 3 秒紧扣「{lead_subj}」抛一个反常识结论，靠「{light_short}」实拍增强现场说服力"
+            a_level = "拉新涨粉（3 秒留住泛流量观众）/ 立住个人观点"
+            script_type = f"围绕「{lead_subj}」聊真实踩坑与实操方法"
+            viral_element = "反常识观点 / 过程前后对照"
         else:
-            formula = "开头先留悬念或抛狠数字 → 跟着配音节奏切画面和数据图 → 结尾给一句能带走的大白话总结"
-            hook = "把最狠的数字或付出代价才明白的事直接放第一句"
-            a_level = "拉新（让更多人刷到认识你）"
-            script_type = "教实用知识 / 晒干活过程"
-            viral_element = "算钱对比 / 吐槽踩坑"
+            formula = (
+                f"开头用「{lead_subj}」{action_phrase}抛一个狠数字或悬念 → "
+                f"跟着节奏切换「{subj_str}」画面与重点拆解卡{ocr_hint} → "
+                "结尾收成一句观众能转发收藏的干货口诀"
+            )
+            hook = f"第一帧先给「{lead_subj}」{light_short}{action_phrase}，直接抛出最关键的结果或代价数字"
+            a_level = "泛流量拉新（纯画面强节奏抓停留与收藏）"
+            script_type = f"「{lead_subj}」主题快节奏图解与实景拆解"
+            viral_element = "代价对比 / 清单拆解"
 
-    missing_alert = []
+    missing_alert: List[str] = []
+    shooting_suggestions: List[str] = []
     if broll_count < 2:
-        missing_alert.append("可用的细节特写和环境补拍画面偏少，后续剪辑会自动补上文字和数据图表画面，确保开头 3 秒有节奏变化")
+        missing_alert.append(f"当前可穿插的细节特写和环境画面仅 {broll_count} 条，剪辑时会自动补入重点文字卡和图解画面，保证前 3 秒有变化")
+    if sc["closeup"] == 0 and vp["usable_count"] > 0:
+        shooting_suggestions.append(f"目前画面以中远景为主、缺少贴近拍「{lead_subj}」细节的特写镜头，下次补拍 2–3 条 3 秒以上的手部操作或成品近景会更抓人")
+    if sc["wide"] == 0 and track == "store" and vp["usable_count"] > 0:
+        shooting_suggestions.append("缺少交待店铺环境与真实门面的大景画面，顺手拍一条 3 秒环境扫镜能让本地客人更放心")
     if not has_aroll:
-        missing_alert.append("缺少清晰真人说话素材，后续会自动用文案配音或引导补录人声")
-    if proof_cnt == 0 and track == "store":
-        missing_alert.append("还没放进货单、称重或前后对比等实拍凭据，补拍几张会让客人更信你")
+        missing_alert.append("缺少清晰真人说话素材，后续会自动走文案配音或引导补录一句开头口播")
+    if vp["dark_names"]:
+        dark_disp = ", ".join(_humanize_md_clip_name(n) for n in vp["dark_names"])
+        shooting_suggestions.append(f"部分素材偏暗或逆光（{dark_disp}），后期会自动提亮保人脸；下次拍摄尽量让主角面向窗户或补一盏面光")
+    if vp["shaky_names"]:
+        shaky_disp = ", ".join(_humanize_md_clip_name(n) for n in vp["shaky_names"])
+        shooting_suggestions.append(f"检测到个别镜头手持晃动偏大（{shaky_disp}），系统已自动避开晃动段起剪，下次可用双手稳住或垫高手机")
+    if vp["blurry_names"]:
+        blurry_disp = ", ".join(_humanize_md_clip_name(n) for n in vp["blurry_names"])
+        shooting_suggestions.append(f"少数片段偏糊（{blurry_disp}），拍摄前擦下镜头并点一下屏幕对焦再开拍")
+    if proof_cnt == 0 and track == "store" and not ocrs:
+        missing_alert.append("还没拍到进货单、价目牌或前后对比等实拍凭据，补拍 1–2 张能明显提高私信和到店率")
+    if not shooting_suggestions and vp["usable_count"] > 0:
+        shooting_suggestions.append(
+            f"现有素材光线与景别搭配较完整（{light_short}，含特写 {sc['closeup']} 条 / 中景 {sc['medium']} 条 / 全景 {sc['wide']} 条），可直接进入音画剪辑"
+        )
 
     return {
         "track": track,
         "total_raw_duration_sec": total_dur,
         "has_usable_aroll": has_aroll,
+        "observed_features": vp,
         "recommended_5a_level": a_level,
         "recommended_script_type": script_type,
         "recommended_viral_element": viral_element,
@@ -733,6 +938,7 @@ def recommend_angle(
         "recommended_hook": hook,
         "raw_pain_keywords_used": pain_kws[:6],
         "proof_assets_count": proof_cnt,
+        "shooting_suggestions": shooting_suggestions,
         "gaps_and_remedy": missing_alert,
     }
 
@@ -1168,7 +1374,7 @@ def render_markdown_summary(data: Dict[str, Any]) -> str:
         f"- **建议靠什么吸引人**：{rec.get('recommended_viral_element', '算钱对比 / 前后反差')}",
         "- **需要你顺手补一句的素材**：" + (
             f"{len(data.get('untagged_broll') or [])} 条（文件名和画面都读不出内容，已生成填空骨架："
-            f"{data.get('notes_skeleton') or '（写不出，见上面的警告）'}，一行填一句就行；"
+            f"{(WORK_DIR_NAME + '/' + Path(data['notes_skeleton']).name) if data.get('notes_skeleton') else '（写不出，见上面的警告）'}，一行填一句就行；"
             "不填的话剪辑时这些画面跟口播对不上，系统会照实标出来，不会瞎配）"
             if data.get("untagged_broll") else "无，素材侧都有可读的内容线索"
         ),
@@ -1177,22 +1383,36 @@ def render_markdown_summary(data: Dict[str, Any]) -> str:
         "",
         "## 素材明细与画面体检表",
         "",
-        "| 文件名 | 尺寸/旋转 | 时长 | 色彩/帧率 | 最佳起剪点 | 清晰度/稳度 | 画面里有什么 | 建议当什么用 | 体检提示 |",
+        "| 素材 | 尺寸/旋转 | 时长 | 色彩/帧率 | 最佳起剪点 | 清晰度/稳度 | 画面里有什么 | 建议当什么用 | 体检提示 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- | :--- |",
     ]
-    for c in data["clips"]:
+    for idx_c, c in enumerate(data["clips"], start=1):
         diag = "；".join(c["issues"]) if c["issues"] else "正常可用"
         hdr_tag = "高动态(自动还原)" if c["color_meta"]["is_hdr"] else "标准"
         vfr_tag = "变帧(需统一)" if c["is_vfr"] else "稳帧"
         tags_str = ",".join([*c["semantic_tags"][:4], *([c["description"]] if c.get("description") else [])]) or "-"
         face_str = f"{len(c['faces'])}人出镜" if c["faces"] else "无人物正脸"
         dim_str = f"{c['width']}x{c['height']}" + (f"({c.get('rotation_deg',0)}°)" if c.get("rotation_deg") else "")
+        disp_name = _humanize_md_clip_name(c["filename"], clip=c, index=idx_c)
         lines.append(
-            f"| `{c['filename']}` | {dim_str} | {c['duration_sec']}s | {hdr_tag}/{vfr_tag} | "
+            f"| `{disp_name}` | {dim_str} | {c['duration_sec']}s | {hdr_tag}/{vfr_tag} | "
             f"{c['best_in_sec']:.2f}s | {c['sharpness_score']:.0f}/{c['stability_score']:.2f} | "
             f"{face_str}({tags_str}) | "
             f"{'真人出镜说话' if c['suggested_role']=='a_roll_candidate' else '细节特写/环境补拍'} | {diag} |"
         )
+    if rec.get("observed_features"):
+        obs = rec["observed_features"]
+        sc = obs.get("shot_counts") or {}
+        subjs_s = "、".join(obs.get("subjects") or []) or "待补画面说明"
+        lines.extend([
+            "",
+            "## 画面实测特征与拍摄建议",
+            f"- **拍到的核心主体/场景**：{subjs_s}",
+            f"- **整体光线与影调**：{obs.get('lighting_style', '自然光')}",
+            f"- **景别与动作分布**：特写 {sc.get('closeup', 0)} 条 · 中景 {sc.get('medium', 0)} 条 · 全景 {sc.get('wide', 0)} 条 · 带运镜 {obs.get('moving_count', 0)} 条 · 带动作峰值 {obs.get('action_apex_count', 0)} 条",
+        ])
+        for sug in (rec.get("shooting_suggestions") or []):
+            lines.append(f"- **拍摄建议**：{sug}")
     if rec["gaps_and_remedy"]:
         lines += ["", "## 素材缺口与自动补救建议"] + [f"- {g}" for g in rec["gaps_and_remedy"]]
     return "\n".join(lines) + "\n"

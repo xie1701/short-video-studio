@@ -204,8 +204,9 @@ def _normalize_bgm_ref_level(
     bgm_arr: np.ndarray,
     target_rms_db: float = -14.5,
     floor_trigger_db: float = -16.0,
+    ceiling_trigger_db: float = -12.5,
 ) -> tuple:
-    """将偏安静的源片提取 BGM（如 -24dB 抒情前奏）参考归一至 -14.5dB 并软限幅护峰。"""
+    """将偏安静的 BGM 抬升至参考电平，并将过响 BGM（>-12.5dB）压回 -14.5dB 保护人声可懂度。"""
     if bgm_arr.size == 0:
         return bgm_arr, 0.0
     nz = np.abs(bgm_arr) > 0.002
@@ -213,8 +214,14 @@ def _normalize_bgm_ref_level(
         return bgm_arr, 0.0
     act_rms = float(np.sqrt(np.mean(bgm_arr[nz].astype(np.float64) ** 2)))
     act_rms_db = 20.0 * math.log10(max(1e-6, act_rms))
-    if act_rms_db >= floor_trigger_db or act_rms_db <= -42.0:
+    if act_rms_db <= -42.0 or (floor_trigger_db <= act_rms_db <= ceiling_trigger_db):
         return bgm_arr, 0.0
+    if act_rms_db > ceiling_trigger_db:
+        gain_db = max(-18.0, target_rms_db - act_rms_db)
+        if abs(gain_db) < 0.25:
+            return bgm_arr, 0.0
+        attenuated = (bgm_arr.astype(np.float32) * float(10.0 ** (gain_db / 20.0))).astype(np.float32)
+        return attenuated, round(gain_db, 2)
     gain_db = min(14.0, max(0.0, target_rms_db - act_rms_db))
     if gain_db < 0.25:
         return bgm_arr, 0.0
@@ -511,6 +518,11 @@ def run_step8(
         v_rms = float(np.sqrt(np.mean((voice_arr[act_mask] * 0.95) ** 2) + 1e-12))
         b_rms = float(np.sqrt(np.mean(ducked_bgm[act_mask] ** 2) + 1e-12))
         voice_bgm_snr_db = round(20.0 * math.log10(max(1e-6, v_rms) / max(1e-6, b_rms)), 2)
+        if voice_bgm_snr_db < 10.5:
+            trim_db = 11.0 - voice_bgm_snr_db
+            ducked_bgm = (ducked_bgm * float(10.0 ** (-trim_db / 20.0))).astype(np.float32)
+            b_rms = float(np.sqrt(np.mean(ducked_bgm[act_mask] ** 2) + 1e-12))
+            voice_bgm_snr_db = round(20.0 * math.log10(max(1e-6, v_rms) / max(1e-6, b_rms)), 2)
     else:
         voice_bgm_snr_db = 20.0
 

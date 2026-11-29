@@ -86,22 +86,91 @@
         const c = K.ctx;
         const cx = W / 2;
 
-        // 1) 主体视觉（与成片一致的发光材质球 + 光环 + 亮核）
+        // 1) 主题自适应高质感图形层次（彻底去除写死星球与椭圆轨道，按内容类型呈现数据/结构视觉）
         const sx = Math.min(SAFE_X[1] - LAY.gr * 0.92, Math.max(SAFE_X[0] + LAY.gr * 0.92, LAY.gx));
-        K.drawHalo(c, sx, LAY.gy, LAY.gr * 1.45, 0.26, K.P.accent);
-        for (let i = 0; i < 4; i++) {
-          c.save();
-          c.translate(sx, LAY.gy);
-          c.scale(1, 0.46);
-          c.strokeStyle = K.rgba(i === 1 ? K.P.accent2 : K.P.accent, 0.54 - i * 0.11);
-          c.lineWidth = 2.0;
+        const theme = String(DATA.visual_theme || "editorial").toLowerCase();
+        K.drawHalo(c, sx, LAY.gy, LAY.gr * 1.42, 0.24, K.P.accent);
+
+        // 局部精密参考坐标框
+        c.save();
+        const boxW = LAY.gr * 1.62;
+        const boxH = LAY.gr * 1.18;
+        const bx0 = sx - boxW / 2;
+        const by0 = LAY.gy - boxH / 2;
+        c.fillStyle = "rgba(10, 16, 30, 0.62)";
+        c.strokeStyle = K.rgba(K.P.accent, 0.34);
+        c.lineWidth = 2;
+        c.beginPath();
+        c.roundRect(bx0, by0, boxW, boxH, 24);
+        c.fill();
+        c.stroke();
+
+        // 内嵌坐标细栅格
+        c.strokeStyle = K.rgba(K.P.ink, 0.08);
+        c.lineWidth = 1;
+        for (let gi = 1; gi <= 3; gi++) {
+          const gy = by0 + (boxH * gi) / 4;
           c.beginPath();
-          c.arc(0, 0, LAY.gr * (0.64 + i * 0.22), 0, S.TAU);
+          c.moveTo(bx0 + 24, gy);
+          c.lineTo(bx0 + boxW - 24, gy);
           c.stroke();
-          c.restore();
         }
-        K.drawMaterialOrb(c, sx, LAY.gy, LAY.gr * 0.56, { color: K.P.accent, atmo: 1.0 });
-        K.drawCore(c, sx + LAY.gr * 0.62, LAY.gy - LAY.gr * 0.2, LAY.gr * 0.06, 1.0, K.P.accent2);
+
+        if (theme === "ring" || theme === "proportion") {
+          // 扁平 2D 结构占比仪表弧（非星球椭圆轨道）
+          const r = LAY.gr * 0.42;
+          c.beginPath();
+          c.arc(sx, LAY.gy + 8, r, 0, S.TAU);
+          c.strokeStyle = K.rgba(K.P.sub, 0.25);
+          c.lineWidth = 22;
+          c.stroke();
+          c.beginPath();
+          c.arc(sx, LAY.gy + 8, r, -Math.PI / 2, Math.PI * 0.68);
+          c.strokeStyle = K.P.accent2;
+          c.lineWidth = 22;
+          c.lineCap = "round";
+          c.stroke();
+          K.drawCore(c, sx + Math.cos(Math.PI * 0.68) * r, LAY.gy + 8 + Math.sin(Math.PI * 0.68) * r, 10, 0.95, "#ffffff");
+        } else if (theme === "flow") {
+          // 三阶递进节点与发光链路
+          const nodes = [
+            [bx0 + boxW * 0.22, by0 + boxH * 0.68],
+            [bx0 + boxW * 0.50, by0 + boxH * 0.46],
+            [bx0 + boxW * 0.78, by0 + boxH * 0.28],
+          ];
+          K.drawLuminousLine(c, nodes, K.P.accent, 3.2, 0.92);
+          nodes.forEach((pt, idx) => {
+            const isPeak = idx === nodes.length - 1;
+            K.drawCore(c, pt[0], pt[1], isPeak ? 12 : 8, 1.0, isPeak ? K.P.accent2 : K.P.accent);
+          });
+        } else {
+          // 默认 / 对比趋势图谱：阶梯对比柱 + 发光趋势折线 + 高亮信号节点
+          const barCount = 4;
+          const slotW = (boxW - 88) / barCount;
+          const barW = slotW * 0.56;
+          const baseLineY = by0 + boxH - 44;
+          const heights = [0.34, 0.52, 0.44, 0.80];
+          const linePts = [];
+          for (let bi = 0; bi < barCount; bi++) {
+            const bh = (boxH - 104) * heights[bi];
+            const rx = bx0 + 44 + bi * slotW + (slotW - barW) / 2;
+            const ry = baseLineY - bh;
+            const isHi = bi === barCount - 1;
+            const col = isHi ? K.P.accent2 : K.P.accent;
+            const grad = c.createLinearGradient(rx, ry, rx, baseLineY);
+            grad.addColorStop(0, K.rgba(col, isHi ? 0.92 : 0.72));
+            grad.addColorStop(1, K.rgba(col, 0.14));
+            c.fillStyle = grad;
+            c.beginPath();
+            c.roundRect(rx, ry, barW, bh, 10);
+            c.fill();
+            linePts.push([rx + barW / 2, ry - 14]);
+          }
+          K.drawLuminousLine(c, linePts, K.P.accent2, 2.8, 0.9);
+          const peakPt = linePts[linePts.length - 1];
+          K.drawCore(c, peakPt[0], peakPt[1], 11, 1.0, K.P.accent2);
+        }
+        c.restore();
         checkBounds("subject", sx - LAY.gr * 0.88, sx + LAY.gr * 0.88);
 
         // 2) 三层文字：钩子句 / 发光金句主标题 / 片名

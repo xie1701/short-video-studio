@@ -24,7 +24,7 @@
    - Step 3 锁定纯语音 + CC0 真实录制配乐节拍（支持开场/正文双段配乐切换、真实波形起拍校准、语音岛静音中段切点微调），后续切镜、顺滑转场、特写动作声轻混与音效花字严格绑定音频事件帧。
    - 字幕四端（MP4 / 剪映 / HyperFrames / 质检）强锁 `X = 540px` 正中对称带 `[220, 860]`（宽 `640px`）与 `Y = 1310px` 基准，7 点自动避脸不撞点赞按钮。
 5. **独立黑盒裁判与一页式盲审取证包**
-   - 每次出片自动跑全套白盒契约 + 单遍解码黑盒校验（`-14.0 ±1.5 LUFS`、True Peak `≤ -1.0 dBTP`、单帧黑屏、含尾段的长静音检测、残留重说扫描、540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听与商用授权清查），同时生成《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg` + `09_cover_360px_feed.jpg` 手机信息流小图预览）。
+   - 每次出片自动跑全套白盒契约 + 单遍解码黑盒校验（`-14.0 ±1.5 LUFS`、True Peak `≤ -0.5 dBTP`、单帧黑屏、含尾段的长静音检测、残留重说扫描、540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听、`jianying_native` 原生草稿与商用授权清查，以及最多 3 次打断上限审计 `interrupt_budget`），同时生成《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg` + `09_cover_360px_feed.jpg` 手机信息流小图预览）。
 
 ---
 
@@ -81,8 +81,17 @@ cd short-video-studio
      --comments-file ./comments.txt --proof-dir ./proofs --script-json ./script.json \
      --track store --output ./my_video/pipeline/00_raw_intel.json
    ```
-2. **生成手机拍摄任务卡（入口 1）**
+2. **从零起号定位、4 周日历与手机拍摄任务卡（入口 1）**
    ```bash
+   # 一键生成主页四件套定位 + 4周大白话日历 + 首条口播稿 + 手机拍摄卡 + 开拍前确认单
+   python3 short-video-studio/scripts/run_pipeline.py \
+     --account demo --entry new --track store --industry catering --stage 1 --offer "现炒牛油火锅"
+
+   # 或单独调用账号定位与 4 周日历策划脚本
+   python3 short-video-studio/scripts/plan_account_calendar.py \
+     --pipeline-dir ./my_video/pipeline --track store --industry catering --stage 1
+
+   # 单独生成带 SVG 构图示意的手机拍摄任务卡
    python3 short-video-studio/scripts/generate_shot_card.py \
      --output ./my_video/shot_card.md --title "花300万砸200平纯手工厨房" --track store --industry catering
    ```
@@ -114,7 +123,7 @@ cd short-video-studio
    # 先出文案与剪辑方案确认单（不直接开剪，含缺镜排查与耗时预估）
    python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode plan-only
 
-   # 一键正式出片（全仓默认 style_01 门店爆款原生风，支持 --keep-edl / --no-flower-text / --agent cola）
+   # 一键正式出片（全仓默认 style_01 门店爆款原生风，支持 --pro-director / --non-interactive / --keep-edl / --no-flower-text / --agent cola）
    python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode full --style-id style_01 --benchmark ./benchmark.mp4
 
    # 构建 macOS / Windows 离线全依赖分发 ZIP 包（含 Python 轮子 + Whisper 模型）

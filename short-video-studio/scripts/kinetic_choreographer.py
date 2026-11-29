@@ -33,8 +33,10 @@ from common import (  # noqa: E402
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    contrast_ratio,
     find_commercial_font,
     find_source_font,
+    hex_to_rgba,
     local_assets_dir,
     read_json,
 )
@@ -167,6 +169,23 @@ def get_style_dna(style_id: str) -> Optional[Dict[str, Any]]:
     sub_spec = entry.get("subtitle_spec") or {}
     f_cands = list(sub_spec.get("font_candidates") or []) or ["SourceHanSansCN-Bold.otf", "AlimamaShuHeiTi-Bold.otf"]
     kw_col = str(sub_spec.get("keyword_color") or "#FFBF17")
+    pill_bg = "#18181B"
+    red_col = "#B71C1C"
+    try:
+        from style_visual_truth import get_visual_truth
+        _vt_entry = get_visual_truth(sid) or {}
+        _vt_acc = str((_vt_entry.get("diagram_theme") or {}).get("accent") or "").strip()
+        _vt_kw = str((_vt_entry.get("subtitle_patch") or {}).get("keyword_color") or "").strip()
+    except Exception:
+        _vt_acc, _vt_kw = "", ""
+    _bg_rgb = hex_to_rgba(pill_bg)[:3]
+    if contrast_ratio(hex_to_rgba(kw_col)[:3], _bg_rgb) < 4.5:
+        for _cand_c in (_vt_acc, _vt_kw, "#FFE14D", "#FFD54F", "#FACC15"):
+            if _cand_c and contrast_ratio(hex_to_rgba(_cand_c)[:3], _bg_rgb) >= 4.5:
+                kw_col = _cand_c
+                break
+    if contrast_ratio(hex_to_rgba(red_col)[:3], _bg_rgb) < 4.5:
+        red_col = "#FF6B6B"
     broll_t = float(entry.get("broll_overlay_ratio_target") if entry.get("broll_overlay_ratio_target") is not None else 0.25)
     return {
         "style_id": sid,
@@ -182,8 +201,8 @@ def get_style_dna(style_id: str) -> Optional[Dict[str, Any]]:
         "palette": {
             "white": "#FFFFFF",
             "lime": kw_col,
-            "red": "#B71C1C",
-            "pill_bg": "#18181B",
+            "red": red_col,
+            "pill_bg": pill_bg,
             "bridge_bg": "#000000B3",
             "stroke": str(sub_spec.get("outline_color") or "#000000"),
         },
@@ -1440,6 +1459,10 @@ def _make_item(
     elif variant == "danmaku_line":
         fg_hex = "#FFFFFF"
         stroke_hex = "#000000"
+    if bg_hex and bg_alpha >= 0.5:
+        _bg_c = hex_to_rgba(bg_hex)[:3]
+        if contrast_ratio(hex_to_rgba(fg_hex)[:3], _bg_c) < 4.5:
+            fg_hex = "#FFE14D" if contrast_ratio((255, 225, 77), _bg_c) >= 4.5 else "#FFFFFF"
 
     sf = int(round(start_sec * fps))
     ef = max(sf + 1, int(round(end_sec * fps)))
@@ -2470,11 +2493,12 @@ def _retarget_legacy_composition(
         fb = _union_face_bbox(shots_here)
         if fb is not None:
             fy, fh = float(fb.get("y", 0.3)), float(fb.get("h", 0.2))
+            head_top = max(0.0, fy - 0.55 * fh)
             iy_px = float((item.get("center_px") or norm_to_canvas_px(item["x_norm"], item["y_norm"]))[1])
             iy_norm_01 = iy_px / float(CANVAS_HEIGHT)
-            if (fy - 0.04) <= iy_norm_01 <= (fy + fh + 0.04):
-                if fy >= 0.27:
-                    target_y01 = max(0.20, min(fy - 0.05, 0.215 + (item["track_lane"] % 2) * 0.035))
+            if (head_top - 0.03) <= iy_norm_01 <= (fy + fh + 0.04):
+                if head_top >= 0.18:
+                    target_y01 = max(0.135, min(head_top - 0.045, 0.215 + (item["track_lane"] % 2) * 0.035))
                     new_yn = round(1.0 - 2.0 * target_y01, 4)
                     item.update(
                         y_norm=new_yn,
@@ -3382,8 +3406,10 @@ def _director_items(
                 if any_word_timed and len(lines) == 2:
                     t_left = _locate_phrase_offset(lines[0], timeline, start, dur_c - 0.50)
                     t_right = _locate_phrase_offset(lines[1], timeline, start, dur_c - 0.30)
-                    lc = round(max(0.12, min(dur_c - 0.52, t_left if t_left is not None else 0.16)), 4)
-                    rc = round(max(lc + 0.16, min(dur_c - 0.28, t_right if t_right is not None else lc + 0.26)), 4)
+                    lc = round(max(0.08, min(dur_c - 0.52, t_left if t_left is not None else 0.14)), 4)
+                    if not headline:
+                        lc = round(min(lc, 0.14), 4)
+                    rc = round(max(lc + 0.16, min(dur_c - 0.28, lc + 0.50, t_right if t_right is not None else lc + 0.26)), 4)
                     card_it["beat_offsets"] = {"card": 0.0, "left": lc, "right": rc}
     elif primitive == "semantic_diagram_card":
         diag_nodes = [n.strip() for n in headline.split("·") if n.strip()] if headline else []
@@ -3395,17 +3421,26 @@ def _director_items(
                 dur_d = max(0.6, end - start)
                 node_offsets: List[float] = []
                 out_offsets: List[float] = []
-                cursor_t = 0.08
-                for nd in diag_nodes:
+                cursor_t = 0.06
+                for ni, nd in enumerate(diag_nodes):
                     off = _locate_phrase_offset(nd, timeline, start, dur_d - 0.55) if any_word_timed else None
-                    val = round(max(cursor_t, min(dur_d - 0.55, off if off is not None else cursor_t)), 4)
+                    if ni == 0:
+                        # 首节点必须随卡片入场立即可见，严禁出现黑底空卡等待
+                        val = round(min(0.10, max(0.04, off if off is not None else 0.06)), 4)
+                    else:
+                        raw_v = off if off is not None else cursor_t
+                        val = round(max(cursor_t, min(dur_d - 0.55, cursor_t + 0.36, raw_v)), 4)
                     node_offsets.append(val)
                     cursor_t = val + 0.16
                 for oi, rw in enumerate(diag_rows):
                     off = _locate_phrase_offset(rw, timeline, start, dur_d - 0.30) if any_word_timed else None
-                    fallback = cursor_t if not (not diag_nodes and oi == 0) else 0.08
-                    val = round(max(cursor_t if (oi > 0 or diag_nodes) else 0.05,
-                                    min(dur_d - 0.28, off if off is not None else fallback)), 4)
+                    if not diag_nodes and oi == 0:
+                        val = round(min(0.10, max(0.04, off if off is not None else 0.06)), 4)
+                    else:
+                        fallback = cursor_t if not (not diag_nodes and oi == 0) else 0.06
+                        raw_v = off if off is not None else fallback
+                        val = round(max(cursor_t if (oi > 0 or diag_nodes) else 0.05,
+                                        min(dur_d - 0.28, cursor_t + 0.42, raw_v)), 4)
                     out_offsets.append(val)
                     cursor_t = val + 0.18
                 diag_it.update(
@@ -3826,17 +3861,282 @@ def clip_bridge_items_against_foreground(
     return out
 
 
-def enforce_foreground_safe_y(items: List[Dict[str, Any]], min_y: float = -0.45) -> None:
-    """全风格前景舞台统一底部安全区收口：确保文本下缘不超出 PLATFORM SAFE_ZONE y_max=1480px。"""
+def enforce_foreground_safe_y(
+    items: List[Dict[str, Any]],
+    min_y: float = -0.45,
+    card_min_y: Optional[float] = None,
+    max_y: float = 0.72,
+) -> None:
+    """全风格前景舞台统一底部安全区收口与并发 y_norm 错位避让，防止钳位后同位/跨幕叠压。"""
+    orig_y_map: Dict[int, float] = {}
     for it in items:
         if it.get("z_layer", "foreground") != "foreground":
             continue
-        yn = float(it.get("y_norm") or 0.0)
-        if yn < min_y:
-            it["y_norm"] = round(min_y, 4)
+        orig_y_map[id(it)] = float(it.get("y_norm") or 0.0)
+        eff_min_y = min_y
+        if card_min_y is not None and str(it.get("variant") or "") in ("concept_card", "semantic_diagram_card"):
+            eff_min_y = max(min_y, card_min_y)
+        yn = orig_y_map[id(it)]
+        if yn < eff_min_y or yn > max_y:
+            clamped = max(eff_min_y, min(max_y, yn))
+            it["y_norm"] = round(clamped, 4)
             cpx = list(it.get("center_px") or [CANVAS_WIDTH // 2, 1392])
-            cpx[1] = int(round((1.0 - min_y) * (CANVAS_HEIGHT / 2.0)))
+            cpx[1] = int(round((1.0 - clamped) * (CANVAS_HEIGHT / 2.0)))
             it["center_px"] = cpx
+
+    # 对会产生 overlay_cross_act_overlap 判定的前景文字做时间重叠 y_norm 碰撞消解
+    fg_pool = [
+        it for it in items
+        if it.get("z_layer", "foreground") == "foreground"
+        and not it.get("base_caption")
+        and str(it.get("variant") or "") not in ("editorial_ticker", "pillar_badge")
+        and str(it.get("text_or_asset") or "").strip()
+        and float(it.get("end_sec") or 0.0) > float(it.get("start_sec") or 0.0)
+    ]
+    if len(fg_pool) < 2:
+        return
+
+    def _req_y_gap(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+        sa, ea = float(a.get("start_sec") or 0.0), float(a.get("end_sec") or 0.0)
+        sb, eb = float(b.get("start_sec") or 0.0), float(b.get("end_sec") or 0.0)
+        ov_sec = min(ea, eb) - max(sa, sb)
+        if ov_sec <= 0.04:
+            return 0.0
+        va, vb = str(a.get("variant") or ""), str(b.get("variant") or "")
+        xa, xb = float(a.get("x_norm") or 0.0), float(b.get("x_norm") or 0.0)
+        if va == "bridge_bar" or vb == "bridge_bar":
+            if va == "bridge_bar" and vb == "bridge_bar" and abs(xa - xb) >= 0.45:
+                return 0.0
+            return 0.10 if ov_sec > 0.04 else 0.0
+        ga = str(a.get("group_id") or a.get("act_id") or "")
+        gb = str(b.get("group_id") or b.get("act_id") or "")
+        if ga and gb and ga != gb and ov_sec > 0.10:
+            return 0.16
+        if abs(xa - xb) < 0.45:
+            return 0.18 if min_y >= -0.10 else 0.07
+        return 0.0
+
+    # 原位置越靠下的越先锚定在底部安全线，原本在其上方的条目依次向上错位，保持上下层级自然
+    fg_pool.sort(key=lambda it: (
+        orig_y_map.get(id(it), 0.0),
+        float(it.get("start_sec") or 0.0),
+        int(it.get("track_lane") or 0),
+    ))
+    placed: List[Dict[str, Any]] = []
+    for it in fg_pool:
+        eff_min_y = min_y
+        if card_min_y is not None and str(it.get("variant") or "") in ("concept_card", "semantic_diagram_card"):
+            eff_min_y = max(min_y, card_min_y)
+        cur_y = max(eff_min_y, min(max_y, float(it.get("y_norm") or 0.0)))
+
+        def _is_clear(cand_y: float) -> bool:
+            for prev in placed:
+                req = _req_y_gap(it, prev)
+                if req > 0.0 and abs(cand_y - float(prev.get("y_norm") or 0.0)) < req - 1e-6:
+                    return False
+            return True
+
+        chosen_y = cur_y
+        if not _is_clear(cur_y):
+            cands: List[float] = [cur_y]
+            for prev in placed:
+                req = _req_y_gap(it, prev)
+                if req > 0.0:
+                    py = float(prev.get("y_norm") or 0.0)
+                    cands.append(round(py + req, 4))
+                    cands.append(round(py - req, 4))
+            for k in range(0, 16):
+                cands.append(round(eff_min_y + k * 0.06, 4))
+            up_cands = sorted({c for c in cands if cur_y - 1e-6 <= c <= max_y})
+            any_cands = sorted({c for c in cands if eff_min_y - 1e-6 <= c <= max_y})
+            hit = next((c for c in up_cands if _is_clear(c)), None)
+            if hit is None:
+                hit = next((c for c in any_cands if _is_clear(c)), None)
+            if hit is not None:
+                chosen_y = hit
+            elif any_cands:
+                # 兜底：选与所有并发项最小间隔最大化的位置
+                chosen_y = max(
+                    any_cands,
+                    key=lambda c: min(
+                        (abs(c - float(prev.get("y_norm") or 0.0)) for prev in placed if _req_y_gap(it, prev) > 0.0),
+                        default=1.0,
+                    ),
+                )
+        if abs(chosen_y - float(it.get("y_norm") or 0.0)) > 1e-5:
+            it["y_norm"] = round(chosen_y, 4)
+            cpx = list(it.get("center_px") or [CANVAS_WIDTH // 2, 1392])
+            cpx[1] = int(round((1.0 - chosen_y) * (CANVAS_HEIGHT / 2.0)))
+            it["center_px"] = cpx
+        placed.append(it)
+
+
+def _pick_native_cue_label(sent: Dict[str, Any]) -> str:
+    """为 --pro-director 原生底字幕模式挑选 2–6 字干净非字幕关键词/主题胶囊（不砍半词、不整句复读）。"""
+    raw_text = str(sent.get("text") or "").strip()
+    plain = clean_display_text(raw_text)
+    if not plain:
+        return ""
+    bad_ends = set("的嘅地得之把被从向给俾在喺了咗着过这那呢嗰𠮶而却才就都还很太更是为")
+    bad_starts = set("的嘅地得之把被从向给俾在喺了咗着过而却才就")
+    stop_kws = {
+        "一个", "一种", "一次", "一句", "一遍", "一点", "一下", "一条", "两个", "一些",
+        "什么", "怎么", "为什么", "这样", "那样", "这里", "那里", "可以", "应该", "没有", "不是",
+    }
+    cands: List[str] = []
+    pairs = _pseg_cut_clean(plain)
+    tok_bounds: set[int] = {0}
+    _cur_b = 0
+    for w_b, _ in pairs:
+        _cur_b += len(w_b)
+        tok_bounds.add(_cur_b)
+    for idx_p, (w, f) in enumerate(pairs):
+        fn = _normalize_pos_tag(w, f)
+        if fn in ("n", "vn", "nz", "nt", "ns", "nr", "mq", "l", "i", "eng") and 2 <= _display_length(w) <= 6:
+            cands.append(w)
+            if idx_p + 1 < len(pairs):
+                w2, f2 = pairs[idx_p + 1]
+                fn2 = _normalize_pos_tag(w2, f2)
+                if fn2 in ("n", "vn", "nz") and 3 <= _display_length(w + w2) <= 6:
+                    cands.append(w + w2)
+        elif fn in ("v", "a") and 2 <= _display_length(w) <= 4:
+            cands.append(w)
+    for kw in (sent.get("keywords") or []):
+        k = clean_display_text(str(kw or ""))
+        if not (2 <= _display_length(k) <= 6):
+            continue
+        pos_k = plain.find(k)
+        if pos_k >= 0 and (pos_k not in tok_bounds or (pos_k + len(k)) not in tok_bounds):
+            continue
+        cands.append(k)
+    for cand in cands:
+        if (
+            not cand
+            or cand in _TICKER_GENERIC_TOKENS
+            or cand in stop_kws
+            or cand[0] in bad_starts
+            or cand[-1] in bad_ends
+        ):
+            continue
+        # 避免拿整句（>=7字）直接当小胶囊复读；短句（<=6字）如"少即是多"本身即核心金句可作胶囊
+        if _display_length(plain) >= 7 and len(cand) >= len(plain) - 1:
+            continue
+        return cand
+    short = _short_conclusion(plain, [sent], limit=5)
+    if 2 <= _display_length(short) <= 6 and short[0] not in bad_starts and short[-1] not in bad_ends:
+        if not (_display_length(plain) >= 7 and len(short) >= len(plain) - 1):
+            return short
+    return ""
+
+
+def fill_native_director_visual_cues(
+    stage_plan: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    *,
+    composition_profile: Optional[Dict[str, Any]] = None,
+    fps: int = DEFAULT_FPS,
+    style_id: str = "",
+) -> int:
+    """在 --pro-director 原生底字幕模式下，为空窗口播句补充位于 y<1140px 安全带的非字幕视觉提示胶囊，确保舞台覆盖 >=85%。"""
+    if not isinstance(stage_plan, dict):
+        return 0
+    items = list(stage_plan.get("items") or [])
+    sents = list(audio_events.get("sentences") or [])
+    if not sents:
+        return 0
+    covered: List[Tuple[float, float]] = []
+    for it in items:
+        s0 = float(it.get("start_sec") or 0.0)
+        e0 = float(it.get("end_sec") or 0.0)
+        if e0 > s0:
+            covered.append((s0, e0))
+    covered.sort()
+    merged: List[Tuple[float, float]] = []
+    for a, b in covered:
+        if merged and a <= merged[-1][1] + 0.04:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+
+    profile = composition_profile or {}
+    theme = str(stage_plan.get("theme_profile") or "business_editorial")
+    skin_palette = dict((get_style_dna(style_id) or {}).get("palette") or {}) if style_id else {}
+    safe_belts = ((-0.54, 0.04), (0.54, 0.04), (-0.54, -0.03), (0.54, -0.03))
+    added = 0
+    belt_idx = 0
+
+    for sent in sents:
+        ss = float(sent.get("start_sec") or 0.0)
+        se = float(sent.get("end_sec") or 0.0)
+        if se - ss < 0.55:
+            continue
+        free_spans = [(ss, se)]
+        for ba, bb in merged:
+            nxt_f: List[Tuple[float, float]] = []
+            for fa, fb in free_spans:
+                if bb <= fa + 0.02 or ba >= fb - 0.02:
+                    nxt_f.append((fa, fb))
+                else:
+                    if ba > fa + 0.02:
+                        nxt_f.append((fa, ba))
+                    if bb < fb - 0.02:
+                        nxt_f.append((bb, fb))
+            free_spans = nxt_f
+        uncovered_dur = sum(max(0.0, fb - fa) for fa, fb in free_spans)
+        if uncovered_dur < 0.55 or uncovered_dur < (se - ss) * 0.30:
+            continue
+        fa, fb = max(free_spans, key=lambda pair: pair[1] - pair[0])
+        if fb - fa < 0.55:
+            continue
+        label = _pick_native_cue_label(sent)
+        if not label:
+            continue
+        comp = composition_for_sentence(profile, sent) if profile else {}
+        face = _face_box_px(comp) if comp else None
+        chosen_xy = safe_belts[belt_idx % len(safe_belts)]
+        for shift_k in range(len(safe_belts)):
+            cand_xy = safe_belts[(belt_idx + shift_k) % len(safe_belts)]
+            box = _ticker_box(label, cand_xy[0], cand_xy[1])
+            if face is None or _box_iou(box, face) <= 0.0:
+                chosen_xy = cand_xy
+                break
+        else:
+            chosen_xy = (0.0, -0.04)
+        belt_idx += 1
+        it_cue = _make_item(
+            item_id=f"ks_cue_{len(items) + 1:03d}",
+            group_id=f"cue_{sent.get('id') or belt_idx}",
+            text=label,
+            start_sec=round(fa, 4),
+            end_sec=round(fb, 4),
+            fps=fps,
+            variant="editorial_ticker",
+            x_norm=chosen_xy[0],
+            y_norm=chosen_xy[1],
+            font_size_units=_TICKER_FONT_UNITS,
+            anim_key="in:渐显",
+            track_lane=4,
+            sfx_role_override=None,
+            z_layer="foreground",
+            trigger="pro_director_cue",
+        )
+        it_cue.update(
+            theme_profile=theme,
+            element_choreo="ticker_fade",
+            sfx_role=None,
+            editorial_ticker=True,
+        )
+        if style_id:
+            it_cue["style_id"] = style_id
+        if skin_palette:
+            it_cue["style_palette"] = dict(skin_palette)
+        items.append(it_cue)
+        added += 1
+
+    if added:
+        items.sort(key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("track_lane") or 0)))
+        stage_plan["items"] = items
+    return added
 
 
 def plan_kinetic_stage(
@@ -4010,6 +4310,9 @@ def plan_kinetic_stage(
             if isinstance(sub_d.get("entries"), list):
                 stage_sub_entries = sub_d["entries"]
 
+    _STRUCTURED_DIRECTOR_CARDS = frozenset({
+        "framework_pillar", "concept_split_card", "semantic_diagram_card", "negation_strike",
+    })
     legacy_highlights = [item for item in stage["items"] if item["variant"] != "bridge_bar"]
     acts: List[Dict[str, Any]] = []
     shots_comp_all = [
@@ -4036,7 +4339,8 @@ def plan_kinetic_stage(
         ):
             act.setdefault(key, default)
         acts.append(act)
-        if theme == "store_vibrant" and any(
+        is_structured_card = str(act.get("primitive") or "") in _STRUCTURED_DIRECTOR_CARDS
+        if theme == "store_vibrant" and not is_structured_card and any(
             it["start_sec"] < en and st < it["end_sec"] for it in legacy_highlights
         ):
             # The existing multi-layer store stage owns this beat. Keep all of its visual layers.
@@ -4055,6 +4359,21 @@ def plan_kinetic_stage(
             )
         else:
             new_items = _director_items(act, sentences, composition, idx, theme, fps, pillar_state)
+            if theme == "store_vibrant" and is_structured_card:
+                if not new_items and any(it["start_sec"] < en and st < it["end_sec"] for it in legacy_highlights):
+                    continue
+                if new_items:
+                    drop_ids = {
+                        id(it) for it in legacy_highlights
+                        if it["start_sec"] < en and st < it["end_sec"]
+                    }
+                    if drop_ids:
+                        stage["items"] = [it for it in stage["items"] if id(it) not in drop_ids]
+                        legacy_highlights = [it for it in legacy_highlights if id(it) not in drop_ids]
+                        stage["groups"] = [
+                            g for g in stage["groups"]
+                            if not (float(g.get("start_sec") or 0.0) < en and st < float(g.get("end_sec") or 0.0))
+                        ]
         stage["items"].extend(new_items)
         self_matting = any(item["z_layer"] == "behind_person" for item in new_items)
         if self_matting:

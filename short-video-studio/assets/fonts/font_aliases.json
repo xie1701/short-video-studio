@@ -1,5 +1,5 @@
 {
- "note": "剪映字体名（含扩展名）→ 随包字体文件。kind：bundled=已随包（assets/fonts/jianying/<剪映原名>）、alias=剪映商品名对应的开源字体已在 assets/fonts/ 根、missing=本机也没有（套用时回落并在报告计 font_fallback_slots）",
+ "note": "开源可商用字体别名映射（全部指向随仓合法免费可商用字体 assets/fonts/；已彻底清理商业/试用与系统私有字体）。",
  "ass_style_families_note": "ASS Style 行里的字体族名（Style: Default,<Fontname>,...）→ 随包字体文件。字幕到底用的哪套字体，唯一真源是每套模板的 ass_style（剪映导出/预览都按它排字）；剪映草稿里的 font_path 常被前一套的思源宋体残留覆盖，不能当证据。重建器：dev_tools/rebuild_subtitle_typography.py",
  "ass_style_families": {
   "Alimama ShuHeiTi": {
@@ -23,216 +23,91 @@
   {
    "file": "SourceHanSerifCN-Heavy.otf",
    "index": 0,
-   "note": "随包思源宋体 Heavy（字幕主字体）：只缺扩展 B 区的 𠮶，粤语常用字全覆盖"
+   "note": "随包思源宋体 Heavy（SIL OFL 1.1）：覆盖常用简体与粤语 BMP 用字（仅缺扩展 B 区）"
   },
   {
    "file": "SourceHanSerifCN-Bold.otf",
    "index": 0,
-   "note": "随包思源宋体 Bold（主字体是别的字重时垫一层同一家族）"
+   "note": "随包思源宋体 Bold（SIL OFL 1.1）：主字体是别的字重时垫一层同一家族"
   },
   {
    "file": "AlimamaShuHeiTi-Bold.otf",
    "index": 0,
-   "note": "随包阿里妈妈书黑体：缺 佢 冇 咗 哋 啲 喺 嘅 嘢 嚟 𠮶，只作中间层兜底"
+   "note": "随包阿里妈妈数黑体（免费可商用）：作中间层无衬线兜底"
   },
   {
-   "file": "STHeiti Medium.ttc",
+   "file": "fallback/PlangothicP1-Regular.ttf",
    "index": 0,
-   "note": "系统垫底。index=0 = Heiti TC Medium（繁体），是全机唯一覆盖 𠮶（U+2CA36）的字面"
-  },
-  {
-   "file": "STHeiti Light.ttc",
-   "index": 0,
-   "note": "系统垫底第二档，同为 Heiti TC，覆盖同上一档"
+   "note": "随包遍黑体 P1（SIL OFL 1.1 开源可商用）：基于思源黑体补充 CJK 扩展 B 等生僻/粤语用字（覆盖 𠮶 U+20BB6 及全量扩展区）"
   }
  ],
- "glyph_fallback_chain_note": "逐字字形回退链（PIL 不做字体回退）。有序：随包优先、系统垫底；.ttc 必须给 index 指定字面。消费方：short-video-studio/scripts/glyph_fallback.py（render_mp4.glyph_font_for 逐字取字体、step5 字形覆盖门禁、dev_tools/verify_glyph_coverage.py）",
+ "glyph_fallback_chain_note": "逐字字形回退链（PIL 不做字体回退）。全部采用随仓免费可商用开源字体，跨平台一致零豆腐块。消费方：short-video-studio/scripts/glyph_fallback.py（render_mp4.glyph_font_for 逐字取字体、step5 字形覆盖门禁、dev_tools/verify_glyph_coverage.py）",
  "entries": {
   "得意黑.ttf": {
    "kind": "alias",
    "file": "assets/fonts/SmileySans-Oblique.ttf",
+   "license": "SIL OFL 1.1",
    "note": "得意黑 即 Smiley Sans（开源），内置目录已有该开源字体"
   },
   "思源宋体-Bold.otf": {
    "kind": "alias",
    "file": "assets/fonts/SourceHanSerifCN-Bold.otf",
+   "license": "SIL OFL 1.1",
    "note": "思源宋体 Bold 即 Source Han Serif CN Bold（内置目录已有）"
   },
   "思源宋体-Heavy.otf": {
    "kind": "alias",
    "file": "assets/fonts/SourceHanSerifCN-Heavy.otf",
+   "license": "SIL OFL 1.1",
    "note": "思源宋体 Heavy 即 Source Han Serif CN Heavy（内置目录已有）"
   },
   "阿里巴巴普惠体-Bold.otf": {
    "kind": "alias",
    "file": "assets/fonts/AlimamaShuHeiTi-Bold.otf",
-   "note": "阿里巴巴普惠体（内置目录已有）"
+   "license": "阿里妈妈免费可商用",
+   "note": "阿里妈妈数黑体（内置目录已有）"
   },
   "马善政毛笔楷书.ttf": {
    "kind": "alias",
    "file": "assets/fonts/MaShanZheng-Regular.ttf",
+   "license": "SIL OFL 1.1",
    "note": "马善政楷书（内置目录已有）"
   },
-  "FZQKBYSJW.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/FZQKBYSJW.ttf",
-   "sha12": "574df42f593b",
-   "bytes": 4041244
+  "AlimamaShuHeiTi-Bold.otf": {
+   "kind": "alias",
+   "file": "assets/fonts/AlimamaShuHeiTi-Bold.otf",
+   "license": "阿里妈妈免费可商用",
+   "note": "随仓内置阿里妈妈数黑体"
   },
-  "新青年体-文跃新青年体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/新青年体-文跃新青年体.ttf",
-   "sha12": "3965eb207306",
-   "bytes": 1314056
+  "SmileySans-Oblique.ttf": {
+   "kind": "alias",
+   "file": "assets/fonts/SmileySans-Oblique.ttf",
+   "license": "SIL OFL 1.1",
+   "note": "随仓内置得意黑"
   },
-  "封神榜书.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/封神榜书.ttf",
-   "sha12": "4a2701607972",
-   "bytes": 28680172
-  },
-  "JYyoumo.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/JYyoumo.ttf",
-   "sha12": "51e6d8565dfb",
-   "bytes": 12049392
-  },
-  "字语圆体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/字语圆体.ttf",
-   "sha12": "359d4e9e135b",
-   "bytes": 3205832
-  },
-  "WenYue-HuiMoShouShu-J.otf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/WenYue-HuiMoShouShu-J.otf",
-   "sha12": "7f2e2973b7b9",
-   "bytes": 35102220
-  },
-  "Aa研宋.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/Aa研宋.ttf",
-   "sha12": "bc9cadc3746b",
-   "bytes": 2659208
-  },
-  "FZCuJinLJW.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/FZCuJinLJW.ttf",
-   "sha12": "3c15643db0ef",
-   "bytes": 6189036
-  },
-  "Aa未来黑.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/Aa未来黑.ttf",
-   "sha12": "0dbecd3aed30",
-   "bytes": 1599044
-  },
-  "特黑体-思源黑体1号.otf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/特黑体-思源黑体1号.otf",
-   "sha12": "f178cae1188a",
-   "bytes": 8785564
+  "SourceHanSerifCN-Bold.otf": {
+   "kind": "alias",
+   "file": "assets/fonts/SourceHanSerifCN-Bold.otf",
+   "license": "SIL OFL 1.1",
+   "note": "随仓内置思源宋体 Bold"
   },
   "SourceHanSerifCN-Heavy.otf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/SourceHanSerifCN-Heavy.otf",
-   "sha12": "78101f93fb76",
-   "bytes": 11304840
+   "kind": "alias",
+   "file": "assets/fonts/SourceHanSerifCN-Heavy.otf",
+   "license": "SIL OFL 1.1",
+   "note": "随仓内置思源宋体 Heavy"
   },
-  "HelloFont_ID_JianSong_95.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/HelloFont_ID_JianSong_95.ttf",
-   "sha12": "50ecdf538363",
-   "bytes": 2143588
+  "MaShanZheng-Regular.ttf": {
+   "kind": "alias",
+   "file": "assets/fonts/MaShanZheng-Regular.ttf",
+   "license": "SIL OFL 1.1",
+   "note": "随仓内置马善政毛笔楷书"
   },
-  "黄令东齐伋复刻体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/黄令东齐伋复刻体.ttf",
-   "sha12": "dd8ba1e7db11",
-   "bytes": 41498576
-  },
-  "造字工房俊雅体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/造字工房俊雅体.ttf",
-   "sha12": "23dbc7c65f6c",
-   "bytes": 4817812
-  },
-  "默陌专辑手写体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/默陌专辑手写体.ttf",
-   "sha12": "99569a75ff8e",
-   "bytes": 9637932
-  },
-  "喜鹊古字典体(字节试用版).ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/喜鹊古字典体(字节试用版).ttf",
-   "sha12": "2a4b23cb00d3",
-   "bytes": 25682572
-  },
-  "DouyinSansBold.otf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/DouyinSansBold.otf",
-   "sha12": "575beb5f2379",
-   "bytes": 2082964
-  },
-  "知新体.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/知新体.ttf",
-   "sha12": "50a5bf5ddc62",
-   "bytes": 1532380
-  },
-  "尔雅新大黑.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/尔雅新大黑.ttf",
-   "sha12": "7280a6264558",
-   "bytes": 4985900
-  },
-  "SuXinShiGuYinSongJian-1.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/SuXinShiGuYinSongJian-1.ttf",
-   "sha12": "d62b636cf0d5",
-   "bytes": 10200124
-  },
-  "FZZJ-JHTJW.ttf": {
-   "kind": "bundled",
-   "file": "assets/fonts/jianying/FZZJ-JHTJW.ttf",
-   "sha12": "f51aa4f65c7a",
-   "bytes": 16471816
-  },
-  "方正超粗黑繁体.ttf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "后现代体.otf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "汉仪天宇风行体W.ttf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "AGaramond-BoldItalic.otf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "AGaramond-Italic.otf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "HYXinRenWenSong65F.ttf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
-  },
-  "DINNextW1G-Black.otf": {
-   "kind": "missing",
-   "file": null,
-   "note": "本机字体目录与剪映缓存都没有，需另行获取"
+  "PlangothicP1-Regular.ttf": {
+   "kind": "alias",
+   "file": "assets/fonts/fallback/PlangothicP1-Regular.ttf",
+   "license": "SIL OFL 1.1",
+   "note": "随仓内置遍黑体 P1（CJK 扩展 B 粤语字形兜底）"
   }
  }
 }

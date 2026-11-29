@@ -172,20 +172,33 @@ var coverageSamples = 0
 var firstPTS: CMTime? = nil
 
 func makeContrastMask(_ ci: CIImage) -> CIImage {
-    // 柔化上采样轮廓并保留平滑 3-4px 抗锯齿渐变边缘（彻底消除硬二值锯齿）
+    // 柔化上采样轮廓后用线性斜坡裁剪低 alpha 灰雾，保留平滑抗锯齿渐变边缘
     var cur = ci
     if let blur = CIFilter(name: "CIGaussianBlur") {
         blur.setValue(cur, forKey: kCIInputImageKey)
-        blur.setValue(1.3, forKey: kCIInputRadiusKey)
+        blur.setValue(1.0, forKey: kCIInputRadiusKey)
         if let out = blur.outputImage {
             cur = out.cropped(to: targetRect)
         }
     }
-    if let f = CIFilter(name: "CIColorControls") {
-        f.setValue(cur, forKey: kCIInputImageKey)
-        f.setValue(1.25, forKey: kCIInputContrastKey)
-        f.setValue(0.0, forKey: kCIInputBrightnessKey)
-        if let out = f.outputImage {
+    if let cm = CIFilter(name: "CIColorMatrix") {
+        let scale: CGFloat = 1.0 / (0.88 - 0.16)
+        let bias: CGFloat = -0.16 * scale
+        cm.setValue(cur, forKey: kCIInputImageKey)
+        cm.setValue(CIVector(x: scale, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        cm.setValue(CIVector(x: 0, y: scale, z: 0, w: 0), forKey: "inputGVector")
+        cm.setValue(CIVector(x: 0, y: 0, z: scale, w: 0), forKey: "inputBVector")
+        cm.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+        cm.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+        if let out = cm.outputImage {
+            cur = out.cropped(to: targetRect)
+        }
+    }
+    if let clamp = CIFilter(name: "CIColorClamp") {
+        clamp.setValue(cur, forKey: kCIInputImageKey)
+        clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
+        clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+        if let out = clamp.outputImage {
             return out.cropped(to: targetRect)
         }
     }
@@ -193,34 +206,40 @@ func makeContrastMask(_ ci: CIImage) -> CIImage {
 }
 
 func makeDilatedOutline(_ ci: CIImage, radius: Double, torn: Bool = false) -> CIImage {
-    // 沿人像平滑膨胀后做高斯抗锯齿羽化，彻底禁用噪声撕纸置换与高对比度硬切边
+    // 各向同性高斯预膨胀 + 陡峭斜坡提纯 + 二次轻羽化，形成圆核顺滑白边，零灰膜、零方形锯齿
     var cur = ci
     if let preBlur = CIFilter(name: "CIGaussianBlur") {
         preBlur.setValue(cur, forKey: kCIInputImageKey)
-        preBlur.setValue(max(1.2, radius * 0.20), forKey: kCIInputRadiusKey)
+        preBlur.setValue(max(1.5, radius * 0.45), forKey: kCIInputRadiusKey)
         if let out = preBlur.outputImage {
             cur = out.cropped(to: targetRect)
         }
     }
-    if let morph = CIFilter(name: "CIMorphologyMaximum") {
-        morph.setValue(cur, forKey: kCIInputImageKey)
-        morph.setValue(max(1.0, radius * 0.85), forKey: kCIInputRadiusKey)
-        if let out = morph.outputImage {
+    if let ramp = CIFilter(name: "CIColorMatrix") {
+        let scale: CGFloat = 1.0 / (0.18 - 0.04)
+        let bias: CGFloat = -0.04 * scale
+        ramp.setValue(cur, forKey: kCIInputImageKey)
+        ramp.setValue(CIVector(x: scale, y: 0, z: 0, w: 0), forKey: "inputRVector")
+        ramp.setValue(CIVector(x: 0, y: scale, z: 0, w: 0), forKey: "inputGVector")
+        ramp.setValue(CIVector(x: 0, y: 0, z: scale, w: 0), forKey: "inputBVector")
+        ramp.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+        ramp.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+        if let out = ramp.outputImage {
+            cur = out.cropped(to: targetRect)
+        }
+    }
+    if let clamp = CIFilter(name: "CIColorClamp") {
+        clamp.setValue(cur, forKey: kCIInputImageKey)
+        clamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputMinComponents")
+        clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+        if let out = clamp.outputImage {
             cur = out.cropped(to: targetRect)
         }
     }
     if let postBlur = CIFilter(name: "CIGaussianBlur") {
         postBlur.setValue(cur, forKey: kCIInputImageKey)
-        postBlur.setValue(1.6, forKey: kCIInputRadiusKey)
+        postBlur.setValue(0.8, forKey: kCIInputRadiusKey)
         if let out = postBlur.outputImage {
-            cur = out.cropped(to: targetRect)
-        }
-    }
-    if let ctrl = CIFilter(name: "CIColorControls") {
-        ctrl.setValue(cur, forKey: kCIInputImageKey)
-        ctrl.setValue(1.35, forKey: kCIInputContrastKey)
-        ctrl.setValue(0.04, forKey: kCIInputBrightnessKey)
-        if let out = ctrl.outputImage {
             cur = out.cropped(to: targetRect)
         }
     }

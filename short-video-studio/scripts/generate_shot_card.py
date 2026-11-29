@@ -142,7 +142,7 @@ def build_sketch_svg(diagram_type: str, shot_no: int) -> str:
     return base_header + body + footer
 
 
-def build_ascii_sketch(diagram_type: str) -> str:
+def build_ascii_sketch(diagram_type: str, track: str = "store") -> str:
     if diagram_type == "portrait_hook":
         return "\n".join([
             "┌──────────────────────┐",
@@ -161,17 +161,20 @@ def build_ascii_sketch(diagram_type: str) -> str:
             "│  ↘ 手机45°俯拍       │",
             "│                      │",
             "│     ╔══════════╗     │",
-            "│     ║ 产品特写 ║     │",
+            "│     ║ 实物特写 ║     │",
             "│     ╚══════════╝     │",
             "│  (锁定对焦·稳住手腕) │",
             "│░░░░░░░░░░░░░░░░░░░░░░│",
             "└──────────────────────┘",
         ])
+    scene_title = "门店/工作场景全景" if track == "store" else "桌面与日常场景全景"
+    box_left = "招牌" if track == "store" else "桌面"
+    box_right = "门面" if track == "store" else "背景"
     return "\n".join([
         "┌──────────────────────┐",
-        "│  门店/工作场景全景   │",
+        f"│  {scene_title}   │",
         "│   ┌──────┬──────┐    │",
-        "│   │ 招牌 │ 门面 │    │",
+        f"│   │ {box_left} │ {box_right} │    │",
         "│   └──────┴──────┘    │",
         "│  ───匀速横移 4s───▶  │",
         "│░░░░░░░░░░░░░░░░░░░░░░│",
@@ -243,12 +246,33 @@ def generate_shot_card(
     svg_dir = output_md.parent / "shot_sketches"
     svg_dir.mkdir(parents=True, exist_ok=True)
 
-    ind_labels = {"general": "通用门店/账号", "catering": "餐饮美食", "auto_repair": "汽车维修保养"}
+    ind_labels = (
+        {"general": "通用门店/账号", "catering": "餐饮美食", "auto_repair": "汽车维修保养"}
+        if track == "store"
+        else {"general": "实用干货与经验分享", "catering": "家常美食与厨房实测", "auto_repair": "用车知识与养车科普"}
+    )
     ind_tips = INDUSTRY_CHECKLISTS.get(industry, INDUSTRY_CHECKLISTS["general"])
+    env_noise_tip = (
+        "5. **单独录 10 秒店里安静环境音**：开拍前大家闭嘴停 10 秒，录一段干净底音，方便后期把话头话尾垫顺滑。"
+        if track == "store"
+        else "5. **单独录 10 秒拍摄环境安静底音**：开拍前保持安静停 10 秒，录一段干净底音，方便后期把话头话尾垫顺滑。"
+    )
+    picker_rows = [
+        (
+            ("书桌/沙发边轻松聊", "像朋友聊天一样接地气，适合讲自己的真实经历和观点")
+            if (track != "store" and pname.startswith("店里"))
+            else (
+                ("边干活边拍", "手上干着活或演示时顺嘴聊，最真实、最适合晒实操和日常经验")
+                if (track != "store" and pname == "边干活边拍")
+                else (pname, pdesc)
+            )
+        )
+        for pname, pdesc in PRESENTATION_PICKER
+    ]
     lines = [
         f"# 手机拍摄任务卡：{title}",
         "",
-        f"- **拍片目标**：{'实体店同城获客（靠真实细节和老板靠谱感让人来问、进店）' if track=='store' else '个人账号涨粉引流（靠高密度干货和真情绪留住人）'} | **行业参考**：{ind_labels.get(industry, industry)}",
+        f"- **拍片目标**：{'实体店同城获客（靠真实细节和老板靠谱感让人来问、进店）' if track=='store' else '个人账号涨粉引流（靠前 3 秒停留、高密度干货收藏与真情绪追更）'} | **行业参考**：{ind_labels.get(industry, industry)}",
         "- **手机与设备设置**：`竖屏 1080p / 30帧` · 建议新款手机主摄或便携云台相机 · **别开美颜相机**（也关掉手机高动态模式防画面发灰）· **开拍前拿袖口擦干净主镜头**",
         "- **核心原则**：**用「一个手臂 / 一拃 / 退三步」做机位尺子；头尾各多停 1.0 秒（共 +2.0 秒余量）方便后期无缝衔接！**",
         "",
@@ -256,14 +280,14 @@ def generate_shot_card(
         "1. **说话的情绪大于一切，别炫技**：背词磕巴没关系，真情实感比字正腔圆更管用，不用搞花哨运镜。",
         "2. **不要死板正对着人硬拍**：身体微侧、边干活边聊或略带角度，看起来像熟人聊天，不像审讯。",
         "3. **分镜头掌握稳度（活人自然，特写拍稳）**：真人出镜说话或第一视角走动时，**允许自然轻微手持呼吸感、别架得太死板**；但拍**产品细节特写、单据、价格标签等物证**时，手肘一定要贴桌稳住、点屏幕锁死对焦，避免小字拍糊。",
-        "4. **必录 2 个现场动作声**：热锅滋啦、刀切声、工具清脆声等顺手录进去，别全拍哑巴画面。",
-        "5. **单独录 10 秒店里安静环境音**：开拍前大家闭嘴停 10 秒，录一段干净底音，方便后期把话头话尾垫顺滑。",
+        "4. **必录 2 个现场动作声**：翻页声、敲击声、操作工具声等顺手录进去，别全拍哑巴画面。",
+        env_noise_tip,
         "6. **外接麦先拍一下手 & 说错千万别按停**：用无线麦时每条开拍前对着镜头拍一下手对齐声音；说错直接停半秒把那句重念一遍，后期会自动挑最好的一遍留下。",
         "7. **拍完当场花 20 秒回看 3 条**：① 声音清不清、没破音 ② 关键实物和人脸清不清 ③ 头顶留出一拃、底部躲开手机黑字遮挡区。",
         "",
         "## 6 种最顺手的懒人拍法（挑 1 种不尴尬的直接开拍）",
     ]
-    for pname, pdesc in PRESENTATION_PICKER:
+    for pname, pdesc in picker_rows:
         lines.append(f"- **{pname}**：{pdesc}")
     lines.append("")
     if voice_locked:
@@ -293,7 +317,7 @@ def generate_shot_card(
             f"- **构图示意图**：已附高清构图示意图（打开 `shot_sketches/{svg_file.name}` 查看）",
             "",
             "```text",
-            build_ascii_sketch(s.get("diagram_type", "portrait_hook")),
+            build_ascii_sketch(s.get("diagram_type", "portrait_hook"), track=track),
             "```",
             "",
         ]

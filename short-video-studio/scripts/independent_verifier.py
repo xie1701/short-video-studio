@@ -20,6 +20,7 @@ import math
 import os
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
+    ASSETS_DIR,
     TP_MAX_DBTP,
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
@@ -60,6 +62,7 @@ from common import (
     load_style_applied,
     load_style_spectrum_entry,
     local_assets_dir,
+    SVS_HOME_DIR,
     maybe_reexec_in_venv,
     measure_lufs_ebur128,
     read_json,
@@ -212,9 +215,12 @@ def _drop_sfx_originated_clicks(clicks: List[Dict[str, Any]], pipeline_dir: Opti
             stem = None
     if not stem:
         return clicks
+    ffmpeg_bin = find_bin("ffmpeg")
+    if not ffmpeg_bin:
+        return clicks
     try:
         import subprocess
-        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", stem, "-ac", "1", "-ar", "48000",
+        raw = subprocess.run([ffmpeg_bin, "-v", "error", "-i", stem, "-ac", "1", "-ar", "48000",
                               "-f", "f32le", "-"], capture_output=True).stdout
         arr = np.frombuffer(raw, dtype=np.float32)
         if arr.size < 32:
@@ -1351,13 +1357,14 @@ def verify_cut_spot_blackbox(video_path: Path, pipeline_dir: Optional[Path], tmp
 
 
 def compute_audio_onset_strength(mono: np.ndarray, sr: int = 48000) -> Tuple[np.ndarray, np.ndarray]:
-    """基于 5ms hop 的对数频谱通量 + 对数能量上升沿联合 Onset 强度曲线（纯 NumPy 实现）。"""
-    hop = max(1, int(round(0.005 * sr)))
-    win_n = 1024
+    """基于 1ms hop 与短偏因果窗的对数频谱通量 + 对数能量上升沿联合 Onset 强度曲线（消除居中大窗 -5ms 偏移）。"""
+    hop = max(1, int(round(0.001 * sr)))
+    win_n = max(64, (int(round(0.00533 * sr)) // 2) * 2)
+    la = max(8, win_n // 4)
     x = np.asarray(mono, dtype=np.float64)
     if len(x) < hop * 2:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
-    padded = np.pad(x, (win_n // 2, win_n))
+    padded = np.pad(x, (win_n - la, win_n))
     n_frames = max(1, (len(x) + hop - 1) // hop)
     hann = np.hanning(win_n)
     try:
@@ -1386,7 +1393,7 @@ def measure_event_onset_offsets(
     events: List[Dict[str, Any]],
     window_sec: float = 0.15,
     thr: float = 0.22,
-    tol_ms: float = 55.0,
+    tol_ms: float = 5.0,
 ) -> Dict[str, Any]:
     """对比期望事件时刻（支持单时刻 t 或双锚 [t_on, t_pk]）与成片实测音轨 Onset 毫秒偏差。"""
     if not events:
@@ -1415,8 +1422,22 @@ def measure_event_onset_offsets(
             details.append({"id": ev.get("id", ""), "expected": round(t_pk, 3), "onset": None, "offset_ms": None})
             continue
         max_pk = max(float(strength[k]) for k in peaks)
-        sig_peaks = [k for k in peaks if float(strength[k]) >= max(thr, max_pk * 0.45)] or peaks
-        best_k = min(sig_peaks, key=lambda k: min(abs(times[k] - t_on), abs(times[k] - t_pk)))
+        sig_peaks = [k for k in peaks if float(strength[k]) >= max(thr, max_pk * 0.35)] or peaks
+        clusters: List[List[int]] = [[sig_peaks[0]]]
+        for k in sig_peaks[1:]:
+            if float(times[k] - times[clusters[-1][-1]]) <= 0.045:
+                clusters[-1].append(k)
+            else:
+                clusters.append([k])
+
+        def _cluster_dist(cl: List[int]) -> float:
+            c_lo, c_hi = float(times[cl[0]]), float(times[cl[-1]])
+            d_on = 0.0 if c_lo <= t_on <= c_hi else min(abs(c_lo - t_on), abs(c_hi - t_on))
+            d_pk = 0.0 if c_lo <= t_pk <= c_hi else min(abs(c_lo - t_pk), abs(c_hi - t_pk))
+            return min(d_on, d_pk)
+
+        best_cluster = min(clusters, key=_cluster_dist)
+        best_k = best_cluster[0]
         o_t = float(times[best_k])
         err_on = (o_t - t_on) * 1000.0
         err_pk = (o_t - t_pk) * 1000.0
@@ -1520,7 +1541,7 @@ def verify_sfx_in_window_blackbox(
         return {"status": "FAIL", "passed": False, "cues_checked": 0, "median_lift_db": 0.0, "max_lift_db": 0.0, "source": source_used}
 
     onset_band = sosfiltfilt(sos, onset_signal) if sos is not None else onset_signal
-    onset_audit = measure_event_onset_offsets(onset_band, sr1, cues, window_sec=0.14, thr=0.18, tol_ms=60.0)
+    onset_audit = measure_event_onset_offsets(onset_band, sr1, cues, window_sec=0.14, thr=0.18, tol_ms=5.0)
     med_lift = round(statistics.median(lifts), 2)
     max_lift = round(max(lifts), 2)
     lift_ok = med_lift >= minimum_lift or (onset_audit["sync_ratio"] >= 0.85 and max_lift >= minimum_lift)
@@ -1655,17 +1676,6 @@ def verify_blind_asr_proxy_blackbox(
             "reason": "无口播画面视频，跳过人声听写偏差检查",
         }
 
-    hf_hub = get_huggingface_hub_dir()
-    model_name = find_cached_whisper_model(hf_hub)
-    if not model_name:
-        return {
-            "status": "SKIPPED_UNAVAILABLE",
-            "passed": False,
-            "cer": None,
-            "anchor_ok": False,
-            "reason": f"未在 {hf_hub} 找到本地 faster-whisper 缓存模型",
-        }
-
     dl_norm = (dialect or "mandarin").lower()
     if dl_norm not in ("mandarin", "cantonese", "yue"):
         return {
@@ -1677,23 +1687,69 @@ def verify_blind_asr_proxy_blackbox(
             "reason": f"自定义方言模式 ({dialect}) 尚无对应通用 ASR 模型",
         }
 
+    # 先探测本地可用的 SenseVoice 与 faster-whisper 缓存模型，绝不在仅装有 SenseVoice 的干净新机上提前短路
+    sv_ok = False
+    sv_why = ""
+    try:
+        import asr_sensevoice
+        sv_ok, sv_why = asr_sensevoice.available()
+    except Exception as exc:
+        asr_sensevoice = None  # type: ignore[assignment]
+        sv_ok, sv_why = False, str(exc)
+
+    hf_hub = get_huggingface_hub_dir()
+    model_name = find_cached_whisper_model(hf_hub)
+    if not sv_ok and not model_name:
+        return {
+            "status": "SKIPPED_UNAVAILABLE",
+            "passed": False,
+            "cer": None,
+            "anchor_ok": False,
+            "reason": f"未找到本地 SenseVoice 模型（{sv_why}）且在 {hf_hub} 未找到 faster-whisper 缓存模型",
+        }
+
     asr_lang = "yue" if dl_norm in ("cantonese", "yue") else "zh"
     asr_prompt = "以下是粤语简体中文口播内容：" if asr_lang == "yue" else "以下是普通话简体中文口播内容："
     hyp_text = ""
-    model_used = model_name
-    # 粤语素材不能用只会普通话的 Whisper 当盲听裁判：它会把「金湾」听成「今晚」、「厨房」听成「徐凤」，
-    # CER 全是方言差异，不是播控问题（2026-11-24 实测 0.366，逐条核对全部是同音误听）。
-    # 本地已经有 SenseVoice（自判粤语），先让它听；它不可用才回落 Whisper（且只在有 yue 模型时）。
-    if asr_lang == "yue":
+    model_used = model_name or "SenseVoice"
+    detected_lang = asr_lang
+    sv_attempted_silent = False
+
+    def _run_sensevoice() -> tuple[str, str, bool]:
+        if not sv_ok or asr_sensevoice is None:
+            return "", "", False
         try:
-            import asr_sensevoice
             segs_sv = asr_sensevoice.try_transcribe(Path(audio_48k_path), language="auto")
-            if segs_sv:
-                hyp_text = "".join(str(x.get("text", "")).strip() for x in segs_sv)
-                model_used = "SenseVoice(yue)"
+            if segs_sv is None:
+                return "", "", False
+            if len(segs_sv) == 0:
+                return "", asr_lang, True
+            txt_sv = "".join(str(x.get("text", "")).strip() for x in segs_sv)
+            langs = [str(x.get("asr_lang") or "").lower() for x in segs_sv if x.get("asr_lang")]
+            det_l = "yue" if any(l in ("yue", "cantonese") for l in langs) else (langs[0] if langs else asr_lang)
+            return txt_sv, det_l, True
         except Exception:
-            hyp_text = ""
-    if not hyp_text:
+            return "", "", False
+
+    # 粤语素材优先使用本地 SenseVoice（自带 yue 语种自判）；无 Whisper 缓存的干净新机上普通话也直接走 SenseVoice
+    if asr_lang == "yue" or not model_name:
+        sv_txt, sv_det_lang, sv_ran = _run_sensevoice()
+        if sv_ran:
+            sv_attempted_silent = not bool(sv_txt)
+            if sv_txt:
+                hyp_text = sv_txt
+                detected_lang = sv_det_lang or asr_lang
+                model_used = f"SenseVoice({detected_lang})"
+
+    if not hyp_text and not sv_attempted_silent:
+        if not model_name:
+            return {
+                "status": "SKIPPED_UNAVAILABLE",
+                "passed": False,
+                "cer": None,
+                "anchor_ok": False,
+                "reason": f"SenseVoice 推理不可用且在 {hf_hub} 未找到 faster-whisper 缓存模型",
+            }
         if asr_lang == "yue" and "large-v3" not in model_name and "turbo" not in model_name:
             return {
                 "status": "SKIPPED_UNAVAILABLE", "passed": False, "cer": None, "anchor_ok": False,
@@ -1708,14 +1764,25 @@ def verify_blind_asr_proxy_blackbox(
                 word_timestamps=False,
             )
             hyp_text = "".join(s.text.strip() for s in segs)
+            model_used = model_name
         except Exception as exc:
-            return {
-                "status": "SKIPPED_UNAVAILABLE",
-                "passed": False,
-                "cer": None,
-                "anchor_ok": False,
-                "reason": f"本地 ASR 加载/推理不可用: {exc}",
-            }
+            # Whisper 异常时若本地有 SenseVoice，普通话/粤语仍可安全回落 SenseVoice
+            sv_txt, sv_det_lang, sv_ran = _run_sensevoice()
+            if sv_ran and sv_txt:
+                hyp_text = sv_txt
+                detected_lang = sv_det_lang or asr_lang
+                model_used = f"SenseVoice({detected_lang})"
+            elif sv_ran:
+                hyp_text = ""
+                model_used = f"SenseVoice({asr_lang})"
+            else:
+                return {
+                    "status": "SKIPPED_UNAVAILABLE",
+                    "passed": False,
+                    "cer": None,
+                    "anchor_ok": False,
+                    "reason": f"本地 ASR 加载/推理不可用: {exc}",
+                }
 
     try:
         # SenseVoice 直接给的是繁体字面；不先统一简体，CER 里全是繁简差异
@@ -1739,6 +1806,7 @@ def verify_blind_asr_proxy_blackbox(
         "passed": ok,
         "dialect": dialect,
         "asr_language": asr_lang,
+        "detected_language": detected_lang,
         "model": model_used,
         "cer": cer,
         "anchor_ok": anchor_ok,
@@ -1843,6 +1911,136 @@ def verify_compliance_and_license_blackbox(pipeline_dir: Optional[Path]) -> Dict
     local_private_count = 0
     loc_root_raw = local_assets_dir()
     loc_root = loc_root_raw.resolve() if loc_root_raw is not None else None
+    default_loc_root = (SVS_HOME_DIR / "local_assets").resolve()
+    assets_root = ASSETS_DIR.resolve()
+    pipe_root = pipeline_dir.resolve()
+    anim_work_root = (pipe_root.parent / "animation" / "work").resolve()
+    out_work_root = (pipe_root.parent / "out").resolve()
+    allowed_font_exts = {".ttf", ".otf", ".ttc", ".otc"}
+    allowed_font_magic = {b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true"}
+    allowed_lut_exts = {".cube", ".3dl", ".look", ".csp"}
+    disallowed_jianying_re = re.compile(r"(?:^|/)fonts/jianying(?:/|$)", re.IGNORECASE)
+    local_assets_seg_re = re.compile(r"(?:^|/)local_assets(?:/|$)", re.IGNORECASE)
+    disallowed_font_name_re = re.compile(
+        r"(?:stheiti|heiti\s*(?:sc|tc|light|medium)|(?:^|[^a-z])heiti(?:[^a-z]|$)|"
+        r"pingfang|hiragino|songti|kaiti|stsong|stkaiti|stfangsong|stxihei|sinotype|"
+        r"microsoft\s*yahei|msyh|simhei|simsun|nsimsun|simkai|dengxian|"
+        r"arial\s*unicode|applegothic|applesdgothic|fangsong|"
+        r"华文黑体|华文细黑|华文宋体|华文楷体|华文仿宋|"
+        r"黑體-繁|黑体-繁|黑体-简|黑體-簡|苹方|蘋方|冬青黑体|微软雅黑|微軟正黑體|宋体-简|宋体-繁|楷体-简|楷体-繁|新宋体|等线)",
+        re.IGNORECASE,
+    )
+    disallowed_font_compact_tokens = (
+        "stheiti", "heitisc", "heititc", "heitilight", "heitimedium",
+        "pingfang", "hiragino", "songti", "kaiti", "stsong", "stkaiti", "stfangsong", "stxihei", "sinotype",
+        "microsoftyahei", "msyh", "simhei", "simsun", "nsimsun", "simkai", "dengxian",
+        "arialunicode", "applegothic", "applesdgothic", "fangsong",
+    )
+    expected_open_font_names: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("alimamashuheiti", ("alimamashuheiti", "阿里妈妈数黑体")),
+        ("sourcehansans", ("sourcehansans", "notosans", "思源黑体")),
+        ("sourcehanserif", ("sourcehanserif", "notoserif", "思源宋体")),
+        ("notosanssc", ("notosans", "sourcehansans")),
+        ("notosanscjk", ("notosans", "sourcehansans")),
+        ("notoserifsc", ("notoserif", "sourcehanserif")),
+        ("notoserifcjk", ("notoserif", "sourcehanserif")),
+        ("smileysans", ("smileysans", "得意黑")),
+        ("mashanzheng", ("mashanzheng", "马善政")),
+        ("qingsongshouxieti", ("qingsongshouxieti", "清松手写体")),
+        ("lxgw", ("lxgw", "霞鹜")),
+        ("opposans", ("opposans",)),
+        ("harmonyos", ("harmonyos",)),
+        ("plangothic", ("plangothic", "遍黑体", "遍黑體")),
+    )
+
+    def _is_disallowed_font_target(raw_p: str, asset_p: Path, resolved_p: Optional[Path]) -> bool:
+        if not raw_p or resolved_p is None or not asset_p.is_file() or not resolved_p.is_file():
+            return True
+        if resolved_p.suffix.lower() not in allowed_font_exts:
+            return True
+        for candidate in (raw_p.lower().replace("\\", "/"), resolved_p.as_posix().lower()):
+            if (
+                "/system/library/fonts" in candidate
+                or "/library/fonts/" in candidate
+                or candidate.endswith("/library/fonts")
+                or ":/windows/fonts" in candidate
+                or "/windows/fonts" in candidate
+                or disallowed_jianying_re.search(candidate)
+                or local_assets_seg_re.search(candidate)
+            ):
+                return True
+        if resolved_p.is_relative_to(assets_root / "fonts" / "jianying"):
+            return True
+        if (loc_root is not None and resolved_p.is_relative_to(loc_root)) or resolved_p.is_relative_to(default_loc_root):
+            return True
+        if not is_verified_commercial_font(resolved_p):
+            return True
+        try:
+            with resolved_p.open("rb") as fh:
+                hdr = fh.read(12)
+        except OSError:
+            return True
+        if len(hdr) < 4 or hdr[:4] not in allowed_font_magic:
+            return True
+        face_indices = [0]
+        if hdr[:4] == b"ttcf":
+            if len(hdr) < 12:
+                return True
+            num_fonts = struct.unpack(">I", hdr[8:12])[0]
+            if num_fonts <= 0:
+                return True
+            face_indices = list(range(min(num_fonts, 32)))
+        try:
+            from fontTools.ttLib import TTFont  # noqa: PLC0415
+        except Exception:
+            return True
+
+        family_compact_parts: List[str] = []
+        for face_idx in face_indices:
+            tt = None
+            try:
+                tt = TTFont(str(resolved_p), fontNumber=face_idx, lazy=True)
+                if "name" not in tt or "cmap" not in tt:
+                    return True
+                name_vals: List[str] = []
+                for rec in tt["name"].names:
+                    if rec.nameID not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 16, 17):
+                        continue
+                    try:
+                        val = rec.toUnicode()
+                    except Exception:
+                        continue
+                    val_s = str(val or "").strip()
+                    if not val_s:
+                        continue
+                    name_vals.append(val_s)
+                    if disallowed_font_name_re.search(val_s):
+                        return True
+                    compact = re.sub(r"[-_\s]+", "", val_s.lower())
+                    if any(tok in compact for tok in disallowed_font_compact_tokens):
+                        return True
+                    if rec.nameID in (1, 4, 6, 16):
+                        family_compact_parts.append(compact)
+                if not name_vals:
+                    return True
+            except Exception:
+                return True
+            finally:
+                if tt is not None:
+                    try:
+                        tt.close()
+                    except Exception:
+                        pass
+
+        for stem_cand in (resolved_p.stem, asset_p.stem):
+            stem_norm = re.sub(r"[-_\s]+", "", stem_cand.lower())
+            for stem_key, aliases in expected_open_font_names:
+                if stem_key in stem_norm:
+                    if not any(tok in fam for fam in family_compact_parts for tok in aliases):
+                        return True
+                    break
+        return False
+
     allowed_tiers = {
         "builtin_svs",
         "verified_commercial_font",
@@ -1851,54 +2049,216 @@ def verify_compliance_and_license_blackbox(pipeline_dir: Optional[Path]) -> Dict
         "external_registered",
         "local_private_self_use",
     }
-    for item in lic.get("assets", []):
-        asset = Path(item["path"])
+    assets_raw = lic.get("assets")
+    assets = [a for a in assets_raw if isinstance(a, dict)] if isinstance(assets_raw, list) else []
+    verified_source_lut_hashes: Dict[str, str] = {}
+    derived_lut_items: List[Tuple[Dict[str, Any], str, Path, Optional[Path], str]] = []
+    for item in assets:
+        raw_path = item.get("path") or item.get("asset_path") or ""
+        asset = Path(str(raw_path)) if raw_path else Path(".")
+        try:
+            resolved_asset_any: Optional[Path] = asset.resolve()
+        except Exception:
+            resolved_asset_any = None
         tier = str(item.get("source_tier") or "")
         generated = tier == "project_generated"
-        tidy_cleaned = generated and (not asset.exists()) and any(
+        tidy_cleaned = bool(raw_path) and generated and (not asset.exists()) and any(
             d in asset.parts for d in tidy_removed
         )
+        hash_ok = True
         if not tidy_cleaned:
-            if not asset.is_file() or sha256_file(asset) != item.get("sha256"):
-                file_mismatches.append(str(asset))
-        if tier not in allowed_tiers or not item.get("commercial_ok", False):
-            invalid_tiers.append(str(item.get("filename") or asset.name))
+            if not raw_path or not asset.is_file() or sha256_file(asset) != item.get("sha256"):
+                file_mismatches.append(str(asset) if raw_path else "<missing_path>")
+                hash_ok = False
+        is_commercial_ok = item.get("commercial_ok") is True
         cat = item.get("category") or item.get("kind")
         external = tier == "external_registered"
         local_priv = tier == "local_private_self_use"
+        item_label = str(item.get("filename") or asset.name)
+        if tier not in allowed_tiers or (not local_priv and not is_commercial_ok):
+            invalid_tiers.append(item_label)
+        if tier == "builtin_svs":
+            in_assets_root = (
+                bool(raw_path)
+                and asset.is_file()
+                and resolved_asset_any is not None
+                and resolved_asset_any.is_file()
+                and resolved_asset_any != assets_root
+                and resolved_asset_any.is_relative_to(assets_root)
+                and not resolved_asset_any.is_relative_to(assets_root / "fonts" / "jianying")
+                and (loc_root is None or not resolved_asset_any.is_relative_to(loc_root))
+            )
+            if in_assets_root and cat == "font" and _is_disallowed_font_target(str(raw_path), asset, resolved_asset_any):
+                in_assets_root = False
+            if not in_assets_root:
+                mismatch_val = str(asset) if raw_path else "<missing_path>"
+                if mismatch_val not in file_mismatches:
+                    file_mismatches.append(mismatch_val)
+                invalid_tiers.append(f"builtin_svs_invalid_path:{item_label}")
+            elif cat == "lut" and hash_ok and is_commercial_ok and resolved_asset_any is not None:
+                verified_source_lut_hashes[str(resolved_asset_any)] = str(item.get("sha256") or "").lower()
+        if generated:
+            in_gen_roots = (
+                bool(raw_path)
+                and resolved_asset_any is not None
+                and resolved_asset_any != pipe_root
+                and resolved_asset_any != anim_work_root
+                and (
+                    resolved_asset_any.is_relative_to(pipe_root)
+                    or resolved_asset_any.is_relative_to(anim_work_root)
+                )
+                and (loc_root is None or not resolved_asset_any.is_relative_to(loc_root))
+                and not resolved_asset_any.is_relative_to(default_loc_root)
+            )
+            if not tidy_cleaned and (not asset.is_file() or resolved_asset_any is None or not resolved_asset_any.is_file()):
+                in_gen_roots = False
+            if not in_gen_roots:
+                mismatch_val = str(asset) if raw_path else "<missing_path>"
+                if mismatch_val not in file_mismatches:
+                    file_mismatches.append(mismatch_val)
+                invalid_tiers.append(f"project_generated_invalid_path:{item_label}")
         if local_priv:
-            try:
-                in_local_root = loc_root is not None and asset.resolve().is_relative_to(loc_root)
-            except Exception:
-                in_local_root = False
+            if is_commercial_ok:
+                invalid_tiers.append(f"local_private_self_use_spoofed_commercial_ok:{item_label}")
+            else:
+                invalid_tiers.append(item_label)
+            in_local_root = (
+                bool(raw_path)
+                and loc_root is not None
+                and resolved_asset_any is not None
+                and resolved_asset_any.is_relative_to(loc_root)
+            )
             if not in_local_root:
-                file_mismatches.append(str(asset))
+                mismatch_val = str(asset) if raw_path else "<missing_path>"
+                if mismatch_val not in file_mismatches:
+                    file_mismatches.append(mismatch_val)
             else:
                 local_private_count += 1
-        if cat == "font" and not external and not local_priv and not is_verified_commercial_font(asset):
-            unverified_fonts.append(asset.name)
+        if tier == "verified_commercial_font" or (cat == "font" and not external and not local_priv):
+            if _is_disallowed_font_target(str(raw_path), asset, resolved_asset_any):
+                unverified_fonts.append(asset.name or item_label)
+                mismatch_val = str(asset) if raw_path else "<missing_path>"
+                if mismatch_val not in file_mismatches:
+                    file_mismatches.append(mismatch_val)
+                invalid_tiers.append(
+                    f"verified_commercial_font_invalid_path:{item_label}"
+                    if tier == "verified_commercial_font"
+                    else f"unverified_font_path:{item_label}"
+                )
         if external:
             external_documents += 1
             document = Path(item.get("authorization_path") or ".")
-            if not document.is_file() or sha256_file(document) != item.get("authorization_sha256"):
+            auth_ok = document.is_file() and sha256_file(document) == item.get("authorization_sha256")
+            if not auth_ok:
                 file_mismatches.append(str(document))
+            elif cat == "lut" and hash_ok and is_commercial_ok and resolved_asset_any is not None and resolved_asset_any.is_file():
+                verified_source_lut_hashes[str(resolved_asset_any)] = str(item.get("sha256") or "").lower()
+        if tier == "project_derived_lut":
+            derived_lut_items.append((item, str(raw_path), asset, resolved_asset_any, item_label))
 
-    lic_ok = (
-        bool(lic.get("passed", False))
+    for item, raw_path, asset, resolved_asset_any, item_label in derived_lut_items:
+        cat = item.get("category") or item.get("kind")
+        in_derived_roots = (
+            bool(raw_path)
+            and asset.is_file()
+            and resolved_asset_any is not None
+            and resolved_asset_any.is_file()
+            and resolved_asset_any != pipe_root
+            and resolved_asset_any != anim_work_root
+            and resolved_asset_any != out_work_root
+            and (
+                resolved_asset_any.is_relative_to(pipe_root)
+                or resolved_asset_any.is_relative_to(anim_work_root)
+                or resolved_asset_any.is_relative_to(out_work_root)
+            )
+            and (loc_root is None or not resolved_asset_any.is_relative_to(loc_root))
+            and not resolved_asset_any.is_relative_to(default_loc_root)
+            and not resolved_asset_any.is_relative_to(assets_root / "fonts" / "jianying")
+            and resolved_asset_any.suffix.lower() in allowed_lut_exts
+            and cat == "lut"
+        )
+        if in_derived_roots and resolved_asset_any is not None:
+            try:
+                raw_bytes = resolved_asset_any.read_bytes()
+                if not raw_bytes or b"\x00" in raw_bytes:
+                    in_derived_roots = False
+                else:
+                    full_txt = raw_bytes.decode("utf-8", errors="strict")
+                    head_txt = full_txt[:4096].upper()
+                    if resolved_asset_any.suffix.lower() == ".cube" and (
+                        "LUT_3D_SIZE" not in head_txt and "LUT_1D_SIZE" not in head_txt
+                    ):
+                        in_derived_roots = False
+            except Exception:
+                in_derived_roots = False
+
+        src_raw = str(item.get("source_path") or "").strip()
+        src_sha = str(item.get("source_sha256") or "").strip().lower()
+        src_valid = False
+        if in_derived_roots and src_raw and re.fullmatch(r"[a-f0-9]{64}", src_sha):
+            src_p = Path(src_raw)
+            try:
+                src_res: Optional[Path] = src_p.resolve()
+            except Exception:
+                src_res = None
+            if (
+                src_res is not None
+                and src_p.is_file()
+                and src_res.is_file()
+                and src_res.suffix.lower() in allowed_lut_exts
+                and sha256_file(src_res).lower() == src_sha
+                and (loc_root is None or not src_res.is_relative_to(loc_root))
+                and not src_res.is_relative_to(default_loc_root)
+            ):
+                src_low = src_res.as_posix().lower()
+                if not (
+                    "/system/library/fonts" in src_low
+                    or "/library/fonts/" in src_low
+                    or src_low.endswith("/library/fonts")
+                    or ":/windows/fonts" in src_low
+                    or "/windows/fonts" in src_low
+                    or disallowed_jianying_re.search(src_low)
+                    or local_assets_seg_re.search(src_low)
+                ):
+                    if src_res != assets_root and src_res.is_relative_to(assets_root):
+                        src_valid = True
+                    elif verified_source_lut_hashes.get(str(src_res)) == src_sha:
+                        src_valid = True
+
+        if not (in_derived_roots and src_valid):
+            mismatch_val = str(asset) if raw_path else "<missing_path>"
+            if mismatch_val not in file_mismatches:
+                file_mismatches.append(mismatch_val)
+            invalid_tiers.append(f"project_derived_lut_invalid:{item_label}")
+
+    recomputed_all_commercial_verified = (
+        len(assets) > 0
+        and int(lic.get("assets_count", 0)) == len(assets)
         and int(lic.get("unregistered_count", 0)) == 0
-        and int(lic.get("assets_count", 0)) > 0
-        and (bool(lic.get("all_commercial_verified", False)) or local_private_count > 0)
+        and local_private_count == 0
         and not unverified_fonts
         and not file_mismatches
         and not invalid_tiers
+        and all(
+            (it.get("commercial_ok") is True)
+            and (it.get("commercial_verified", True) is True)
+            and str(it.get("source_tier") or "") in (allowed_tiers - {"local_private_self_use"})
+            for it in assets
+        )
     )
+    lic_ok = bool(lic.get("passed", False)) and recomputed_all_commercial_verified
     passed = comp_ok and lic_ok
+    self_use_only = bool(lic.get("self_use_only", False)) or (
+        local_private_count > 0 and not file_mismatches and not unverified_fonts
+    )
     return {
         "status": "PASS" if passed else "FAIL",
         "passed": passed,
         "compliance_ok": comp_ok,
         "license_ok": lic_ok,
-        "all_commercial_verified": bool(lic.get("all_commercial_verified", False)),
+        "all_commercial_verified": recomputed_all_commercial_verified,
+        "self_use_only": self_use_only,
+        "commercial_notice": "仅限本机自用，不可直接公开商用" if local_private_count > 0 else "",
         "local_private_count": local_private_count,
         "invalid_tiers": invalid_tiers,
         "assets_count": int(lic.get("assets_count", 0)),
@@ -1925,6 +2285,236 @@ def _parse_rational_sec(val: Optional[str]) -> Optional[float]:
         return float(s)
     except Exception:
         return None
+
+
+def _verify_jianying_native_dir(pipeline_dir: Path) -> List[str]:
+    """仅当 jianying_native_status.json 或 jianying_native/ 存在时执行离线原生草稿黑盒结构与防断链校验。"""
+    status_p = pipeline_dir / "jianying_native_status.json"
+    native_root = pipeline_dir / "jianying_native"
+    if not status_p.is_file() and not native_root.is_dir():
+        return []
+
+    errors: List[str] = []
+    draft_dir: Optional[Path] = None
+    st: Dict[str, Any] = {}
+    if status_p.is_file():
+        try:
+            st = read_json(status_p) or {}
+            if st.get("status") != "success":
+                errors.append(f"jianying_native_status.json 状态非 success: {st.get('status')}")
+            cand = st.get("draft_dir")
+            if cand and Path(str(cand)).is_dir():
+                draft_dir = Path(str(cand)).resolve()
+        except Exception as exc:
+            errors.append(f"jianying_native_status.json 读取失败: {exc}")
+
+    if draft_dir is None and native_root.is_dir():
+        if (native_root / "draft_content.json").is_file():
+            draft_dir = native_root.resolve()
+        else:
+            for child in sorted(native_root.iterdir()):
+                if child.is_dir() and (child / "draft_content.json").is_file():
+                    draft_dir = child.resolve()
+                    break
+
+    if draft_dir is None:
+        errors.append("存在 jianying_native 导出状态或目录但缺少 draft_content.json")
+        return errors
+
+    dc_p = draft_dir / "draft_content.json"
+    if not dc_p.is_file():
+        errors.append(f"原生剪映草稿缺少 draft_content.json: {draft_dir.name}")
+        return errors
+
+    raw_txt = dc_p.read_text(encoding="utf-8", errors="replace")
+    if raw_txt.lstrip().startswith("4eGa0"):
+        errors.append("原生剪映草稿 draft_content.json 为密文 (4eGa0)，非明文可编辑格式")
+        return errors
+
+    try:
+        content = json.loads(raw_txt)
+    except Exception as exc:
+        errors.append(f"原生剪映草稿 draft_content.json 解析失败: {exc}")
+        return errors
+
+    if not isinstance(content, dict):
+        errors.append("原生剪映草稿 draft_content.json 根节点必须为 JSON 对象")
+        return errors
+
+    tracks = content.get("tracks")
+    materials = content.get("materials")
+    if not isinstance(tracks, list) or not tracks:
+        errors.append("原生剪映草稿缺少有效 tracks 轨道")
+        return errors
+    if not isinstance(materials, dict):
+        errors.append("原生剪映草稿缺少 materials 素材表")
+        return errors
+
+    # 1. 无悬空 material_id 引用
+    valid_ids = {
+        m.get("id")
+        for key in ("videos", "texts", "audios", "speeds")
+        for m in (materials.get(key) or [])
+        if isinstance(m, dict) and m.get("id")
+    }
+    for trk in tracks:
+        for seg in (trk.get("segments") or []):
+            mid = seg.get("material_id")
+            if mid and mid not in valid_ids:
+                errors.append(f"原生剪映草稿存在悬空 material_id 引用: {mid}")
+                break
+
+    # 2. ##_draftpath_placeholder_## 相对资产路径真实存在且非空
+    for m_key in ("videos", "audios"):
+        for mat in (materials.get(m_key) or []):
+            p_str = str(mat.get("path") or "")
+            if not p_str:
+                errors.append(f"原生剪映草稿 materials.{m_key} 缺少 path")
+                continue
+            m_ph = re.match(r"^##_draftpath_placeholder_[^#]+_##/(.+)$", p_str)
+            if not m_ph:
+                errors.append(f"原生剪映草稿素材未使用 ##_draftpath_placeholder_## 相对协议: {p_str}")
+                continue
+            rel = m_ph.group(1)
+            resolved = (draft_dir / rel).resolve()
+            if not resolved.is_relative_to(draft_dir) or not resolved.is_file() or resolved.stat().st_size == 0:
+                errors.append(f"原生剪映草稿相对资产缺失或为空: {rel}")
+
+    # 3. 逐视频轨检查时间线无重叠，并用全部视频段最大结束时间校验总时长（±40ms）
+    video_tracks = [trk for trk in tracks if trk.get("type") == "video"]
+    vsegs = [seg for trk in video_tracks for seg in (trk.get("segments") or [])]
+    if not vsegs:
+        errors.append("原生剪映草稿缺少视频轨片段")
+    else:
+        for trk in video_tracks:
+            trk_cursor = 0
+            for seg in sorted((trk.get("segments") or []), key=lambda s: (s.get("target_timerange") or {}).get("start", 0)):
+                tr = seg.get("target_timerange") or {}
+                start = int(tr.get("start") or 0)
+                dur = int(tr.get("duration") or 0)
+                if start < trk_cursor - 1:
+                    errors.append(f"原生剪映草稿视频段重叠 @{start / 1_000_000:.3f}s")
+                    break
+                if dur <= 0:
+                    errors.append(f"原生剪映草稿存在零长视频段 @{start / 1_000_000:.3f}s")
+                    break
+                trk_cursor = max(trk_cursor, start + dur)
+        max_end_us = max(
+            int((seg.get("target_timerange") or {}).get("start") or 0)
+            + max(0, int((seg.get("target_timerange") or {}).get("duration") or 0))
+            for seg in vsegs
+        )
+        total_us = int(content.get("duration") or 0)
+        if abs(total_us - max_end_us) > 40_000:
+            errors.append(
+                f"原生剪映草稿总时长 {total_us / 1_000_000:.3f}s 与画面累计 {max_end_us / 1_000_000:.3f}s 不一致"
+            )
+
+    # 4. 禁止烘焙 overlay 轨道或 overlays/ 贴图资产，并核验应有字幕/花字的可编辑文字轨存在性
+    overlay_trks = [
+        str(trk.get("type") or "")
+        for trk in tracks
+        if str(trk.get("type") or "").strip().lower() in ("overlay", "overlays")
+    ]
+    if overlay_trks:
+        errors.append(f"原生剪映草稿禁止包含烘焙 overlay 轨道: {overlay_trks[0]}")
+
+    _overlay_path_re = re.compile(r"(?:^|[\\/])overlays?(?:[\\/]|$)", re.IGNORECASE)
+    for m_key in ("videos", "texts"):
+        for mat in (materials.get(m_key) or []):
+            if not isinstance(mat, dict):
+                continue
+            cand_paths = [
+                mat.get("path"),
+                mat.get("media_path"),
+                mat.get("file_Path"),
+                (mat.get("caption_template_info") or {}).get("path") if isinstance(mat.get("caption_template_info"), dict) else None,
+                (mat.get("lyrics_template") or {}).get("path") if isinstance(mat.get("lyrics_template"), dict) else None,
+            ]
+            for cp in cand_paths:
+                p_val = str(cp or "").strip()
+                if p_val and _overlay_path_re.search(p_val):
+                    errors.append(f"原生剪映草稿 materials.{m_key} 引用疑似烘焙 overlays 资产: {p_val}")
+                    break
+
+    # 判断上游是否应当产出可编辑文字（兼顾无字幕纯剪辑草稿不误伤）
+    subs_p = pipeline_dir / "05_subtitles.json"
+    pkg_p = pipeline_dir / "06_packaging.json"
+    pkg_doc: Dict[str, Any] = {}
+    if pkg_p.is_file():
+        try:
+            pkg_doc = read_json(pkg_p) or {}
+        except Exception:
+            pkg_doc = {}
+    ks_block = pkg_doc.get("kinetic_stage") if isinstance(pkg_doc, dict) else None
+    ks_active = bool(
+        isinstance(ks_block, dict)
+        and ks_block.get("enabled")
+        and any(
+            isinstance(it, dict)
+            and (
+                str(it.get("text_or_asset") or "").strip()
+                or (it.get("variant") in ("concept_card", "semantic_diagram_card") and it.get("card_lines"))
+            )
+            and float(it.get("end_sec") or 0.0) > float(it.get("start_sec") or 0.0)
+            for it in (ks_block.get("items") or [])
+        )
+    )
+    flower_active = bool(
+        isinstance(pkg_doc, dict)
+        and any(
+            isinstance(el, dict)
+            and str(el.get("text_or_asset") or "").strip()
+            and any("\u4e00" <= ch <= "\u9fff" for ch in str(el.get("text_or_asset") or ""))
+            and float(el.get("end_frame") or 0) > float(el.get("start_frame") or 0)
+            for el in (pkg_doc.get("visual_elements") or [])
+        )
+    )
+    subs_active = False
+    if not ks_active and subs_p.is_file():
+        try:
+            subs_doc = read_json(subs_p) or {}
+            subs_active = any(
+                isinstance(row, dict)
+                and not row.get("suppressed")
+                and str(row.get("text") or "").strip()
+                and float(row.get("end_sec") or 0.0) > float(row.get("start_sec") or 0.0)
+                for row in (subs_doc.get("entries") or [])
+            )
+        except Exception:
+            subs_active = False
+    _cnts = (st.get("counts") or {}) if isinstance(st, dict) else {}
+    status_text_cnt = (
+        int(_cnts.get("subtitle_segments") or 0)
+        + int(_cnts.get("flower_segments") or 0)
+        + int(_cnts.get("kinetic_stage_segments") or 0)
+    )
+    expect_text = ks_active or flower_active or subs_active or status_text_cnt > 0
+
+    # 5. 文字素材全部为 type == "text" 且可编辑（当预期有文字时，materials.texts 与非空 text 轨道不可缺失）
+    texts = materials.get("texts") or []
+    text_track_segs = [
+        seg
+        for trk in tracks
+        if trk.get("type") == "text"
+        for seg in (trk.get("segments") or [])
+    ]
+    if expect_text and (not texts or not text_track_segs):
+        errors.append("原生剪映草稿缺少可编辑文字轨或 materials.texts（疑似文字丢失或退化为烘焙层）")
+
+    for mat in texts:
+        if str(mat.get("type") or "") != "text":
+            errors.append(f"原生剪映草稿文字素材 type 非 text: {mat.get('type')}")
+            break
+        try:
+            body = json.loads(mat.get("content") or "{}")
+        except Exception:
+            body = {}
+        if not str(body.get("text") or "").strip():
+            errors.append("原生剪映草稿存在空文字素材")
+            break
+
+    return errors
 
 
 def _verify_jianying(pipeline_dir: Path) -> Dict[str, Any]:
@@ -1997,6 +2587,11 @@ def _verify_jianying(pipeline_dir: Path) -> Dict[str, Any]:
         except Exception as e:
             fcpxml_ok = False
             errors.append(f"FCPXML XML 解析异常: {e}")
+
+    native_errs = _verify_jianying_native_dir(pipeline_dir)
+    if native_errs:
+        fcpxml_ok = False
+        errors.extend(native_errs)
 
     return {"status": "PASS" if fcpxml_ok else "FAIL", "host_import": "PENDING_VERIFICATION", "errors": errors}
 
@@ -2121,33 +2716,49 @@ def verify_exports_blackbox(pipeline_dir: Path, export_mode: str = "auto") -> Di
     results = {}
     for name, check in (("jianying", _verify_jianying), ("hyperframes", _verify_hyperframes)):
         if name not in requested:
-            results[name] = {"status": "NOT_REQUESTED", "errors": []}
+            results[name] = {"status": "NOT_REQUESTED", "generated": False, "errors": []}
             continue
         status_path = pipeline_dir / f"{name}_export_status.json"
+        status_data: Dict[str, Any] = {}
+        draft_exists = (
+            (pipeline_dir / "jianying_draft").is_dir() or (pipeline_dir / "jianying_native").is_dir()
+            if name == "jianying"
+            else (pipeline_dir / "hyperframes_draft").is_dir()
+        )
         if status_path.is_file():
-            status = read_json(status_path)
-            if status.get("status") != "success":
-                msg = str(status.get("message") or "工程导出失败")
+            status_data = read_json(status_path)
+            if status_data.get("status") != "success":
+                msg = str(status_data.get("message") or "工程导出失败")
                 # 实测痛点 #9 根治：非必检 (--exports auto) 且因本机环境/CLI 缺失或降级时标记 SKIPPED_UNAVAILABLE 而非 FAIL
                 is_env_unavail = (not required) and (
-                    status.get("status") == "degraded_to_mp4_only"
+                    status_data.get("status") == "degraded_to_mp4_only"
                     or any(k in msg.lower() for k in ("cli", "missing", "未安装", "未找到", "降级"))
                 )
                 results[name] = {
                     "status": "SKIPPED_UNAVAILABLE" if is_env_unavail else "FAIL",
+                    "generated": bool(draft_exists and not is_env_unavail),
                     "errors": [msg],
                 }
                 continue
-        results[name] = check(pipeline_dir)
+        res_item = dict(check(pipeline_dir))
+        res_item["generated"] = bool(draft_exists or status_data.get("status") == "success")
+        results[name] = res_item
 
     statuses = [results[name]["status"] for name in requested]
+    generated_failed = [name for name, res in results.items() if res.get("status") == "FAIL" and res.get("generated")]
     status = (
         "NOT_REQUESTED" if not statuses else
         "FAIL" if "FAIL" in statuses else
         "SKIPPED_UNAVAILABLE" if "SKIPPED_UNAVAILABLE" in statuses else "PASS"
     )
-    return {"status": status, "passed": status == "PASS", "required": required, "targets": results,
-            "errors": [error for result in results.values() for error in result["errors"]]}
+    return {
+        "status": status,
+        "passed": status == "PASS",
+        "required": required,
+        "generated_failed_targets": generated_failed,
+        "targets": results,
+        "errors": [error for result in results.values() for error in result["errors"]],
+    }
 
 
 def run_blackbox_verification(
@@ -2255,12 +2866,12 @@ def run_blackbox_verification(
         ),
         _mk_check(
             "bb_sfx_in_window_lift",
-            "[黑盒] 2-8kHz 同窗净抬升与 Spectral Flux 毫秒起音校准",
+            "[黑盒] 2-8kHz 同窗净抬升与声学毫秒起音校准",
             sfx_res["status"],
             f"来源={sfx_res.get('source', '?')} | 抽检 {sfx_res['cues_checked']} 处 | "
             f"中位={sfx_res['median_lift_db']:+.1f}dB | 峰值={sfx_res['max_lift_db']:+.1f}dB | "
             f"起音同步={sfx_res.get('onset_sync_ratio', 1.0)*100:.0f}% (中位差={sfx_res.get('median_onset_err_ms', 0.0):.1f}ms)",
-            f"中位净抬升 ≥ +{sfx_res.get('minimum_lift_db', 2.5):g}dB，起音偏差≤60ms 命中率≥65%",
+            f"中位净抬升 ≥ +{sfx_res.get('minimum_lift_db', 2.5):g}dB，起音偏差≤5ms 命中率≥65%",
             sfx_res,
         ),
         _mk_check(
@@ -2283,7 +2894,7 @@ def run_blackbox_verification(
                 f"合规={'通过' if comp_lic_res['compliance_ok'] else '违规'} | 资产={comp_lic_res['assets_count']} | "
                 f"未授权字体={len(comp_lic_res.get('unverified_fonts', []))}"
                 + (
-                    f" | 本机自用挂载={comp_lic_res['local_private_count']}(非公开商用)"
+                    f" | 含 {comp_lic_res['local_private_count']} 项仅限本机自用素材，不可直接公开商用"
                     if comp_lic_res.get("local_private_count", 0) > 0
                     else ""
                 )

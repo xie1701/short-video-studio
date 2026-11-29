@@ -18,6 +18,12 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "short-video-studio/scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+from common import truth_project_key  # noqa: E402
+
 LIB = ROOT / "short-video-studio/assets/style_spectrum/style_spectrum_library.json"
 MANIFEST = ROOT / "forensic/source_manifest.json"
 CSV_OUT = ROOT / "reports/style_parity_matrix.csv"
@@ -127,7 +133,7 @@ def main() -> int:
             {
                 "style": sid,
                 "name": s["style_name_cn"],
-                "source_actual": m["source_project"],
+                "source_actual": truth_project_key(m["source_project"]),
                 "source_sha256": m["source_sha256"][:16],
                 "duration_lib": s["meta"]["duration_sec"],
                 "duration_real": m["duration_sec"],
@@ -263,7 +269,7 @@ def main() -> int:
         tpl_doc2 = json.loads((ROOT / "short-video-studio/assets/subtitle_templates/templates.json").read_text(encoding="utf-8"))["templates"]
         for sid, src in sorted(srcs.items()):
             draft = src if isinstance(src, str) else src.get("draft")
-            tr = truth.get(draft or "")
+            tr = truth.get(draft or "") or truth.get(truth_project_key(draft or ""))
             if not tr or "error" in tr:
                 continue
             sub = (lib_styles.get(sid) or {}).get("subtitle_spec") or {}
@@ -307,6 +313,8 @@ def main() -> int:
             paint_checks += 1
             if int(round(float(tpl.get("stroke_width") or 0))) != int(round(float(sub.get("stroke_width") or 0))):
                 failures.append(f"{sid}.templates.stroke_width 与库不一致（{tpl.get('stroke_width')} vs {sub.get('stroke_width')}）")
+        if srcs and paint_checks == 0:
+            failures.append("subtitle paint vs draft truth: 未匹配到任何风格真值项目")
         print(f"subtitle paint vs draft truth: {paint_checks} checks")
 
     # ── 画面特效 vs 源草稿 effect 轨：不许凭空加特效，也不许漏掉源里真有的 ──

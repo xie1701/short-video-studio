@@ -447,6 +447,81 @@ def _detect_entity_conflict(sentence_text: str, clip_text: str, keywords: Option
     return None
 
 
+_CODE_STOP_TOKENS = _STOP_TOKENS | frozenset({
+    "程序", "代码", "场景", "动画", "渲染", "分镜", "卡片", "图示", "示意图", "视觉", "视频",
+})
+
+
+def _score_code_scene_clip(
+    sentence_text: str,
+    clip: Dict[str, Any],
+    keywords: Optional[Sequence[str]] = None,
+) -> Tuple[float, str, List[str], str]:
+    """程序生成画面（source_is_code_scene=True / role=code_broll）基于显式描述/标签的真实词汇重合度评估。"""
+    explicit_desc = " ".join(
+        str(clip.get(k) or "").strip()
+        for k in ("description", "vlm_description", "summary", "caption", "note")
+        if str(clip.get(k) or "").strip()
+    )
+    explicit_tags = [
+        str(t).strip()
+        for k in ("scene_tags_zh", "semantic_tags", "manual_tags", "tags")
+        for t in (clip.get(k) or [])
+        if str(t).strip()
+    ]
+    semantic_blob = f"{explicit_desc} {' '.join(explicit_tags)}".strip()
+    if not semantic_blob:
+        return 0.0, TIER_NONE, [], "程序画面缺少可用描述或语义标签（description/scene_tags_zh 为空），不能声称匹配"
+
+    s_query = f"{sentence_text} {' '.join(str(k) for k in (keywords or []) if str(k).strip())}"
+    s_toks = {t for t in _tokens(s_query) if len(t) >= 2 and t not in _CODE_STOP_TOKENS}
+    c_toks = {t for t in _tokens(semantic_blob) if len(t) >= 2 and t not in _CODE_STOP_TOKENS}
+
+    # 补充 2-gram 提升中文短语切分差异时的召回稳定性，同时排除泛标签噪声
+    for src_txt, dst_set in ((s_query, s_toks), (semantic_blob, c_toks)):
+        for chunk in _CJK_RE.findall(normalize_text(src_txt)):
+            if len(chunk) >= 3:
+                for i in range(0, len(chunk) - 1):
+                    bg = chunk[i:i + 2]
+                    if bg not in _CODE_STOP_TOKENS:
+                        dst_set.add(bg)
+
+    if not s_toks:
+        return 0.0, TIER_NONE, [], "台词与关键词缺少可校验的实词，无法匹配程序画面"
+
+    c_norm = normalize_text(semantic_blob)
+    matched_kws: List[str] = []
+    for kw in keywords or []:
+        kw_s = str(kw).strip()
+        kw_n = normalize_text(kw_s)
+        if len(kw_n) >= 2 and kw_n not in _CODE_STOP_TOKENS and kw_n in c_norm:
+            if kw_s not in matched_kws:
+                matched_kws.append(kw_s)
+
+    overlap_toks = sorted(s_toks & c_toks, key=lambda x: (-len(x), x))
+    tok_cov = len(overlap_toks) / float(max(1, min(len(s_toks), 10)))
+
+    # 若既无关键词实词直击，也无实词交集，则严格判 NONE
+    if not matched_kws and (len(overlap_toks) < 2 and tok_cov < 0.22):
+        return 0.0, TIER_NONE, [], "程序画面语义描述与该句台词及关键词缺少真实词汇重合"
+
+    kw_part = 0.28 * min(2, len(matched_kws))
+    tok_part = 0.56 * min(1.0, tok_cov * 1.35)
+    density_bonus = 0.14 if len(overlap_toks) >= 3 else (0.06 if len(overlap_toks) >= 2 else 0.0)
+    lex_score = round(min(1.0, kw_part + tok_part + density_bonus), 3)
+    lex_tier = TIER_HIT if lex_score >= HIT_MIN else (TIER_WEAK if lex_score >= WEAK_MIN else TIER_NONE)
+    if lex_tier == TIER_NONE:
+        return 0.0, TIER_NONE, [], f"程序画面与台词重合度不足（score={lex_score:.2f} < {WEAK_MIN}）"
+
+    lex_hits: List[str] = [f"关键词「{k}」" for k in matched_kws[:3]]
+    lex_hits.extend(f"词项「{t}」" for t in overlap_toks[:4] if f"关键词「{t}」" not in lex_hits)
+    why = (
+        f"程序画面语义匹配（重合 {len(overlap_toks)} 词项，覆盖 {tok_cov:.0%}）："
+        + "、".join((matched_kws[:3] or overlap_toks[:4]))
+    )
+    return lex_score, lex_tier, lex_hits[:6], why
+
+
 def score_clip(
     sentence_text: str,
     clip: Dict[str, Any],
@@ -467,12 +542,30 @@ def score_clip(
 
     hits: List[str] = []
     why_parts: List[str] = []
+    is_code_scene = bool(clip.get("source_is_code_scene")) or str(clip.get("role") or "") == "code_broll"
 
     conflict_reason = _detect_entity_conflict(sentence_text, clip_text, keywords=keywords)
     if conflict_reason:
         score = 0.0
         tier = TIER_NONE
         why = conflict_reason
+    elif is_code_scene:
+        # 程序生成画面分支：优先基于显式描述/标签的真实词项与关键词重合度评估（不依赖餐厅 23 概念硬编码），
+        # 若也有概念命中则合并取高；缺描述或无重合仍严格判 NONE。
+        lex_score, lex_tier, lex_hits, lex_why = _score_code_scene_clip(sentence_text, clip, keywords=keywords)
+        concept_score = 0.0
+        concept_hits: List[str] = []
+        concept_why = ""
+        if s_det and c_det and lex_tier != TIER_NONE:
+            common_concepts = sorted(set(s_det) & set(c_det))
+            if common_concepts:
+                concept_score = round(min(1.0, 0.55 + 0.15 * len(common_concepts)), 3)
+                concept_hits = [f"{c}「{s_det[c][0]}」↔「{c_det[c][0]}」" for c in common_concepts[:3]]
+                concept_why = "概念命中：" + "、".join(concept_hits)
+        score = max(lex_score, concept_score) if lex_tier != TIER_NONE else 0.0
+        tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
+        hits = (concept_hits + [h for h in lex_hits if h not in concept_hits])[:6]
+        why = f"{concept_why}；{lex_why}" if (concept_why and lex_tier != TIER_NONE) else lex_why
     elif not c_det:
         score = 0.0
         tier = TIER_NONE

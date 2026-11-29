@@ -145,7 +145,7 @@ class Step4RhythmTests(unittest.TestCase):
         self.assertEqual(edl["choreography_applied"], {
             "style_id": "style_21",
             "enabled": True,
-            "broll_target_ratio": 0.756,
+            "broll_target_ratio": 0.86,
             "punch_in_scale": 1.2,
             "opening_cuts_3s_target": 4,
             "aroll_speed_locked": True,
@@ -163,7 +163,7 @@ class Step4RhythmTests(unittest.TestCase):
         inserted_sec = sum(c["duration_sec"] for c in edl["clips"] if self._live_path(c) in self.live_media)
         self.assertAlmostEqual(edl["broll_ratio_actual"], inserted_sec / edl["total_duration_sec"], places=3)
         self.assertGreaterEqual(edl["broll_ratio_actual"], 0.55)
-        self.assertLessEqual(abs(edl["broll_ratio_actual"] - 0.756), 0.15)
+        self.assertLessEqual(abs(edl["broll_ratio_actual"] - 0.86), 0.15)
         median = statistics.median(c["duration_sec"] for c in edl["clips"])
         self.assertAlmostEqual(median, 1.15, delta=0.35)
         punched = [c for c in edl["clips"] if c["punch_in_zoom"] > 1.0]

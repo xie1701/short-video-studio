@@ -40,6 +40,7 @@ from common import (
     place_bbox_in_zone,
     read_json,
     resolve_audio_stems,
+    resolve_render_subtitle_template,
     sec_to_frames,
     write_json,
 )
@@ -392,10 +393,16 @@ def _build_captions_track_html(
     track_index: int,
     font_info: Optional[Tuple[str, str]],
     total_dur: float,
+    pkg: Optional[Dict[str, Any]] = None,
+    style_id: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
-    tpl_id = subs.get("template_id") or "style_01"
-    base_tpl = templates.get(tpl_id) or next(iter(templates.values()))
-    tpl = {**base_tpl, **subs["template_config"]} if isinstance(subs.get("template_config"), dict) else dict(base_tpl)
+    resolved_style_id = (
+        style_id
+        or (pkg.get("style_id") if isinstance(pkg, dict) else None)
+        or subs.get("template_id")
+        or "style_01"
+    )
+    tpl = resolve_render_subtitle_template(subs, pkg, templates, resolved_style_id, total_dur)
 
     c_primary = str(tpl.get("primary_color", "#FFFFFF"))
     c_kw = str(tpl.get("keyword_color", "#FFE066"))
@@ -489,7 +496,31 @@ def _build_captions_track_html(
 
 
 def _build_audio_clips(pipeline: Path, draft: Path, audio: dict, package: dict, mix: dict, total: float) -> tuple[list[str], list[dict]]:
-    stems = resolve_audio_stems(pipeline, audio_events=audio, mix_metrics=mix)
+    stems = dict(resolve_audio_stems(pipeline, audio_events=audio, mix_metrics=mix))
+    anim_work = pipeline.parent / "animation" / "work"
+    stem_fallbacks = {
+        "voice": [
+            pipeline / "08_voice_master.wav",
+            anim_work / "anim_voice_master.wav",
+            anim_work / "anim_voice_16k.wav",
+            pipeline / "03_locked_voice.wav",
+        ],
+        "bgm": [
+            pipeline / "08_bgm_ducked.wav",
+            anim_work / "anim_bgm_ducked.wav",
+        ],
+        "sfx": [
+            pipeline / "08_sfx_master.wav",
+            anim_work / "anim_sfx_master.wav",
+            anim_work / "anim_sfx_track.wav",
+        ],
+    }
+    for role_k, cand_list in stem_fallbacks.items():
+        if not stems.get(role_k):
+            for cand_p in cand_list:
+                if cand_p.is_file() and cand_p.stat().st_size > 44:
+                    stems[role_k] = cand_p
+                    break
     clips, inventory = [], []
     for track, role, label in ((3, "voice", "人声"), (4, "bgm", "背景音乐"), (5, "sfx", "音效")):
         source = stems.get(role)
@@ -515,17 +546,25 @@ def _build_audio_clips(pipeline: Path, draft: Path, audio: dict, package: dict, 
             if windows and active_length - last >= 0.001:
                 windows.append((last, active_length, "人声尾音"))
         if role == "sfx":
-            cues = sorted(package.get("sfx_cues") or [], key=lambda cue: cue.get("onset_time_sec", cue.get("time_sec", 0)))
-            starts = [max(0.0, float(cue.get("onset_time_sec", cue.get("time_sec", 0)))) for cue in cues]
+            def _cue_file_start(cue: dict) -> float:
+                raw = cue.get("file_start_sec")
+                if raw is None:
+                    raw = cue.get("onset_time_sec", cue.get("time_sec", 0))
+                return max(0.0, float(raw or 0.0))
+
+            cues = sorted(package.get("sfx_cues") or [], key=_cue_file_start)
+            starts = [_cue_file_start(cue) for cue in cues]
             for index, (start, cue) in enumerate(zip(starts, cues)):
-                cue_duration = _measure_wav_sec(cue.get("file"))
+                raw_dur = _measure_wav_sec(cue.get("file"))
+                trim_head = max(0.0, float(cue.get("trim_head_sec") or 0.0))
+                cue_duration = max(0.0, raw_dur - trim_head) if raw_dur > 0 else 0.0
                 boundary = starts[index + 1] if index + 1 < len(starts) else active_length
                 end = min(active_length, boundary, start + cue_duration if cue_duration else boundary)
                 if end - start >= 0.001:
                     windows.append((start, end, f"音效 {index + 1:02d}"))
         if not windows:
             windows = [(0.0, active_length, label)]
-        volume = 0.2 if role == "bgm" and "08_bgm_ducked" not in source.name else 1.0
+        volume = 0.2 if role == "bgm" and "bgm_ducked" not in source.name else 1.0
         for index, (start, end, item_label) in enumerate(windows, 1):
             clip_id = f"audio-{role}-{index:03d}"
             uri = _asset_url(dst, draft)
@@ -587,8 +626,16 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
     if not font:
         raise FileNotFoundError("工程缺少可打包的本地字体")
     templates = load_subtitle_templates()
-    caption_css, captions = _build_captions_track_html(subtitles, templates, 2, font, duration)
-    style = package.get("style_id") or load_style_applied(pipeline) or "style_01"
+    style = (
+        package.get("style_id")
+        or load_style_applied(pipeline)
+        or edl.get("style_id")
+        or subtitles.get("template_id")
+        or "style_01"
+    )
+    caption_css, captions = _build_captions_track_html(
+        subtitles, templates, 2, font, duration, pkg=package, style_id=style,
+    )
     graphics, graphic_texts = _build_graphics(draft, package, fps, duration, style)
     video, shots = _build_video_clips(pipeline, draft, edl, fps, duration, prepared_segments)
     audios, audio_items = _build_audio_clips(

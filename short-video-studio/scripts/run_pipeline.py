@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -27,7 +28,9 @@ from common import (
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    DELIVERABLE_META_RE,
     EDIT_PROFILES,
+    TP_MAX_DBTP,
     sha256_file,
     EXPORT_CHOICES,
     export_selection,
@@ -52,7 +55,15 @@ if __name__ == "__main__":
 
 from PIL import Image, ImageDraw
 from apply_style_spectrum import apply_to_pipeline, load_library, resolve_style_runtime_config
-from code_video_spec import generate_verify_template, init_code_spec, validate_code_spec
+from code_video_spec import (
+    build_clean_exact_copy,
+    build_code_video_spec,
+    extract_scene_clause,
+    generate_verify_template,
+    init_code_spec,
+    validate_code_spec,
+    verify_code_video_evidence,
+)
 from compliance_guard import audit_script_compliance, build_asset_license_manifest
 from export_hyperframes import export_hyperframes_draft
 from export_jianying import export_jianying_draft
@@ -67,8 +78,21 @@ from inventory_media import (
     inventory_directory,
     render_markdown_summary,
 )
-from knowledge_animator import audit_animation_video, build_review_pack, init_animation_project, mix_animation_audio
-from qa_inspector import inspect_video
+from knowledge_animator import (
+    _semantic_trim as _ka_semantic_trim,
+    _split_hero_lines as _ka_split_hero_lines,
+    audit_animation_video,
+    build_review_pack,
+    init_animation_project,
+    mix_animation_audio,
+)
+from independent_verifier import (
+    verify_audio_blackbox,
+    verify_compliance_and_license_blackbox,
+    verify_exports_blackbox,
+)
+from plan_account_calendar import run_entry_new_planning
+from qa_inspector import _plain_cn_qa_text, inspect_video, scan_deliverable_leaks
 from raw_intel_ingest import lint_script, render_lint_markdown
 from render_mp4 import render_mp4
 from source_review import import_sources, write_source_review
@@ -80,13 +104,22 @@ from step5_subtitles import run_step5
 from step6_packaging import run_step6
 from step7_color_grade import run_step7
 from step8_mix_audio import run_step8
-from step9_title_cover import build_publish_copy_pack, render_dual_4k_code_covers, run_step9
+from step9_title_cover import (
+    _make_attribution_code,
+    build_publish_copy_pack,
+    render_dual_4k_code_covers,
+    run_step9,
+    write_publish_ops_doc,
+)
 from workflow_guard import (
+    audit_stops,
     compute_plan_digest,
     confirm_plan,
+    exclude_shot_window,
     generate_action_strips,
     is_plan_confirmed,
     record_milestone,
+    record_stop_once,
     render_progress_card,
     tidy_workspace,
     verify_lock,
@@ -222,7 +255,14 @@ def write_decisions_made(pipeline_dir: Path, track: str) -> Path:
     rt_src = "从原片里提取的真实环境底声" if ae.get("room_tone_source") == "extracted_real" else "轻微柔和的环境垫底声"
     p_range = ae.get("pause_range_sec", [ae.get("pause_duration_sec", 0.2), ae.get("pause_duration_sec", 0.2)])
     best_cov = cov.get("best_frame_meta", {})
-    dual_bgm_note = "（开场 4 秒用一段情绪铺垫，正文自动丝滑切入主旋律）" if ae.get("dual_bgm_used") else ""
+    bgm_info = ae.get("bgm") or {}
+    dual_bgm_used = bool(bgm_info.get("dual_bgm_applied"))
+    dual_bgm_note = "（开场 4 秒用一段情绪铺垫，正文自动丝滑切入主旋律）" if dual_bgm_used else ""
+    bgm_fname = Path(str(bgm_info.get("file") or "")).name if bgm_info.get("file") else ""
+    if not bgm_fname or bgm_fname.startswith("_no_bgm"):
+        bgm_desc = "本片保留纯人声与自然环境声，未铺额外背景音乐"
+    else:
+        bgm_desc = f"已配好与全片节奏相符的免费可商用背景音乐{dual_bgm_note}，开头第一句话正好落在重拍上"
 
     def _status_zh(st: str) -> str:
         mp = {
@@ -237,6 +277,9 @@ def write_decisions_made(pipeline_dir: Path, track: str) -> Path:
         }
         return mp.get(str(st or ""), "待核对")
 
+    sub_tpl_raw = str(sub.get("template_name") or "").strip()
+    sub_tpl_clean = re.sub(r"(?:STYLE|style)[_-]?\d+\s*[·\-:：]?\s*", "", sub_tpl_raw).strip() or "精选居中字幕样式"
+
     lines = [
         "# 我替你做的决定（全程大白话说明 + 一句话修改指南）",
         "",
@@ -246,10 +289,10 @@ def write_decisions_made(pipeline_dir: Path, track: str) -> Path:
         "| :--- | :--- | :--- |",
         f"| **视频定位** | {'帮实体店拉本地客人（同城获客）' if track == 'store' else '帮个人账号涨粉引流'} | “改按同城门店风格 / 个人博主风格重出” |",
         f"| **手机高动态色彩还原** | 自动把 `{hdr_cnt}` 条偏灰或过亮的手机素材调回自然耐看的颜色 | “画面再通透一点 / 柔和一点” |",
-        f"| **背景音乐与踩点** | 配乐 `{Path(ae['bgm']['file']).name}`{dual_bgm_note}，开头第一句话正好落在重拍上 | “换一首更轻快 / 更舒缓的背景音乐” |",
+        f"| **背景音乐与踩点** | {bgm_desc} | “换一首更轻快 / 更舒缓的背景音乐” |",
         f"| **气口停顿与不生硬衔接** | 句子之间留出 `{p_range[0]}秒–{p_range[1]}秒` 自然呼吸停顿，垫入{rt_src}，听不出硬剪痕迹 | “说话节奏再紧凑一点 / 慢一点” |",
         f"| **声画顺滑切换与景别变化** | 做了 `{edl.get('j_cut_applied_count', 0)}` 处“先听到声音再切画面”的顺滑转场，并在 `{edl.get('punch_in_count', 0)}` 处重点话时轻轻推近镜头 | “切镜头再干脆一点”或“关闭镜头轻轻推近” |",
-        f"| **居中字幕与避让脸部** | 用了 `{sub['template_name']}` 样式，免费商用字体 `{Path(sub['font_path']).name if sub.get('font_path') else '默认字体'}`，所有字幕正中对齐、自动躲开人脸和点赞按钮 | “换一种字幕颜色 / 大小” |",
+        f"| **居中字幕与避让脸部** | 用了 `{sub_tpl_clean}` 样式，免费商用字体 `{Path(sub['font_path']).name if sub.get('font_path') else '默认字体'}`，所有字幕正中对齐、自动躲开人脸和点赞按钮 | “换一种字幕颜色 / 大小” |",
         f"| **花字提示与音效节奏** | 加了 {pkg['budget']['used_sfx_cues']} 处点睛小音效、{pkg['budget']['used_visual_elements']} 处重点花字提醒（克制不吵眼） | “花字再少一点 / 再活泼一点” |",
         f"| **人物肤色保护调色** | 统一了不同镜头的亮度颜色，并护住人物自然气色（调色浓度 `{int(round(col.get('lut_strength', 0.62)*100))}%`） | “颜色再鲜亮一点 / 清淡一点” |",
         f"| **人声清晰与自动压低音乐** | 人声响度已调到平台最舒服的标准，说话时背景音乐自动变小让位，人声清晰不费耳 | “背景音乐再小声一点 / 大声一点” |",
@@ -264,7 +307,7 @@ def write_decisions_made(pipeline_dir: Path, track: str) -> Path:
 
 
 def write_review_player_html(pipeline_dir: Path) -> Path:
-    """生成纯静态零后端离线时间线打点审片器 review_player.html（纯 DOM 操作防 XSS，读取真实 fps）。"""
+    """生成纯静态零后端离线时间线打点审片器 review_player.html（M键暂停锁帧、回车提交、导出 annotations.json）。"""
     edl = read_json(pipeline_dir / "04_edl.json") if (pipeline_dir / "04_edl.json").exists() else {}
     fps = int(edl.get("fps") or DEFAULT_FPS)
     html_str = f"""<!doctype html>
@@ -275,19 +318,29 @@ def write_review_player_html(pipeline_dir: Path) -> Path:
 <style>
   body {{ font-family: -apple-system, sans-serif; background: #0b0f17; color: #f8fafc; margin: 20px; display: flex; gap: 24px; flex-wrap: wrap; }}
   video {{ width: 340px; border-radius: 14px; border: 1px solid #334155; background: #000; }}
-  .panel {{ flex: 1; min-width: 300px; background: #121926; padding: 18px; border-radius: 14px; border: 1px solid #25344d; }}
-  button {{ background: #facc15; color: #0f172a; border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; margin-right: 8px; }}
-  input {{ width: 70%; padding: 8px; border-radius: 8px; border: 1px solid #334155; background: #0b0f17; color: #fff; }}
+  .panel {{ flex: 1; min-width: 320px; background: #121926; padding: 18px; border-radius: 14px; border: 1px solid #25344d; }}
+  .controls {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  .badge {{ font-family: ui-monospace, monospace; background: #1e293b; color: #38bdf8; padding: 6px 10px; border-radius: 8px; font-size: 13px; }}
+  button {{ background: #facc15; color: #0f172a; border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; }}
+  input, select {{ padding: 8px 10px; border-radius: 8px; border: 1px solid #334155; background: #0b0f17; color: #fff; }}
+  input#note {{ flex: 1; min-width: 220px; }}
   ul {{ list-style: none; padding: 0; margin-top: 14px; }}
-  li {{ padding: 8px 10px; background: #1e293b; border-radius: 8px; margin-bottom: 6px; cursor: pointer; }}
+  li {{ padding: 8px 10px; background: #1e293b; border-radius: 8px; margin-bottom: 6px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; }}
 </style>
 </head>
 <body>
   <video id="v" controls playsinline src="output_final.mp4"></video>
   <div class="panel">
-    <h3>成片离线时间线批注（按 M 键抓取秒数 · {fps}fps）</h3>
-    <div>
-      <input id="note" placeholder="输入修改意见，如：第4秒字幕挡脸 / 这句再快一点" />
+    <h3>成片离线时间线批注（按 M 键暂停锁时间 · 回车提交 · {fps}fps）</h3>
+    <div class="controls">
+      <span id="timeBadge" class="badge">@0.00s</span>
+      <select id="action">
+        <option value="trim_adjust">局部微调</option>
+        <option value="reshoot_window">标废重换/重拍此段</option>
+        <option value="subtitle_fix">字幕/花字位置修订</option>
+        <option value="keep_note">备注记录</option>
+      </select>
+      <input id="note" placeholder="输入修改意见，如：第4秒字幕挡脸 / 这一段重换镜头（按回车提交）" />
       <button type="button" onclick="addMark()">+ 在当前帧打点</button>
       <button type="button" onclick="exportJson()" style="background:#38bdf8;">导出 annotations.json</button>
     </div>
@@ -296,39 +349,76 @@ def write_review_player_html(pipeline_dir: Path) -> Path:
 <script>
   const FPS = {fps};
   const v = document.getElementById('v');
+  const noteEl = document.getElementById('note');
+  const actionEl = document.getElementById('action');
+  const timeBadge = document.getElementById('timeBadge');
   const marks = [];
+  let lockedTime = null;
+  function getTargetTime() {{
+    const raw = lockedTime !== null ? lockedTime : (v.currentTime || 0);
+    return Number(Number(raw).toFixed(2));
+  }}
+  v.addEventListener('timeupdate', () => {{
+    if (lockedTime === null) {{
+      timeBadge.textContent = '@' + Number(v.currentTime || 0).toFixed(2) + 's';
+    }}
+  }});
   function render() {{
     const ul = document.getElementById('list');
     ul.textContent = '';
-    marks.forEach((m) => {{
+    marks.forEach((m, idx) => {{
       const li = document.createElement('li');
-      li.addEventListener('click', () => {{ v.currentTime = m.time_sec; }});
+      li.addEventListener('click', () => {{ v.currentTime = m.time_sec; lockedTime = m.time_sec; timeBadge.textContent = '@' + m.time_sec.toFixed(2) + 's'; }});
+      const left = document.createElement('span');
       const b = document.createElement('b');
-      b.textContent = '@' + m.time_sec.toFixed(2) + 's (f' + m.frame + ')';
-      li.appendChild(b);
-      li.appendChild(document.createTextNode(' — ' + m.note));
+      b.textContent = '@' + m.time_sec.toFixed(2) + 's (f' + m.frame + ') [' + m.action + ']';
+      left.appendChild(b);
+      left.appendChild(document.createTextNode(' — ' + m.note));
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '删除';
+      del.style.background = '#334155';
+      del.style.color = '#e2e8f0';
+      del.style.padding = '4px 8px';
+      del.addEventListener('click', (ev) => {{ ev.stopPropagation(); marks.splice(idx, 1); render(); }});
+      li.appendChild(left);
+      li.appendChild(del);
       ul.appendChild(li);
     }});
   }}
   function addMark() {{
-    const t = Number((v.currentTime || 0).toFixed(2));
-    const el = document.getElementById('note');
-    const note = el.value.trim() || '此处需要微调';
-    marks.push({{ time_sec: t, frame: Math.round(t * FPS), note }});
+    const t = getTargetTime();
+    const note = noteEl.value.trim() || '此处需要微调';
+    const action = actionEl.value || 'trim_adjust';
+    marks.push({{ time_sec: t, frame: Math.round(t * FPS), action, note }});
     marks.sort((a, b) => a.time_sec - b.time_sec);
-    el.value = '';
+    noteEl.value = '';
+    lockedTime = null;
+    timeBadge.textContent = '@' + Number(v.currentTime || 0).toFixed(2) + 's';
     render();
   }}
   function exportJson() {{
-    const blob = new Blob([JSON.stringify(marks, null, 2)], {{ type: 'application/json' }});
+    const payload = {{ version: 1, fps: FPS, exported_at: new Date().toISOString(), annotations: marks }};
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'annotations.json';
     a.click();
   }}
+  noteEl.addEventListener('keydown', (e) => {{
+    if (e.key === 'Enter' && !e.isComposing) {{
+      e.preventDefault();
+      addMark();
+    }}
+  }});
   window.addEventListener('keydown', (e) => {{
-    if ((e.key === 'm' || e.key === 'M') && document.activeElement.tagName !== 'INPUT') {{
-      document.getElementById('note').focus();
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if ((e.key === 'm' || e.key === 'M') && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {{
+      e.preventDefault();
+      try {{ v.pause(); }} catch (_) {{}}
+      lockedTime = Number((v.currentTime || 0).toFixed(2));
+      timeBadge.textContent = '@' + lockedTime.toFixed(2) + 's (已锁定)';
+      noteEl.focus();
     }}
   }});
 </script>
@@ -338,6 +428,180 @@ def write_review_player_html(pipeline_dir: Path) -> Path:
     p = pipeline_dir / "review_player.html"
     p.write_text(html_str, encoding="utf-8")
     return p
+
+
+def _extract_cov_4k_image_paths(cov_4k: Dict[str, Any], include_guides: bool = False) -> List[Path]:
+    """从 render_dual_4k_code_covers 返回的 outputs（可能是 str 或 dict）提取真实图像路径，并默认过滤 is_guide 安全框图。"""
+    out_paths: List[Path] = []
+    for item in (cov_4k or {}).get("outputs") or []:
+        if isinstance(item, dict):
+            if not include_guides and item.get("is_guide"):
+                continue
+            raw_p = item.get("path") or item.get("file") or item.get("output")
+        else:
+            raw_p = str(item)
+            if not include_guides and raw_p and ("_guide" in Path(raw_p).stem or "safe_check" in Path(raw_p).stem):
+                continue
+        if not raw_p:
+            continue
+        p_obj = Path(str(raw_p))
+        if p_obj.is_file():
+            out_paths.append(p_obj)
+    return out_paths
+
+
+def _resolve_annotations_path(
+    explicit_path: Optional[str],
+    pipeline_dir: Path,
+    out_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """解析审片批注路径：显式参数 > pipeline/annotations.json > out/annotations.json。"""
+    if explicit_path:
+        return Path(explicit_path)
+    candidates = [pipeline_dir / "annotations.json"]
+    if out_dir is not None:
+        candidates.append(Path(out_dir) / "annotations.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_review_annotations(ann_path: Path) -> List[Dict[str, Any]]:
+    """读取审片批注 JSON（兼容根数组 [...] 与 {"annotations": [...]}）。"""
+    if not ann_path or not Path(ann_path).is_file():
+        return []
+    raw = read_json(Path(ann_path))
+    rows = raw.get("annotations") if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        try:
+            t_sec = max(0.0, float(it.get("time_sec", it.get("time", 0.0))))
+        except (TypeError, ValueError):
+            t_sec = 0.0
+        note = str(it.get("note") or it.get("comment") or "").strip()
+        if not note:
+            continue
+        action = str(it.get("action") or "").strip().lower()
+        if not action:
+            if any(k in note for k in ("重拍", "换掉", "删掉", "换镜头", "穿帮", "黑屏", "糊了")):
+                action = "reshoot_window"
+            elif any(k in note for k in ("字幕", "花字", "遮挡", "挡脸", "错字", "大小")):
+                action = "subtitle_fix"
+            else:
+                action = "trim_adjust"
+        out.append({
+            "time_sec": round(t_sec, 3),
+            "frame": int(it.get("frame") or round(t_sec * DEFAULT_FPS)),
+            "action": action,
+            "note": note,
+        })
+    out.sort(key=lambda x: x["time_sec"])
+    return out
+
+
+def apply_review_annotations(
+    pipeline_dir: Path,
+    annotations: List[Dict[str, Any]],
+    *,
+    allow_edl_exclude: bool = True,
+) -> Dict[str, Any]:
+    """将 review_player.html 导出的审片批注映射回 EDL 镜头与音频句界，生成闭环执行回执并落地废镜头排除/微调任务。"""
+    edl = read_json(pipeline_dir / "04_edl.json") if (pipeline_dir / "04_edl.json").is_file() else {}
+    ae = read_json(pipeline_dir / "03_audio_events.json") if (pipeline_dir / "03_audio_events.json").is_file() else {}
+    clips = list(edl.get("clips") or [])
+    sentences = list(ae.get("sentences") or [])
+
+    applied_items: List[Dict[str, Any]] = []
+    revision_tasks: List[Dict[str, Any]] = []
+    excluded_windows = 0
+
+    for idx, ann in enumerate(annotations, start=1):
+        t = float(ann["time_sec"])
+        action = str(ann.get("action") or "trim_adjust")
+        note = str(ann.get("note") or "")
+        matched_clip = None
+        for c in clips:
+            c_in = float(c.get("timeline_in_sec") or 0.0)
+            c_out = float(c.get("timeline_out_sec") or 0.0)
+            if c_in <= t <= c_out:
+                matched_clip = c
+                break
+        if matched_clip is None and clips:
+            matched_clip = min(
+                clips,
+                key=lambda c: min(abs(t - float(c.get("timeline_in_sec") or 0.0)), abs(t - float(c.get("timeline_out_sec") or 0.0))),
+            )
+
+        matched_sent = None
+        for s in sentences:
+            s_in = float(s.get("start_sec") or 0.0)
+            s_out = float(s.get("end_sec") or 0.0)
+            if s_in <= t <= s_out:
+                matched_sent = s
+                break
+
+        item_rec: Dict[str, Any] = {
+            "id": f"ann_{idx:02d}",
+            "time_sec": t,
+            "action": action,
+            "note": note,
+            "sentence_id": matched_sent.get("id") if matched_sent else None,
+            "clip_id": matched_clip.get("clip_id") if matched_clip else None,
+            "media_path": (matched_clip.get("media_path") or matched_clip.get("source_path")) if matched_clip else None,
+            "applied_effect": "logged",
+        }
+
+        if action == "reshoot_window" and allow_edl_exclude and matched_clip is not None:
+            src_name = Path(str(matched_clip.get("source_path") or matched_clip.get("media_path") or "")).name
+            c_in_sec = float(matched_clip.get("timeline_in_sec") or 0.0)
+            src_in = float(matched_clip.get("source_in_sec") or 0.0)
+            rel_t = max(0.0, t - c_in_sec)
+            win_s = round(max(0.0, src_in + rel_t - 0.75), 3)
+            win_e = round(max(win_s + 1.0, src_in + rel_t + 0.75), 3)
+            if src_name:
+                exclude_shot_window(
+                    pipeline_dir,
+                    src_name,
+                    start_sec=win_s,
+                    end_sec=win_e,
+                    reason=f"审片批注({t:.2f}s): {note}",
+                )
+                excluded_windows += 1
+                item_rec["applied_effect"] = "excluded_shot_window"
+                item_rec["excluded_window"] = {"filename": src_name, "start_sec": win_s, "end_sec": win_e}
+        if item_rec["applied_effect"] == "logged":
+            task_entry = {
+                "id": item_rec["id"],
+                "time_sec": t,
+                "action": action,
+                "note": note,
+                "sentence_id": item_rec["sentence_id"],
+                "clip_id": item_rec["clip_id"],
+                "status": "pending_adjust" if action != "keep_note" else "acknowledged",
+            }
+            revision_tasks.append(task_entry)
+            item_rec["applied_effect"] = "queued_revision_task"
+        applied_items.append(item_rec)
+
+    if revision_tasks:
+        write_json(pipeline_dir / "03d_annotation_revisions.json", {
+            "count": len(revision_tasks),
+            "tasks": revision_tasks,
+        })
+    receipt = {
+        "total_annotations": len(annotations),
+        "applied_count": len(applied_items),
+        "excluded_windows": excluded_windows,
+        "revision_task_count": len(revision_tasks),
+        "items": applied_items,
+    }
+    write_json(pipeline_dir / "10_annotation_apply_receipt.json", receipt)
+    return receipt
 
 
 def write_delivery_summary(
@@ -362,12 +626,26 @@ def write_delivery_summary(
         hv_note = f"\n- **多版本开头标题预览**：已生成 {hv.get('count', 0)} 版开篇样片（`09_hook_variants.json` / `09_cover_v1..jpg`）"
 
     pend_manual = list(qa_report.get("required_manual_checks") or [])
-    rev_flags = " ".join(f"--reviewed {m}" for m in pend_manual)
-    approve_cmd = (
-        f"python3 scripts/workflow_guard.py approve-final --pipeline-dir \"{pipeline_dir}\" "
-        + (f"{rev_flags} " if rev_flags else "")
-        + "--note \"已核对成片与人工检查项，同意发布\""
+    _manual_cn_map = {
+        "jianying_import": "剪映工程导入抽查",
+        "source_claims": "原始报价或证明材料核对",
+        "code_visual_review": "动态图解画面人眼核查",
+        "compliance_context": "需凭证表述核验确认",
+        "authorization_documents": "外置素材授权原件核对",
+        "bb_ocr_av_loop": "画面字幕居中与同步抽查",
+        "bb_pixel_readability": "字幕不挡脸与清晰度抽查",
+        "bb_meta_leak_ocr": "画面无异常水印抽查",
+        "bb_color_scope": "人物肤色与曝光自然度抽查",
+        "bb_blind_asr_proxy": "整片闭眼盲听复核",
+        "bb_cut_spot_verify": "镜头切换顺畅度抽查",
+    }
+    manual_note = (
+        f"（顺带帮我看一眼：{'、'.join(_manual_cn_map.get(m, m) for m in pend_manual)}）"
+        if pend_manual
+        else ""
     )
+    proj_label = Path(str(ws.get("project_dir") or pipeline_dir.parent)).name
+    raw_label = Path(str(ws.get("raw_dir"))).name if ws.get("raw_dir") else "原始素材文件夹"
     status_label = {
         "APPROVED": "已通过全部检查并人工确认",
         "MACHINE_PASS_PENDING_HUMAN": "自动检查全部通过，等你确认一眼即可发布",
@@ -388,7 +666,7 @@ def write_delivery_summary(
     lines = [
         f"# 成品交付清单 · 账号 `{ws.get('account_slug', 'default')}` · 项目 `{ws.get('project_id', pipeline_dir.parent.name)}`",
         "",
-        f"- **隔离加工目录**：`{ws.get('project_dir', pipeline_dir.parent)}`（你的原素材目录 `{ws.get('raw_dir', '')}` 全程只读未改动）",
+        f"- **隔离加工项目**：`{proj_label}`（你的原始素材目录「`{raw_label}`」全程只读未改动）",
         f"- **出厂自动检查**：通过 `{qa_report.get('pass_count', 0)}/{qa_report.get('total_checks', 0)}` 项 · 状态：{status_label}{hv_note}",
         "",
         "## 一、 最终交付文件（已同步整理到 `out/` 目录）",
@@ -419,10 +697,10 @@ def write_delivery_summary(
         "",
         "## 三、 人工看片确认签字",
         "- 详细配置说明与修改口令见 `decisions_made.md`。",
-        f"  `{approve_cmd}`",
+        f"- 看完确认没问题，直接对我回一句「**确认可以发了**」即可完成最终归档{manual_note}。",
         "",
         "## 四、 发完 48 小时回来复盘",
-        "- 把后台看到的播放量、3 秒留住人数、看完人数和私信/咨询数发给我即可自动入库（或直接传 JSON 快照给 `content_log_review.py`）。",
+        "- 把后台看到的播放量、前 3 秒留住人数、看完人数和私信/咨询数发给我，就能自动记入复盘账本并找出改进点。",
         "",
     ]
     out_md = pipeline_dir / "11_delivery_summary.md"
@@ -526,9 +804,178 @@ def _ensure_reedit_dependencies(
 
 
 def _compact_code_title(raw_t: str, limit: int = 12) -> str:
-    import re
-    s = re.sub(r"[，。！？、；：“”‘’（）().,!?;:\s]+", "", str(raw_t or "")).strip()
-    return (s[:limit] or "核心真相").strip()
+    cleaned = re.sub(r"[“”‘’\"'（）()]+", "", str(raw_t or "")).strip()
+    out = _ka_semantic_trim(cleaned, max_chars=max(2, int(limit)), fallback="核心真相")
+    return re.sub(r"[，。！？、；：,.!?;:\s]+", "", out).strip() or "核心真相"
+
+
+def _extract_html_visible_clauses(html_path: Path, max_items: int = 4) -> List[str]:
+    """从用户传入的 --code-html 文件中提取真实可见标题/短句，用于 exact_copy 核对。"""
+    import html as _html_mod
+    target = (html_path / "index.html") if html_path.is_dir() else html_path
+    if not target.is_file():
+        return []
+    try:
+        raw = target.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return []
+    stripped = re.sub(r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", " ", raw, flags=re.S | re.I)
+    chunks: List[str] = []
+    for pat in (r"<h[1-3][^>]*>(.*?)</h[1-3]>", r"<(?:p|li|div|span)[^>]*>(.*?)</(?:p|li|div|span)>"):
+        for m in re.finditer(pat, stripped, flags=re.S | re.I):
+            txt = _html_mod.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+            txt = re.sub(r"\s+", " ", txt).strip()
+            if txt and len(txt) <= 36:
+                chunks.append(txt)
+    out: List[str] = []
+    seen: set = set()
+    for ch in chunks:
+        cl = extract_scene_clause(ch, max_chars=12, min_chars=3)
+        if not cl or len(cl) < 3 or re.fullmatch(r"[\d\W_]+", cl):
+            continue
+        norm = re.sub(r"\s+", "", cl).casefold()
+        if norm not in seen:
+            seen.add(norm)
+            out.append(cl)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _is_static_master_video(ffmpeg_bin: str, video_path: Path, dur_sec: float) -> bool:
+    """实测 --code-html 捕获主视频是否几乎静止（用于决定是否交替插入语义卡片防零跳变切点）。"""
+    if not ffmpeg_bin or not video_path.is_file() or dur_sec < 1.5:
+        return False
+    try:
+        import numpy as np
+        from PIL import Image
+        sample_ts = [
+            round(min(0.4, dur_sec * 0.12), 2),
+            round(dur_sec * 0.50, 2),
+            round(max(0.6, dur_sec - 0.6), 2),
+        ]
+        arrays: List[Any] = []
+        with tempfile.TemporaryDirectory(prefix="svs_static_chk_") as td:
+            tdp = Path(td)
+            for idx, ts in enumerate(sample_ts):
+                fp = tdp / f"f_{idx}.jpg"
+                proc = subprocess.run([
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{ts:.3f}", "-i", str(video_path),
+                    "-frames:v", "1", "-vf", "scale=180:320", "-q:v", "4", str(fp),
+                ], capture_output=True)
+                if proc.returncode == 0 and fp.is_file() and fp.stat().st_size > 0:
+                    with Image.open(fp) as im:
+                        arrays.append(np.asarray(im.convert("RGB"), dtype=np.float32))
+        if len(arrays) < 2:
+            return False
+        max_mad = max(float(np.mean(np.abs(arrays[i] - arrays[0]))) for i in range(1, len(arrays)))
+        return max_mad < 1.5
+    except Exception:
+        return False
+
+
+def _resolve_ka_cover_copy(
+    anim_title: str,
+    anim_idea: str,
+    spoken_sents: List[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """当用户显式传入 --anim-title 时锁定封面主标题为其本身，副签选用有实质内容的口播短句或核心观点。"""
+    explicit_title = str(anim_title or "").strip()
+    idea_clean = str(anim_idea or "").strip()
+    is_explicit = bool(explicit_title and explicit_title != "知识讲解动画")
+
+    cleaned_sents: List[str] = []
+    for s in (spoken_sents or []):
+        t = re.sub(r"[\[\]]", "", str(s.get("text") or "")).strip()
+        if t:
+            cleaned_sents.append(t)
+
+    if is_explicit:
+        hero_seed = explicit_title
+        sub_cand = ""
+        for t in cleaned_sents:
+            if t == hero_seed or t == idea_clean or len(t) < 7:
+                continue
+            cand = extract_scene_clause(t, max_chars=14, min_chars=5)
+            if cand and cand != hero_seed and cand != idea_clean and len(cand) >= 5:
+                sub_cand = cand
+                break
+        if not sub_cand:
+            for t in cleaned_sents:
+                if t != hero_seed and t != idea_clean and len(t) >= 4:
+                    sub_cand = extract_scene_clause(t, max_chars=14, min_chars=4) or t[:14]
+                    break
+        sub_badge = sub_cand or idea_clean or hero_seed
+        return hero_seed, sub_badge
+
+    first_line = cleaned_sents[0] if cleaned_sents else ""
+    hero_seed = (
+        first_line
+        if (first_line and first_line != explicit_title)
+        else (idea_clean if idea_clean != explicit_title else explicit_title)
+    )
+    return hero_seed, explicit_title or idea_clean
+
+
+def _plan_code_html_slices(
+    eff_style: str,
+    locked_dur: float,
+    sentences: List[Dict[str, Any]],
+    *,
+    has_excluded_shots: bool = False,
+) -> Tuple[float, List[Dict[str, Any]]]:
+    """根据风格剪辑刀法与 00_excluded_shots 冗余，先规划每段 --code-html 切片时长再反推捕获总长。"""
+    style_max_shot = 6.5
+    try:
+        from edit_grammar import load_grammar
+        gram_info = load_grammar(eff_style)
+        p90_val = (gram_info.get("shot") or {}).get("p90")
+        if p90_val is not None and float(p90_val) > 0:
+            style_max_shot = max(5.5, min(12.0, float(p90_val) * 1.3 + 0.6))
+    except Exception:
+        style_max_shot = 6.5
+    if has_excluded_shots:
+        style_max_shot += 2.5
+    min_safe_seg = max(6.0, style_max_shot + 0.8)
+
+    planned: List[Dict[str, Any]] = []
+    if sentences:
+        groups: List[List[Dict[str, Any]]] = []
+        if len(sentences) <= 8:
+            groups = [[dict(s)] for s in sentences]
+        else:
+            step_sz = (len(sentences) + 7) // 8
+            for gi in range(0, len(sentences), step_sz):
+                groups.append([dict(s) for s in sentences[gi:gi + step_sz]])
+        for grp in groups:
+            g_start = max(0.0, float(grp[0].get("start_sec", 0.0)))
+            g_end = max(g_start + 0.5, float(grp[-1].get("end_sec", g_start + 2.5)))
+            seg_len = round(max(min_safe_seg, (g_end - g_start) + 2.2), 3)
+            planned.append({
+                "grp": grp,
+                "t_clip": round(g_start, 3),
+                "g_start": round(g_start, 3),
+                "g_end": round(g_end, 3),
+                "seg_len": seg_len,
+            })
+    else:
+        n_slices = 4
+        slice_span = max(2.5, (locked_dur + 2.0) / float(n_slices))
+        for si in range(n_slices):
+            t0 = round(max(0.0, si * slice_span), 3)
+            seg_len = round(max(min_safe_seg, slice_span + 2.2), 3)
+            planned.append({
+                "grp": [],
+                "t_clip": t0,
+                "g_start": None,
+                "g_end": None,
+                "seg_len": seg_len,
+            })
+
+    max_reach = max((p["t_clip"] + p["seg_len"] for p in planned), default=locked_dur + 2.0)
+    master_dur = round(max(locked_dur + 2.0, max_reach) + 0.05, 2)
+    return master_dur, planned
 
 
 def _render_code_scenes_from_spec(
@@ -580,7 +1027,22 @@ def _render_code_scenes_from_spec(
             raise RuntimeError("需要 ffmpeg 切分 --code-html 渲染结果")
         master_mp4 = scenes_dir / "_master_code.mp4"
         cap_fps = int((spec.get("format") or {}).get("fps", DEFAULT_FPS))
-        master_dur = round(locked_dur + 1.0, 2)
+        excl_p = pipeline_dir / "00_excluded_shots.json"
+        has_excl_shots = False
+        if excl_p.is_file():
+            try:
+                excl_doc = read_json(excl_p)
+                has_excl_shots = bool(
+                    excl_doc.get("excluded") or excl_doc.get("shots") or excl_doc
+                ) if isinstance(excl_doc, dict) else bool(excl_doc)
+            except Exception:
+                has_excl_shots = True
+        master_dur, planned_slices = _plan_code_html_slices(
+            eff_style,
+            locked_dur,
+            sentences,
+            has_excluded_shots=has_excl_shots,
+        )
         frames_tot = max(30, int(round(master_dur * cap_fps)))
         cap_env = dict(os.environ)
         cap_env["FFMPEG_BIN"] = ffmpeg
@@ -592,36 +1054,144 @@ def _render_code_scenes_from_spec(
             "--fps", str(cap_fps),
             "--frames", str(frames_tot),
             "--size", f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}",
+            "--query", f"dur={master_dur:.3f}",
             "--jpeg",
             "--out", str(master_mp4),
         ], capture_output=True, text=True, env=cap_env)
         if res_cap.returncode != 0 or not master_mp4.is_file():
             raise RuntimeError(f"--code-html 确定性捕获失败: {(res_cap.stderr or res_cap.stdout)[:300]}")
 
-        n_slices = max(4, min(8, len(sentences) or 4))
-        slice_span = master_dur / float(n_slices)
-        for si in range(n_slices):
-            t0 = round(max(0.0, si * slice_span), 3)
-            seg_len = max(3.2, slice_span + 0.9)
-            t_clip = min(t0, max(0.0, master_dur - seg_len))
-            fn = f"code_scene_{si+1:02d}.mp4"
-            out_s = scenes_dir / fn
-            run_cmd([
-                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", f"{t_clip:.3f}", "-i", str(master_mp4),
-                "-t", f"{seg_len:.3f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
-                str(out_s),
-            ])
-            s_ref = sentences[min(si, len(sentences) - 1)] if sentences else {}
-            scene_meta[fn] = {
-                "role": "b_roll",
-                "semantic_tags": list(s_ref.get("keywords") or []) + [str(spec.get("title") or "主题")],
-                "scene_group": f"code_html_sec_{si+1:02d}",
-                "sharpness_score": 85.0,
-                "stability_score": 1.0,
-            }
+        # 按 03_audio_events.json 句界起止时间切分 --code-html 画面（若无句界才均分），消灭文不对图与倒带
+        visual_index_entries: Dict[str, Any] = {}
+        spec_title = str(spec.get("title") or "").strip()
+        spec_idea = str(spec.get("one_idea") or "").strip()
+        is_static_html = _is_static_master_video(ffmpeg, master_mp4, master_dur)
+        odd_batch_tasks: List[Tuple[Dict[str, Any], Path]] = []
+        odd_scene_titles: List[str] = []
+        if sentences:
+            for si, sl in enumerate(planned_slices):
+                grp = sl["grp"]
+                g_start = float(sl["g_start"])
+                g_end = float(sl["g_end"])
+                seg_len = float(sl["seg_len"])
+                t_clip = float(sl["t_clip"])
+                fn = f"code_scene_{si+1:02d}.mp4"
+                out_s = scenes_dir / fn
+                grp_texts = [str(x.get("text") or x.get("show") or "").strip() for x in grp if str(x.get("text") or x.get("show") or "").strip()]
+                grp_sids = [str(x.get("id")) for x in grp if x.get("id")]
+                grp_kws: List[str] = []
+                for x in grp:
+                    for kw in (x.get("keywords") or []):
+                        ks = str(kw).strip()
+                        if ks and ks not in grp_kws:
+                            grp_kws.append(ks)
+                joined_txt = "；".join(grp_texts)
+                if len(grp_kws) < 2 and joined_txt:
+                    for tok in re.findall(r"[\u4e00-\u9fff]{2,5}", joined_txt):
+                        if tok not in grp_kws:
+                            grp_kws.append(tok)
+                        if len(grp_kws) >= 6:
+                            break
+                tags_zh = list(dict.fromkeys([*grp_kws, *([spec_title] if spec_title else [])]))
+                desc_zh = f"{joined_txt} {' '.join(tags_zh)}".strip()
+                if is_static_html and len(planned_slices) >= 2 and (si % 2 == 1):
+                    # 静态 --code-html 在奇数分幕交替生成台词对应的动效视觉卡，确保相邻切点真像素跳变
+                    st_alt = extract_scene_clause(grp_texts[0] if grp_texts else (spec_title or "核心要点"), max_chars=12) or "核心要点"
+                    clauses_alt = [c.strip() for c in re.split(r"[，,。！？；;、]+", joined_txt) if c.strip()]
+                    sub_alt = _ka_semantic_trim(clauses_alt[1] if len(clauses_alt) > 1 else joined_txt, 18)
+                    items_alt = [{"label": st_alt, "subtitle": sub_alt}]
+                    if len(clauses_alt) > 1 and grp_kws:
+                        items_alt.append({"label": grp_kws[0], "subtitle": _ka_semantic_trim(joined_txt, 18)})
+                    odd_batch_tasks.append(({
+                        "mode": modes_cycle[si % len(modes_cycle)],
+                        "on_screen_text": st_alt,
+                        "items": items_alt,
+                        "duration_sec": max(3.6, seg_len),
+                        "prefer_dark": True,
+                    }, out_s))
+                    odd_scene_titles.append(st_alt)
+                else:
+                    run_cmd([
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{t_clip:.3f}", "-i", str(master_mp4),
+                        "-t", f"{seg_len:.3f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+                        str(out_s),
+                    ])
+                scene_meta[fn] = {
+                    "role": "b_roll",
+                    "source_is_code_scene": True,
+                    "semantic_tags": tags_zh,
+                    "scene_tags_zh": tags_zh,
+                    "description": desc_zh,
+                    "label_source": "code_scene",
+                    "scene_group": f"code_html_sec_{si+1:02d}",
+                    "aligned_start_sec": round(g_start, 3),
+                    "aligned_end_sec": round(g_end, 3),
+                    "sentence_ids": grp_sids,
+                    "sharpness_score": 85.0,
+                    "stability_score": 1.0,
+                }
+                visual_index_entries[fn] = {
+                    "description": desc_zh,
+                    "scene_tags_zh": tags_zh,
+                    "semantic_tags": tags_zh,
+                    "source_is_code_scene": True,
+                    "label_source": "code_scene",
+                    "aligned_start_sec": round(g_start, 3),
+                    "aligned_end_sec": round(g_end, 3),
+                    "sentence_ids": grp_sids,
+                }
+            if odd_batch_tasks:
+                render_spec_scenes_batch(
+                    odd_batch_tasks,
+                    style_id=eff_style,
+                    track=track,
+                    backend=code_backend,
+                    prefer_dark=True,
+                )
+        else:
+            for si, sl in enumerate(planned_slices):
+                seg_len = float(sl["seg_len"])
+                t_clip = float(sl["t_clip"])
+                fn = f"code_scene_{si+1:02d}.mp4"
+                out_s = scenes_dir / fn
+                run_cmd([
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{t_clip:.3f}", "-i", str(master_mp4),
+                    "-t", f"{seg_len:.3f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+                    str(out_s),
+                ])
+                tags_zh = [t for t in (spec_title, spec_idea) if t] or ["核心拆解"]
+                desc_zh = f"{spec_title} {spec_idea}".strip() or "核心内容展示"
+                scene_meta[fn] = {
+                    "role": "b_roll",
+                    "source_is_code_scene": True,
+                    "semantic_tags": tags_zh,
+                    "scene_tags_zh": tags_zh,
+                    "description": desc_zh,
+                    "label_source": "code_scene",
+                    "scene_group": f"code_html_sec_{si+1:02d}",
+                    "sharpness_score": 85.0,
+                    "stability_score": 1.0,
+                }
+                visual_index_entries[fn] = {
+                    "description": desc_zh,
+                    "scene_tags_zh": tags_zh,
+                    "semantic_tags": tags_zh,
+                    "source_is_code_scene": True,
+                    "label_source": "code_scene",
+                }
         master_mp4.unlink(missing_ok=True)
+        if not has_custom_sections and spec_p.is_file():
+            html_clauses = _extract_html_visible_clauses(code_html_p, max_items=3)
+            merged_html_copy = list(dict.fromkeys([c for c in [*html_clauses, *odd_scene_titles] if c]))
+            if merged_html_copy:
+                spec["exact_copy"] = merged_html_copy[:6]
+                write_json(spec_p, spec)
     else:
+        visual_index_entries = {}
+        spec_title = str(spec.get("title") or "").strip()
+        spec_idea = str(spec.get("one_idea") or "").strip()
         unit_srcs: List[Dict[str, Any]] = []
         if has_custom_sections and sections:
             # 严格保留用户 --code-spec 中自定义的每一幕 items / mode / register / accent_hex / bg_hex / clip_asset
@@ -629,12 +1199,14 @@ def _render_code_scenes_from_spec(
                 s_ref = sentences[min(si, len(sentences) - 1)] if sentences else {}
                 st_txt = _compact_code_title(sec.get("on_screen_text") or sec.get("title") or sec.get("name") or spec.get("title") or "", 12)
                 kws = list(sec.get("keywords") or s_ref.get("keywords") or []) + [st_txt]
+                clean_sub = _ka_semantic_trim(str(sec.get("subtitle") or s_ref.get("text") or spec_idea or ""), 18)
                 unit_srcs.append({
                     "mode": str(sec.get("mode") or modes_cycle[si % len(modes_cycle)]),
                     "on_screen_text": st_txt,
-                    "items": sec.get("items") or [{"label": st_txt, "subtitle": str(sec.get("visual_state") or "程序确定性渲染")[:20]}],
+                    "items": sec.get("items") or [{"label": st_txt, "subtitle": clean_sub}],
                     "duration_sec": max(3.6, float(sec.get("duration_sec", 3.2)) + 1.2),
                     "keywords": kws,
+                    "description": f"{sec.get('on_screen_text') or sec.get('name') or ''} {s_ref.get('text') or ''} {' '.join(str(k) for k in kws)}".strip(),
                     "register": sec.get("register"),
                     "accent_hex": sec.get("accent_hex"),
                     "bg_hex": sec.get("bg_hex"),
@@ -650,34 +1222,103 @@ def _render_code_scenes_from_spec(
                 if s_ref.get("text"):
                     base_u["on_screen_text"] = _compact_code_title(s_ref.get("text"), 10)
                     base_u["keywords"] = list(s_ref.get("keywords") or []) + [base_u["on_screen_text"]]
+                    base_u["description"] = f"{s_ref.get('text')} {' '.join(str(k) for k in base_u['keywords'])}".strip()
                 base_u["bg_shift"] = (idx_extra % 2 == 1)
                 unit_srcs.append(base_u)
         elif len(sentences) >= 4:
-            for si, sent in enumerate(sentences[:8]):
-                sec_ref = sections[min(si * len(sections) // max(1, len(sentences[:8])), len(sections) - 1)] if sections else {}
-                st_txt = _compact_code_title(sent.get("show") or sent.get("text") or sec_ref.get("on_screen_text") or spec.get("title") or "", 10)
-                nums = [int(n) for n in re.findall(r"\b\d{1,3}\b", str(sent.get("text") or ""))][:3]
-                kws = [str(k) for k in (sent.get("keywords") or [])]
+            # 支持 >8 句均匀分组，避免丢弃后半段台词导致 Step 4 语义空窗
+            max_scenes = 8
+            if len(sentences) <= max_scenes:
+                sent_groups = [[s] for s in sentences]
+            else:
+                chunk_n = int(math.ceil(len(sentences) / float(max_scenes)))
+                sent_groups = [sentences[i:i + chunk_n] for i in range(0, len(sentences), chunk_n)]
+            for si, grp in enumerate(sent_groups):
+                sent = grp[0]
+                sec_ref = sections[min(si * len(sections) // max(1, len(sent_groups)), len(sections) - 1)] if sections else {}
+                grp_texts = [str(g.get("text") or "").strip() for g in grp if str(g.get("text") or "").strip()]
+                sent_text = "；".join(grp_texts) if grp_texts else str(sent.get("text") or "").strip()
+                st_txt = extract_scene_clause(
+                    sent.get("show") or sent.get("text") or sec_ref.get("on_screen_text") or spec.get("title") or "",
+                    max_chars=12,
+                ) or _compact_code_title(
+                    sent.get("show") or sent.get("text") or sec_ref.get("on_screen_text") or spec.get("title") or "",
+                    10,
+                )
+                nums = [int(n) for n in re.findall(r"\b\d{1,3}\b", sent_text)][:3]
+                kws: List[str] = []
+                for g in grp:
+                    for kw in (g.get("keywords") or []):
+                        ks = str(kw).strip()
+                        if ks and ks not in kws:
+                            kws.append(ks)
+                if len(kws) < 2 and sent_text:
+                    for tok in re.findall(r"[\u4e00-\u9fff]{2,5}", sent_text):
+                        if tok not in kws:
+                            kws.append(tok)
+                        if len(kws) >= 6:
+                            break
                 mode_pick = str(sec_ref.get("mode") or modes_cycle[si % len(modes_cycle)]) if si < len(sections) else modes_cycle[si % len(modes_cycle)]
-                if mode_pick in ("data_chart", "proportion") and not nums:
-                    nums = [68 - (si % 3) * 12, 32 + (si % 3) * 12]
+
+                # 禁止编造 [68, 32] 与硬编码文案（如“常规误区”/“白昼现切备料”/“夜间炭火出炉”）或把 visual_state 当字幕
+                if mode_pick in ("data_chart", "proportion") and len(nums) < 2:
+                    mode_pick = "chips" if len(kws) >= 2 else "kinetic_text"
+
+                clauses = [c.strip() for c in re.split(r"[，,。！？；;、]+", sent_text) if c.strip()]
                 if mode_pick in ("data_chart", "proportion"):
-                    items_s = [{"label": kws[k] if k < len(kws) else f"核心指标{k+1}", "value": nums[k % len(nums)]} for k in range(max(2, min(3, len(nums))))]
+                    items_s = [{"label": kws[k] if k < len(kws) else _ka_semantic_trim(clauses[k % max(1, len(clauses))] if clauses else st_txt, 8), "value": nums[k % len(nums)]} for k in range(min(3, len(nums)))]
                 elif mode_pick == "versus":
-                    items_s = [{"label": kws[0] if kws else st_txt[:6], "subtitle": "真实实测对比", "positive": True}, {"label": "常规误区", "subtitle": "信息不透明", "positive": False}]
+                    if len(clauses) >= 2:
+                        items_s = [
+                            {"label": _ka_semantic_trim(clauses[0], 10), "subtitle": _ka_semantic_trim(kws[0] if kws else "", 12), "positive": False},
+                            {"label": _ka_semantic_trim(clauses[1], 10), "subtitle": _ka_semantic_trim(kws[1] if len(kws) > 1 else "", 12), "positive": True},
+                        ]
+                    elif len(kws) >= 2:
+                        items_s = [
+                            {"label": kws[0], "subtitle": _ka_semantic_trim(sent_text, 16), "positive": True},
+                            {"label": kws[1], "subtitle": _ka_semantic_trim(spec_idea, 16), "positive": False},
+                        ]
+                    else:
+                        mode_pick = "kinetic_text"
+                        items_s = [{"label": st_txt, "subtitle": _ka_semantic_trim(sent_text, 18)}]
                 elif mode_pick == "day_night":
-                    items_s = [{"label": kws[0] if kws else "白昼现切备料", "subtitle": str(sent.get("text") or "")[:18]}, {"label": kws[1] if len(kws) > 1 else "夜间炭火出炉", "subtitle": "全时段品质如一"}]
+                    if any(w in sent_text for w in ("白天", "白昼", "早上", "晚上", "夜间", "凌晨", "对比")) and len(clauses) >= 2:
+                        items_s = [
+                            {"label": _ka_semantic_trim(clauses[0], 10), "subtitle": ""},
+                            {"label": _ka_semantic_trim(clauses[1], 10), "subtitle": ""},
+                        ]
+                    else:
+                        mode_pick = "chips" if len(kws) >= 2 else "kinetic_text"
+                        items_s = (
+                            [{"label": k, "subtitle": ""} for k in kws[:3]]
+                            if mode_pick == "chips"
+                            else [{"label": st_txt, "subtitle": _ka_semantic_trim(sent_text, 18)}]
+                        )
+                elif mode_pick == "chips":
+                    chip_words = kws[:3] if len(kws) >= 2 else [_ka_semantic_trim(cl, 8) for cl in clauses[:3] if cl]
+                    items_s = [{"label": w, "subtitle": ""} for w in (chip_words or [st_txt])]
                 else:
-                    items_s = [{"label": st_txt, "subtitle": str(sent.get("text") or "")[:18]}, {"label": kws[0] if kws else "关键要点", "subtitle": str(sec_ref.get("visual_state") or "高清数据拆解")[:18]}]
-                sent_d = max(2.0, float(sent.get("end_sec", 0.0)) - float(sent.get("start_sec", 0.0)))
+                    sub_read = _ka_semantic_trim(clauses[1] if len(clauses) > 1 else sent_text, 18)
+                    items_s = [{"label": st_txt, "subtitle": sub_read}]
+                    if len(clauses) > 1 and kws:
+                        items_s.append({"label": kws[0], "subtitle": _ka_semantic_trim(sent_text, 18)})
+
+                al_start = float(grp[0].get("start_sec", 0.0))
+                al_end = float(grp[-1].get("end_sec", al_start))
+                sent_d = max(2.0, al_end - al_start)
+                full_kws = list(dict.fromkeys([*kws, st_txt, *([spec_title] if spec_title else [])]))
                 unit_srcs.append({
                     "mode": mode_pick,
                     "on_screen_text": st_txt,
                     "items": items_s,
-                    "duration_sec": max(3.6, sent_d + 1.4),
-                    "keywords": kws + [st_txt],
+                    "duration_sec": max(5.5, sent_d + 1.8),
+                    "keywords": full_kws,
+                    "description": f"{sent_text} {' '.join(full_kws)}".strip(),
                     "clip_asset": valid_assets[si] if si < len(valid_assets) else None,
                     "bg_shift": si % 2 == 1,
+                    "aligned_start_sec": round(al_start, 3),
+                    "aligned_end_sec": round(al_end, 3),
+                    "sentence_ids": [str(g.get("id")) for g in grp if g.get("id")],
                 })
         else:
             src_secs = list(sections)
@@ -686,13 +1327,17 @@ def _render_code_scenes_from_spec(
                 base_s["mode"] = modes_cycle[len(src_secs) % len(modes_cycle)]
                 src_secs.append(base_s)
             for si, sec in enumerate(src_secs[:8]):
+                s_ref = sentences[min(si, len(sentences) - 1)] if sentences else {}
                 st_txt = _compact_code_title(sec.get("on_screen_text") or sec.get("name") or spec.get("title") or "", 10)
+                sub_clean = _ka_semantic_trim(str(sec.get("subtitle") or s_ref.get("text") or spec_idea or ""), 18)
+                sec_kws = list(dict.fromkeys([*(sec.get("keywords") or []), *(s_ref.get("keywords") or []), st_txt, *([spec_title] if spec_title else [])]))
                 unit_srcs.append({
                     "mode": str(sec.get("mode") or modes_cycle[si % len(modes_cycle)]),
                     "on_screen_text": st_txt,
-                    "items": sec.get("items") or [{"label": st_txt, "subtitle": str(sec.get("visual_state") or "")[:18]}],
+                    "items": sec.get("items") or [{"label": st_txt, "subtitle": sub_clean}],
                     "duration_sec": max(3.6, float(sec.get("duration_sec", 3.2)) + 1.2),
-                    "keywords": [st_txt, str(spec.get("title") or "")],
+                    "keywords": sec_kws,
+                    "description": f"{s_ref.get('text') or ''} {st_txt} {' '.join(sec_kws)}".strip(),
                     "clip_asset": sec.get("clip_asset") or (valid_assets[si] if si < len(valid_assets) else None),
                     "bg_shift": si % 2 == 1,
                 })
@@ -704,38 +1349,103 @@ def _render_code_scenes_from_spec(
             for u in unit_srcs:
                 u["duration_sec"] = round(u["duration_sec"] + add_each, 2)
 
-        pal_base = resolve_style_palette(eff_style, track=track)
+        # 纯代码制片默认锁定深色主题一致性（除非用户显式指定 warm_food/craft_paper 浅色语域），
+        # 避免 style_05/style_12/style_18 等亮底风格强插亮白/米白卡片砸穿暗色叙事。
+        explicit_light_reg = any(
+            str(u.get("register") or "") in ("warm_food", "craft_paper")
+            for u in unit_srcs
+        ) or str((spec.get("register") or "")) in ("warm_food", "craft_paper")
+        code_prefer_dark = not explicit_light_reg
+        pal_base = resolve_style_palette(eff_style, track=track, prefer_dark=code_prefer_dark)
         batch_tasks: List[Tuple[Dict[str, Any], Path]] = []
         for si, u in enumerate(unit_srcs):
             fn = f"code_scene_{si+1:02d}.mp4"
             out_mp4 = scenes_dir / fn
             scene_cfg = dict(u)
+            if code_prefer_dark and not scene_cfg.get("register"):
+                scene_cfg["prefer_dark"] = True
             if u.get("bg_shift") and not scene_cfg.get("bg_hex"):
                 if pal_base.get("is_light"):
                     scene_cfg["bg_hex"] = str(pal_base.get("grid_hex") or "#ECE6DC")
                 else:
                     scene_cfg["bg_hex"] = "#162032" if str(pal_base.get("bg_hex", "")).lower().startswith("#0") else "#1E293B"
             batch_tasks.append((scene_cfg, out_mp4))
+            tags_zh = [str(k).strip() for k in (u.get("keywords") or []) if str(k).strip()]
+            desc_zh = str(u.get("description") or f"{u.get('on_screen_text', '')} {' '.join(tags_zh)}").strip()
             scene_meta[fn] = {
                 "role": "b_roll",
-                "semantic_tags": u.get("keywords") or [str(spec.get("title") or "")],
+                "source_is_code_scene": True,
+                "semantic_tags": tags_zh,
+                "scene_tags_zh": tags_zh,
+                "description": desc_zh,
+                "label_source": "code_scene",
                 "scene_group": f"code_sec_{si+1:02d}",
+                "aligned_start_sec": u.get("aligned_start_sec"),
+                "aligned_end_sec": u.get("aligned_end_sec"),
+                "sentence_ids": list(u.get("sentence_ids") or []),
                 "sharpness_score": 85.0,
                 "stability_score": 1.0,
             }
+            visual_index_entries[fn] = {
+                "description": desc_zh,
+                "scene_tags_zh": tags_zh,
+                "semantic_tags": tags_zh,
+                "source_is_code_scene": True,
+                "label_source": "code_scene",
+                "aligned_start_sec": u.get("aligned_start_sec"),
+                "aligned_end_sec": u.get("aligned_end_sec"),
+                "sentence_ids": list(u.get("sentence_ids") or []),
+            }
 
-        render_spec_scenes_batch(batch_tasks, style_id=eff_style, track=track, backend=code_backend)
+        render_spec_scenes_batch(
+            batch_tasks,
+            style_id=eff_style,
+            track=track,
+            backend=code_backend,
+            prefer_dark=code_prefer_dark,
+        )
 
     write_json(scenes_dir / "scene_meta.json", scene_meta)
-    # 同步生成 00_contact_sheet.jpg，确保三入口交付物一致闭合
+    visual_idx_p = pipeline_dir / "00_visual_index.json"
+    write_json(
+        visual_idx_p,
+        {
+            "clips": [
+                {"filename": fn, **entry, "tags": entry.get("scene_tags_zh") or [], "source": "agent_code_scene"}
+                for fn, entry in visual_index_entries.items()
+            ]
+        },
+    )
+    # 同步生成 00_contact_sheet.jpg + 00_inventory.json（带真实语义描述），确保通过 Step 4 B-roll 语义门禁
     contact_jpg = pipeline_dir / "00_contact_sheet.jpg"
-    if not contact_jpg.is_file():
-        try:
-            inv = inventory_directory(scenes_dir, track, contact_sheet_path=contact_jpg)
-            write_json(pipeline_dir / "00_inventory.json", inv)
-            write_json(pipeline_dir / "00_shot_log.json", build_shot_log_dict(inv))
-        except Exception:
-            pass
+    try:
+        inv = inventory_directory(
+            scenes_dir,
+            track,
+            contact_sheet_path=contact_jpg,
+            visual_index_path=visual_idx_p,
+        )
+        for _clip in inv.get("clips") or []:
+            _fn = Path(str(_clip.get("filename") or _clip.get("source_path") or "")).name
+            _meta = scene_meta.get(_fn) or visual_index_entries.get(_fn) or {}
+            _clip["source_is_code_scene"] = True
+            if _meta.get("description") and not _clip.get("description"):
+                _clip["description"] = _meta["description"]
+            if _meta.get("scene_tags_zh") and not _clip.get("scene_tags_zh"):
+                _clip["scene_tags_zh"] = _meta["scene_tags_zh"]
+            if _meta.get("semantic_tags") and not _clip.get("semantic_tags"):
+                _clip["semantic_tags"] = _meta["semantic_tags"]
+            if _meta.get("aligned_start_sec") is not None and _clip.get("aligned_start_sec") is None:
+                _clip["aligned_start_sec"] = _meta["aligned_start_sec"]
+            if _meta.get("aligned_end_sec") is not None and _clip.get("aligned_end_sec") is None:
+                _clip["aligned_end_sec"] = _meta["aligned_end_sec"]
+            if _meta.get("sentence_ids") and not _clip.get("sentence_ids"):
+                _clip["sentence_ids"] = list(_meta["sentence_ids"])
+            _clip.setdefault("label_source", "code_scene")
+        write_json(pipeline_dir / "00_inventory.json", inv)
+        write_json(pipeline_dir / "00_shot_log.json", build_shot_log_dict(inv))
+    except Exception:
+        pass
     print(f"[code-video] 已批量渲染 {len(scene_meta)} 幕程序场景 ({code_backend}) -> {scenes_dir}")
     return scenes_dir
 
@@ -798,10 +1508,15 @@ def _run_code_video_branch(
                 must_haves=spec.get("must_haves"),
             )
     else:
-        t_seed = _compact_code_title(store_anchor or (seed_items[0].get("show") or seed_items[0].get("text") if seed_items else "重点拆解"), 14)
+        t_seed = extract_scene_clause(store_anchor or (seed_items[0].get("show") or seed_items[0].get("text") if seed_items else "重点拆解"), max_chars=12) or "重点拆解"
         idea_parts = [str(it.get("show") or it.get("text") or "").strip() for it in seed_items[:2] if str(it.get("show") or it.get("text") or "").strip()]
         one_idea = " ".join(idea_parts)[:42] if idea_parts else f"{t_seed}核心原理与实测对比"
-        copy_seed = [t_seed] + [str(it.get("show") or it.get("text") or "")[:24] for it in seed_items if str(it.get("show") or it.get("text") or "").strip()]
+        copy_seed = build_clean_exact_copy(
+            [str(it.get("show") or it.get("text") or "") for it in seed_items if str(it.get("show") or it.get("text") or "").strip()],
+            title=t_seed,
+            max_chars=12,
+            max_items=6,
+        )
         init_code_spec(
             title=t_seed,
             one_idea=one_idea,
@@ -837,44 +1552,62 @@ def _run_code_video_branch(
     # 3. 用真实锁定音长校正并强校验 00_code_spec.json
     ae = read_json(pipeline_dir / "03_audio_events.json")
     locked_dur = max(3.0, float(ae.get("total_duration_sec", ae.get("locked_duration_sec", 12.0))))
+    ae_sents = list(ae.get("sentences") or [])
 
-    sections = spec.get("sections") or []
-    if sections:
-        raw_sum = sum(max(0.5, float(s.get("duration_sec", 1.0))) for s in sections)
-        scale = locked_dur / max(0.5, raw_sum)
-        cur_t = 0.0
-        for si, sec in enumerate(sections):
-            if si == len(sections) - 1:
-                sd = round(max(1.5, locked_dur - cur_t), 3)
-            else:
-                sd = round(max(1.5, float(sec.get("duration_sec", 2.0)) * scale), 3)
-            sec["start_sec"] = round(cur_t, 3)
-            sec["end_sec"] = round(cur_t + sd, 3)
-            sec["duration_sec"] = sd
-            sec["hold_sec"] = sd
-            cur_t += sd
+    if not user_custom_sections and ae_sents:
+        build_code_video_spec(
+            title=str(spec.get("title") or "核心拆解"),
+            one_idea=str(spec.get("one_idea") or "一句话看清核心事实"),
+            out_dir=pipeline_dir,
+            sentences=ae_sents,
+            duration_sec=locked_dur,
+            width=int((spec.get("format") or {}).get("width", CANVAS_WIDTH)),
+            height=int((spec.get("format") or {}).get("height", CANVAS_HEIGHT)),
+            fps=int((spec.get("format") or {}).get("fps", DEFAULT_FPS)),
+            style_id=str(spec.get("style_id") or eff_style),
+            track=str(spec.get("track") or track),
+            facts=spec.get("facts"),
+            asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
+        )
+        spec = read_json(spec_out)
+    else:
+        sections = spec.get("sections") or []
+        if sections:
+            raw_sum = sum(max(0.5, float(s.get("duration_sec", 1.0))) for s in sections)
+            scale = locked_dur / max(0.5, raw_sum)
+            cur_t = 0.0
+            for si, sec in enumerate(sections):
+                if si == len(sections) - 1:
+                    sd = round(max(1.5, locked_dur - cur_t), 3)
+                else:
+                    sd = round(max(1.5, float(sec.get("duration_sec", 2.0)) * scale), 3)
+                sec["start_sec"] = round(cur_t, 3)
+                sec["end_sec"] = round(cur_t + sd, 3)
+                sec["duration_sec"] = sd
+                sec["hold_sec"] = sd
+                cur_t += sd
 
-    spec.setdefault("format", {})
-    spec["format"]["target_duration_sec"] = round(locked_dur, 3)
-    spec["format"]["frame_count"] = int(round(locked_dur * int(spec["format"].get("fps", DEFAULT_FPS))))
-    init_code_spec(
-        title=str(spec.get("title") or "核心拆解"),
-        one_idea=str(spec.get("one_idea") or "一句话看清核心事实"),
-        out_dir=pipeline_dir,
-        duration_sec=locked_dur,
-        width=int(spec["format"].get("width", CANVAS_WIDTH)),
-        height=int(spec["format"].get("height", CANVAS_HEIGHT)),
-        fps=int(spec["format"].get("fps", DEFAULT_FPS)),
-        style_id=str(spec.get("style_id") or eff_style),
-        track=str(spec.get("track") or track),
-        sections=sections,
-        exact_copy=spec.get("exact_copy"),
-        facts=spec.get("facts"),
-        asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
-        risks=spec.get("risks"),
-        must_haves=spec.get("must_haves"),
-    )
-    spec = read_json(spec_out)
+        spec.setdefault("format", {})
+        spec["format"]["target_duration_sec"] = round(locked_dur, 3)
+        spec["format"]["frame_count"] = int(round(locked_dur * int(spec["format"].get("fps", DEFAULT_FPS))))
+        init_code_spec(
+            title=str(spec.get("title") or "核心拆解"),
+            one_idea=str(spec.get("one_idea") or "一句话看清核心事实"),
+            out_dir=pipeline_dir,
+            duration_sec=locked_dur,
+            width=int(spec["format"].get("width", CANVAS_WIDTH)),
+            height=int(spec["format"].get("height", CANVAS_HEIGHT)),
+            fps=int(spec["format"].get("fps", DEFAULT_FPS)),
+            style_id=str(spec.get("style_id") or eff_style),
+            track=str(spec.get("track") or track),
+            sections=sections,
+            exact_copy=spec.get("exact_copy"),
+            facts=spec.get("facts"),
+            asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
+            risks=spec.get("risks"),
+            must_haves=spec.get("must_haves"),
+        )
+        spec = read_json(spec_out)
     if user_extra_fields or user_custom_sections or (code_html_p and code_html_p.exists()):
         for k_ex, v_ex in user_extra_fields.items():
             spec.setdefault(k_ex, v_ex)
@@ -1224,6 +1957,9 @@ def _render_and_verify_only(
     style_id: Optional[str] = None,
     v6_director: bool = False,
     v6_disabled: bool = False,
+    include_jianying_native: bool = False,
+    non_interactive: bool = False,
+    code_redraw_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     if require_lock:
         code, msg, _ = verify_lock(pipeline_dir)
@@ -1234,12 +1970,50 @@ def _render_and_verify_only(
     if hook_variants > 1:
         _generate_hook_variants(pipeline_dir, hook_variants)
     generate_action_strips(final_mp4, pipeline_dir / "04_edl.json", pipeline_dir / "10_action_strips.jpg")
+
+    code_spec_p = pipeline_dir / "00_code_spec.json"
+    code_ev: Optional[Dict[str, Any]] = None
+    if code_spec_p.is_file():
+        code_spec_doc = read_json(code_spec_p)
+        code_ev = verify_code_video_evidence(pipeline_dir, code_spec_doc, final_mp4)
+        if not code_ev.get("sample_checks_passed") and code_redraw_cb is not None:
+            print(
+                f"[code-video] [RETRY] 像素取证未通过（{code_ev.get('failed_checks')}），触发 1 轮重绘闭环..."
+            )
+            try:
+                code_redraw_cb(code_ev)
+                final_mp4 = render_mp4(pipeline_dir, preview=False)
+                generate_action_strips(final_mp4, pipeline_dir / "04_edl.json", pipeline_dir / "10_action_strips.jpg")
+                code_spec_doc = read_json(code_spec_p)
+                code_ev = verify_code_video_evidence(pipeline_dir, code_spec_doc, final_mp4)
+                code_ev["redraw_attempted"] = True
+                write_json(pipeline_dir / "10_code_verify_evidence.json", code_ev)
+            except Exception as _redraw_exc:
+                print(f"[code-video] [WARN] 重绘闭环异常: {_redraw_exc}")
+
     targets, _ = export_selection(export_mode)
     jy_status = (export_jianying_draft(pipeline_dir, simulate_failure=simulate_jy_fail)
                  if "jianying" in targets else {"status": "not_requested"})
     hf_status = (export_hyperframes_draft(pipeline_dir, simulate_failure=simulate_hf_fail, prepared_segments=True)
                  if "hyperframes" in targets else {"status": "not_requested"})
 
+    v6_on = False if v6_disabled else _v6_director_enabled(pipeline_dir, v6_director, style_id)
+    native_status: Optional[Dict[str, Any]] = None
+    if (v6_on or include_jianying_native) and "jianying" in targets and not simulate_jy_fail:
+        try:
+            from export_jianying_native import export_native_draft
+
+            native_status = export_native_draft(pipeline_dir)
+        except Exception as exc:  # noqa: BLE001 - 原生草稿失败不得阻断出片
+            print(f"[pipeline] [WARN] 剪映原生草稿导出失败（{exc}）")
+            native_status = {"status": "failed", "error": str(exc)}
+
+    record_stop_once(
+        pipeline_dir,
+        "stop3_final",
+        "成片渲染与导出完成，进入质检与终验复核",
+        rehearsal=non_interactive,
+    )
     qa_report = inspect_video(
         pipeline_dir,
         video_path=final_mp4,
@@ -1250,11 +2024,12 @@ def _render_and_verify_only(
         export_mode=export_mode,
         sync_window=sync_window,
     )
-    if (pipeline_dir / "00_code_spec.json").is_file():
+    if code_spec_p.is_file():
         generate_verify_template(
             pipeline_dir,
-            spec_path=pipeline_dir / "00_code_spec.json",
+            spec_path=code_spec_p,
             video_path=final_mp4,
+            evidence=code_ev,
         )
     decisions_md = write_decisions_made(pipeline_dir, track)
     write_review_player_html(pipeline_dir)
@@ -1268,18 +2043,10 @@ def _render_and_verify_only(
         "decisions_made_md": str(decisions_md),
         "delivery_summary_md": str(delivery_md),
     }
+    if native_status is not None:
+        result["jianying_native"] = native_status
 
-    # V6：原生剪映草稿与审美审片都在成片之后补跑，失败只记状态，绝不污染主交付。
-    v6_on = False if v6_disabled else _v6_director_enabled(pipeline_dir, v6_director, style_id)
-    if v6_on and "jianying" in targets:
-        try:
-            from export_jianying_native import export_native_draft
-
-            result["jianying_native"] = export_native_draft(pipeline_dir)
-        except Exception as exc:  # noqa: BLE001 - 原生草稿失败不得阻断出片
-            print(f"[pipeline] [WARN] 剪映原生草稿导出失败（{exc}）")
-            result["jianying_native"] = {"status": "failed", "error": str(exc)}
-
+    # V6：审美审片在成片之后补跑，失败只记状态，绝不污染主交付。
     has_edit_docs = (pipeline_dir / "03b_director_plan.json").is_file() or (pipeline_dir / "06_packaging.json").is_file()
     if v6_on and has_edit_docs:
         try:
@@ -1323,10 +2090,14 @@ def run_visual_to_delivery(
     allow_broll_mismatch: bool = False,
     v6_director: bool = False,
     no_v6_director: bool = False,
+    pro_director: bool = False,
     director_plan: Optional[str] = None,
     director_review_pause: bool = False,
     auto_critic_revise: bool = False,
     whitelist_path: Optional[Path] = None,
+    include_jianying_native: bool = False,
+    non_interactive: bool = False,
+    code_redraw_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
     # 口播干净度：锁定人声再转写一遍，看还有多少秒对不上成稿（别人的话/废话）。
@@ -1362,9 +2133,15 @@ def run_visual_to_delivery(
         raise RuntimeError(
             "--director-plan 需要 style_01..style_24 且 03_audio_events.json 已锁定，并且没有加 --no-v6-director"
         )
+    suppress_native_subtitles = v6_ready and (
+        style_id == "style_02"
+        or v6_director
+        or not bool((v6_info or {}).get("native_style_mode"))
+    )
     use_kinetic_stage = v6_ready and (
         style_id == "style_02"
         or v6_director
+        or pro_director
         or not bool((v6_info or {}).get("native_style_mode"))
     )
 
@@ -1396,16 +2173,16 @@ def run_visual_to_delivery(
                 enforce_broll_gate=True,
                 allow_broll_mismatch=allow_broll_mismatch,
             )
-            if use_kinetic_stage and style_id != "style_02":
+            if use_kinetic_stage:
                 step4_kwargs["enable_v6_director"] = True
             run_step4(pipeline_dir, **step4_kwargs)
         _record_cli_style_choices(pipeline_dir, style_id, subtitle_template, lut_name)
-        run_step5(pipeline_dir, track=track, template_id=subtitle_template, enable_v6_director=bool(use_kinetic_stage))
+        run_step5(pipeline_dir, track=track, template_id=subtitle_template, enable_v6_director=bool(suppress_native_subtitles))
         step6_kwargs: Dict[str, Any] = dict(
             style_id=style_id, no_flower_text=no_flower_text,
             keep_manual_texts=keep_existing_edl and keep_edl, no_v6_director=no_v6_director,
         )
-        if use_kinetic_stage and style_id != "style_02":
+        if use_kinetic_stage:
             step6_kwargs["enable_v6_director"] = True
         run_step6(pipeline_dir, **step6_kwargs)
         write_source_review(pipeline_dir)
@@ -1416,7 +2193,13 @@ def run_visual_to_delivery(
             licenses_path=licenses_path,
             out_dir=(ws or {}).get("out_dir"),
         )
-        run_step9(pipeline_dir, track=track, style_id=style_id, agent=agent)
+        run_step9(
+            pipeline_dir,
+            track=track,
+            style_id=style_id,
+            code_cover_4k=(pipeline_dir / "00_code_spec.json").is_file(),
+            agent=agent,
+        )
 
     _rebuild_visuals(keep_edl)
 
@@ -1442,6 +2225,9 @@ def run_visual_to_delivery(
             style_id=style_id,
             v6_director=v6_ready,
             v6_disabled=no_v6_director,
+            include_jianying_native=include_jianying_native,
+            non_interactive=non_interactive,
+            code_redraw_cb=code_redraw_cb,
             # 风格锁已在上方 _enforce_style_lock() 一次性强制执行，这里不再重复传参
         )
 
@@ -1495,6 +2281,703 @@ def _revise_once_with_critic(
     return revised
 
 
+def _maybe_prepare_pro_director_plan(
+    pipeline_dir: Path,
+    *,
+    style_id: Optional[str],
+    pro_director: bool,
+    no_v6_director: bool,
+    director_plan_path: Optional[str],
+) -> Optional[str]:
+    """显式 --pro-director 时以 native_style_mode 自动生成高阶导演总谱（不改变默认分支与非交互单测行为）。"""
+    if director_plan_path or not pro_director or no_v6_director:
+        return director_plan_path
+    ae_p = pipeline_dir / "03_audio_events.json"
+    if not ae_p.is_file():
+        return None
+    import composition_profile
+    import director_plan as dp_mod
+
+    sid = str(style_id or "style_01").strip()
+    if (pipeline_dir / "01_manifest.json").is_file():
+        composition_profile.build_composition_profile(pipeline_dir, overwrite=False)
+    dp_mod.build_director_tasks(pipeline_dir, style_id=sid)
+    audio = read_json(ae_p)
+    profile_p = pipeline_dir / composition_profile.PROFILE_FILENAME
+    profile = read_json(profile_p) if profile_p.is_file() else None
+    inventory = dp_mod._optional_document(pipeline_dir, dp_mod._INVENTORY_FILENAME)
+    visual_index = dp_mod._optional_document(pipeline_dir, "00_visual_index.json")
+    valid_broll = {
+        n
+        for item in dp_mod._broll_pool(inventory, visual_index)
+        for n in (item.get("filename"), dp_mod._media_name(item.get("filename"))) if n
+    } or None
+    generated = dp_mod.generate_deterministic_director_plan(
+        audio, sid, inventory, profile, visual_index, pipeline_dir=pipeline_dir,
+    )
+    checked = dp_mod.validate_director_plan(generated, audio, profile, valid_broll_names=valid_broll)
+    if not checked["ok"]:
+        print(f"[pipeline] [WARN] --pro-director 总谱校验未通过，回退常规剪辑：{'；'.join(checked['errors'])}")
+        return None
+    plan_p = pipeline_dir / dp_mod.PLAN_FILENAME
+    write_json(plan_p, checked["sanitized_plan"])
+    print(f"[pipeline] --pro-director 已生成原生风格高阶总谱 (native_style_mode={checked['sanitized_plan'].get('native_style_mode')}) -> {plan_p}")
+    return str(plan_p)
+
+
+def _write_anim_blind_review_pack(
+    pipeline_dir: Path,
+    out_mp4: Path,
+    *,
+    anim_title: str,
+    anim_idea: str,
+    lines_cfg: Dict[str, Any],
+    audit_res: Dict[str, Any],
+    cov_4k: Dict[str, Any],
+) -> Path:
+    """为 knowledge-animation 生成兼容的一页式《独立盲审取证包》(10_blind_review_pack.md)。"""
+    dur_s = float(audit_res.get("duration_sec") or 0.0)
+    rows = [ln for ln in (lines_cfg.get("lines") or []) if str(ln.get("text") or "").strip()]
+    cov_paths = _extract_cov_4k_image_paths(cov_4k, include_guides=False)
+    cov_list = [f"`{p.name}`" for p in cov_paths]
+
+    lines = [
+        "# 成片出厂盲审取证包（知识讲解动画 · 30 秒一眼验片）",
+        "",
+        "## 1. 取证材料一览",
+        f"- **片名与核心命题**：{anim_title} — {anim_idea}",
+        f"- **最终成片**：`{out_mp4.name}`（总时长 {dur_s:.1f} 秒）",
+        "- **动作/关键帧审片图**：`review_pack/01_contact_2s.png` · `review_pack/02_keyframes.png` · `review_pack/blind_review_guide.md`",
+        f"- **双比例 4K 封面**：{' / '.join(cov_list) if cov_list else '`09_cover_land_4k.png` / `09_cover_port_4k.png`'}",
+        "",
+        "## 2. 逐幕文字与配音对照",
+        "",
+        "| 序号 | 幕次内容 | 类型 |",
+        "| :---: | :--- | :---: |",
+    ]
+    for i, ln in enumerate(rows, start=1):
+        kind = "片名卡" if ln.get("card") else ("金句强调" if ln.get("hook") else "场景讲解")
+        txt = str(ln.get("text") or "").replace("|", "｜")
+        lines.append(f"| {i} | {txt} | {kind} |")
+    lines.extend([
+        "",
+        "## 3. 盲审人眼 5 问（全勾即可直接发布）",
+        "- [ ] **静音盲看前 3 秒**：打开 `review_pack/01_contact_2s.png`，关掉声音能不能 1 秒看懂核心命题？",
+        "- [ ] **字体与对比度**：正文与大字清晰无裁切、无重叠遮挡吗？",
+        "- [ ] **配音与拟音**：播放成片外放试听，拟音切点顺滑、声音大小舒服不刺耳吗？",
+        "- [ ] **封面小图清晰度**：横竖双比例封面主标题在手机小图下依然一眼看清吗？",
+        "- [ ] **合规与商用授权**：所有字体和配乐均来自已核验可商用清单。",
+        "",
+    ])
+    out_p = pipeline_dir / "10_blind_review_pack.md"
+    out_p.write_text("\n".join(lines), encoding="utf-8")
+    return out_p
+
+
+def _prepare_anim_audio_events(
+    anim_audio_path: Path,
+    anim_dir: Path,
+    pipeline_dir: Path,
+    *,
+    title: str,
+    one_idea: str,
+    lines_override: Optional[List[Dict[str, Any]]] = None,
+    dialect: str = "mandarin",
+    store_anchor: Optional[str] = None,
+    whisper_model: Optional[str] = None,
+) -> Tuple[Path, Optional[List[Dict[str, Any]]], Path]:
+    """先音后画：对 --anim-audio 执行重采样、转写/强制对齐与 VAD 边界提取，产出 03_audio_events.json。"""
+    import tempfile
+    from step2_transcribe import (
+        align_script_to_existing_wav,
+        asr_transcribe,
+        extract_auto_keywords,
+        get_wav_duration_sec,
+        load_wav_16k_mono,
+        vad_speech_intervals,
+    )
+
+    work_dir = anim_dir / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    voice_16k = work_dir / "anim_voice_16k.wav"
+    ffmpeg = find_bin("ffmpeg")
+    if anim_audio_path.suffix.lower() == ".wav" and not ffmpeg:
+        shutil.copy2(anim_audio_path, voice_16k)
+    else:
+        if not ffmpeg:
+            raise RuntimeError("处理 --anim-audio 需要 ffmpeg。")
+        run_cmd([
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(anim_audio_path), "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
+            str(voice_16k),
+        ])
+
+    dur_sec = max(1.0, float(get_wav_duration_sec(voice_16k)))
+    y16, sr16 = load_wav_16k_mono(voice_16k)
+    vad_spans = vad_speech_intervals(y16, sr16) if len(y16) > 0 else []
+
+    spoken_lines = [
+        dict(ln) for ln in (lines_override or [])
+        if not ln.get("card") and str(ln.get("text") or "").strip()
+    ]
+    aligned_sents: List[Dict[str, Any]] = []
+
+    if spoken_lines:
+        script_items = [
+            {"id": str(ln.get("id") or f"s{i+1:02d}"), "text": str(ln["text"]).strip()}
+            for i, ln in enumerate(spoken_lines)
+        ]
+        try:
+            raw_align = align_script_to_existing_wav(
+                voice_16k,
+                script_items,
+                source_media=str(anim_audio_path.resolve()),
+                model_name=whisper_model,
+                dialect=dialect,
+                store_anchor=store_anchor,
+            )
+            if isinstance(raw_align, tuple):
+                align_cand = raw_align[0]
+            elif isinstance(raw_align, dict):
+                align_cand = raw_align.get("segments") or raw_align.get("sentences")
+            else:
+                align_cand = raw_align
+            aligned_sents = [dict(s) for s in (align_cand or []) if isinstance(s, dict)]
+        except Exception as exc:
+            print(f"[knowledge-animation] [WARN] 配音强对齐回退时间比例切分: {exc}")
+            aligned_sents = []
+
+        if not aligned_sents:
+            # 结合 VAD 活动区间与字符数权重，按真实人声全长比例映射每句起止时间
+            t_min = float(vad_spans[0][0]) if vad_spans else 0.15
+            t_max = float(vad_spans[-1][1]) if vad_spans else max(t_min + 0.5, dur_sec - 0.15)
+            t_max = max(t_min + 0.5, min(dur_sec, t_max))
+            weights = [max(1, len(re.sub(r"[\[\]\s，。！？；：、]+", "", it["text"]))) for it in script_items]
+            tot_w = max(1, sum(weights))
+            cur = t_min
+            span_tot = t_max - t_min
+            for idx_s, (it, w) in enumerate(zip(script_items, weights)):
+                seg_d = span_tot * (w / float(tot_w))
+                st = round(cur, 3)
+                en = round(t_max if idx_s == len(script_items) - 1 else min(t_max, cur + seg_d), 3)
+                aligned_sents.append({
+                    "id": it["id"],
+                    "text": re.sub(r"[\[\]]", "", it["text"]),
+                    "start_sec": st,
+                    "end_sec": max(st + 0.4, en),
+                    "keywords": extract_auto_keywords(it["text"])[:4],
+                })
+                cur = en
+    else:
+        try:
+            asr_res = asr_transcribe(
+                voice_16k,
+                y16_cached=y16,
+                dialect=dialect,
+                store_anchor=store_anchor,
+                whisper_model=whisper_model,
+            )
+            if isinstance(asr_res, tuple):
+                raw_segs = asr_res[0]
+            elif isinstance(asr_res, dict):
+                raw_segs = asr_res.get("segments") or asr_res.get("sentences")
+            else:
+                raw_segs = asr_res
+            for idx_r, seg in enumerate(raw_segs or [], start=1):
+                if not isinstance(seg, dict):
+                    continue
+                txt = str(seg.get("text") or "").strip()
+                if not txt:
+                    continue
+                aligned_sents.append({
+                    "id": str(seg.get("id") or f"s{idx_r:02d}"),
+                    "text": txt,
+                    "start_sec": round(float(seg.get("start_sec", 0.0)), 3),
+                    "end_sec": round(float(seg.get("end_sec", 0.0)), 3),
+                    "keywords": list(seg.get("keywords") or extract_auto_keywords(txt)[:4]),
+                })
+        except Exception as exc:
+            print(f"[knowledge-animation] [WARN] --anim-audio ASR 不可用，改按语音停顿分段对齐: {exc}")
+
+        if not aligned_sents:
+            # 无本地 Whisper 时按 VAD 停顿分段或默认 3-4 段均匀覆盖完整配音时长
+            spans = list(vad_spans) if vad_spans else []
+            if len(spans) < 2:
+                n_def = 4 if dur_sec >= 8.0 else 3
+                step_d = max(1.2, (dur_sec - 0.3) / float(n_def))
+                spans = [(round(0.15 + i * step_d, 3), round(min(dur_sec - 0.1, 0.15 + (i + 1) * step_d - 0.12), 3)) for i in range(n_def)]
+            seed_texts = [
+                f"{_ka_semantic_trim(title, 12)}核心问题拆解",
+                _ka_semantic_trim(one_idea, 16) or "先看现象与关键对比",
+                "底层机制与核心判断依据",
+                "把握边界条件与落地结论",
+            ]
+            for idx_v, (vs, ve) in enumerate(spans):
+                txt = seed_texts[idx_v % len(seed_texts)]
+                aligned_sents.append({
+                    "id": f"s{idx_v + 1:02d}",
+                    "text": txt,
+                    "start_sec": round(float(vs), 3),
+                    "end_sec": round(max(float(vs) + 0.5, float(ve)), 3),
+                    "keywords": extract_auto_keywords(txt)[:4],
+                })
+
+        lines_override = []
+        n_aligned = len(aligned_sents)
+        for idx_a, s_it in enumerate(aligned_sents):
+            if idx_a == 2:
+                lines_override.append({"id": "title_card", "text": title, "card": True, "hold": min(2.4, max(1.2, dur_sec * 0.12))})
+            is_hook = (idx_a == 0) or (
+                idx_a == 1
+                and float(s_it.get("end_sec", 99.0)) <= 5.0
+                and n_aligned >= 5
+            )
+            lines_override.append({
+                "id": s_it["id"],
+                "text": s_it["text"],
+                "hook": is_hook,
+                "scene": not is_hook,
+            })
+
+    ae_out = pipeline_dir / "03_audio_events.json"
+    write_json(ae_out, {
+        "step": "03_audio_events",
+        "source": str(anim_audio_path.resolve()),
+        "locked_duration_sec": round(dur_sec, 3),
+        "total_duration_sec": round(dur_sec, 3),
+        "sentences": aligned_sents,
+        "vad_speech_intervals": [[round(float(a), 3), round(float(b), 3)] for a, b in vad_spans],
+        "events": [],
+    })
+    return ae_out, lines_override, anim_audio_path
+
+
+def _build_anim_action_strips(video_path: Path, out_jpg: Path) -> Optional[Path]:
+    """为 knowledge-animation 成片生成兼容 10_action_strips.jpg 连拍审片图。"""
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg or not video_path.is_file():
+        return None
+    import tempfile
+    from common import ffprobe_media
+
+    dur = 0.0
+    try:
+        info = ffprobe_media(video_path)
+        dur = float(info.get("format", {}).get("duration") or 0.0)
+    except Exception:
+        dur = 0.0
+    if dur <= 0.2:
+        return None
+
+    times = [round(max(0.05, min(dur - 0.05, dur * r)), 2) for r in (0.04, 0.14, 0.28, 0.48, 0.70, 0.90)]
+    thumbs: List[Image.Image] = []
+    with tempfile.TemporaryDirectory(prefix="svs_anim_strip_") as td:
+        tdp = Path(td)
+        for idx, ts in enumerate(times):
+            fp = tdp / f"f_{idx}.jpg"
+            proc = subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{ts:.3f}", "-i", str(video_path),
+                "-frames:v", "1", "-q:v", "3", str(fp),
+            ], capture_output=True)
+            if proc.returncode == 0 and fp.is_file():
+                with Image.open(fp) as im:
+                    thumbs.append(im.convert("RGB").resize((420, 236), Image.Resampling.LANCZOS))
+    if not thumbs:
+        return None
+    cols = 3
+    rows = (len(thumbs) + cols - 1) // cols
+    canvas = Image.new("RGB", (cols * 420, rows * 236), (11, 15, 23))
+    for i, th in enumerate(thumbs):
+        canvas.paste(th, ((i % cols) * 420, (i // cols) * 236))
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_jpg, quality=90)
+    return out_jpg
+
+
+def _sync_anim_out_deliverables(pipeline_dir: Path, out_dir: Path, cov_4k: Dict[str, Any]) -> None:
+    """补齐 knowledge-animation 交付到 out/：成片、封面、10_action_strips.jpg、review_player.html、QA 与交付报告。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cov_paths = _extract_cov_4k_image_paths(cov_4k, include_guides=False)
+    for cp in cov_paths:
+        target = out_dir / cp.name
+        if not target.exists():
+            shutil.copy2(cp, target)
+    # 兼容生成 09_cover.jpg / 09_cover_3x4.jpg
+    for cp in cov_paths:
+        is_port = "port" in cp.stem.lower() or "3x4" in cp.stem.lower()
+        jpg_name = "09_cover_3x4.jpg" if is_port else "09_cover.jpg"
+        for dst_dir in (pipeline_dir, out_dir):
+            jpg_p = dst_dir / jpg_name
+            if not jpg_p.exists():
+                try:
+                    with Image.open(cp) as cim:
+                        cim.convert("RGB").save(jpg_p, quality=92)
+                except Exception:
+                    pass
+
+    rp_src = pipeline_dir / "review_pack"
+    if rp_src.is_dir():
+        rp_dst = out_dir / "review_pack"
+        shutil.copytree(rp_src, rp_dst, dirs_exist_ok=True)
+
+    for fname in (
+        "output_final.mp4",
+        "10_action_strips.jpg",
+        "review_player.html",
+        "10_qa_report.md",
+        "11_delivery_summary.md",
+        "10_blind_review_pack.md",
+        "09_publish_copy_pack.md",
+        "09_publish_ops.md",
+        "09_cover_land_4k.png",
+        "09_cover_port_4k.png",
+        "09_cover.jpg",
+        "09_cover_3x4.jpg",
+    ):
+        src_f = pipeline_dir / fname
+        dst_f = out_dir / fname
+        if src_f.is_file() and not dst_f.exists():
+            shutil.copy2(src_f, dst_f)
+
+
+def _finalize_knowledge_animation_qa(
+    pipeline_dir: Path,
+    *,
+    out_mp4: Path,
+    anim_dir: Path,
+    ws: Dict[str, Any],
+    track: str,
+    anim_title: str,
+    anim_idea: str,
+    anim_ratio: str,
+    init_res: Dict[str, Any],
+    audit_res: Dict[str, Any],
+    audio_mix: Dict[str, Any],
+    rp_res: Dict[str, Any],
+    cov_4k: Dict[str, Any],
+    copy_pack: Dict[str, Any],
+    comp_rep: Dict[str, Any],
+    lic_rep: Dict[str, Any],
+    lines_cfg: Dict[str, Any],
+    export_mode: str = "mp4",
+) -> Dict[str, Any]:
+    """生成 knowledge-animation 的完整 QA 报告（保留 5 项 anim_* + 黑盒声学/合规/打断上限 + 盲审包 + 交付清单）。"""
+    lufs_v = audio_mix.get("integrated_lufs")
+    tp_v = audio_mix.get("true_peak_dbtp")
+    audio_ok = bool(
+        audio_mix.get("has_audio")
+        and (lufs_v is None or abs(float(lufs_v) - (-14.0)) <= 2.5)
+        and (tp_v is None or float(tp_v) <= TP_MAX_DBTP)
+    )
+    fonts_ok = bool((init_res.get("fonts") or {}).get("injected"))
+    anim_checks: List[Dict[str, Any]] = [
+        {
+            "id": "anim_pixel_audit",
+            "name": "6x6死区/闪帧/暗底亮度指纹",
+            "status": "PASS" if audit_res.get("passed") else "FAIL",
+            "passed": bool(audit_res.get("passed")),
+            "measured": f"死区={len(audit_res.get('dead_zones', []))}, 闪帧={len(audit_res.get('flash_frames', []))}, p99={audit_res.get('luminance_fingerprint', {}).get('p99')}",
+            "threshold": "0死区, 0闪帧, 亮度指纹达标",
+        },
+        {
+            "id": "anim_audio_mux",
+            "name": "BGM+动效拟音/配音混音封装",
+            "status": "PASS" if audio_ok else "FAIL",
+            "passed": audio_ok,
+            "measured": f"LUFS={lufs_v}, TP={tp_v} dBTP, 拟音={audio_mix.get('sfx_cue_count')}个",
+            "threshold": f"含立体声音轨, -14 LUFS 附近且 TP <= {TP_MAX_DBTP:g} dBTP",
+        },
+    ]
+    cov_main_paths = _extract_cov_4k_image_paths(cov_4k, include_guides=False)
+    anim_checks.extend([
+        {
+            "id": "anim_commercial_fonts",
+            "name": "随仓开源商用字体注入",
+            "status": "PASS" if fonts_ok else "FAIL",
+            "passed": fonts_ok,
+            "measured": f"已注入 {len((init_res.get('fonts') or {}).get('injected', []))} 款字体",
+            "threshold": ">=1 款已核验开源商用字体",
+        },
+        {
+            "id": "anim_dual_4k_covers",
+            "name": "横竖双比例4K代码封面",
+            "status": "PASS" if cov_4k.get("ok") else "FAIL",
+            "passed": bool(cov_4k.get("ok")),
+            "measured": f"生成 {len(cov_main_paths)} 张主封面",
+            "threshold": "横版16:9 + 竖版3:4均达标",
+        },
+        {
+            "id": "anim_compliance",
+            "name": "台词与多平台发布文案合规审查",
+            "status": "PASS" if comp_rep.get("passed") else "FAIL",
+            "passed": bool(comp_rep.get("passed")),
+            "measured": f"红线={comp_rep.get('must_sentence_count', 0)}, 提醒={comp_rep.get('warn_hit_count', 0)}",
+            "threshold": "0 条禁止红线",
+        },
+    ])
+
+    # 追加独立黑盒声学裁判
+    try:
+        bb_aud = verify_audio_blackbox(out_mp4, anim_dir / "work", pipeline_dir=pipeline_dir)
+        anim_checks.append({
+            "id": "bb_audio_master",
+            "name": "[黑盒] 声学播控 (LUFS/TP/LRA/相位/零爆音)",
+            "status": bb_aud["status"],
+            "passed": bb_aud["status"] in ("PASS", "WARN"),
+            "measured": (
+                f"LUFS={bb_aud['integrated_lufs']:.2f} | TP={bb_aud['true_peak_dbtp']}dBTP | "
+                f"LRA={bb_aud['lra_lu']}LU | 相位={bb_aud['mono_phase_corr']:.2f} | 爆音={len(bb_aud['splice_clicks'])}处"
+            ),
+            "threshold": f"-14.0±1.5 LUFS, TP <= {TP_MAX_DBTP:g} dBTP, LRA<=11.5, 相位>=0.45, 0爆音",
+        })
+    except Exception as exc:
+        anim_checks.append({
+            "id": "bb_audio_master",
+            "name": "[黑盒] 声学播控 (LUFS/TP/LRA/相位/零爆音)",
+            "status": "FAIL",
+            "passed": False,
+            "measured": f"校验异常: {exc}",
+            "threshold": f"-14.0±1.5 LUFS, TP <= {TP_MAX_DBTP:g} dBTP",
+        })
+
+    # 追加黑盒合规与商业授权核验
+    bb_cl = verify_compliance_and_license_blackbox(pipeline_dir)
+    anim_checks.append({
+        "id": "bb_compliance_and_license",
+        "name": "[黑盒] 广告法合规与商业字体授权清单",
+        "status": bb_cl["status"],
+        "passed": bb_cl["status"] in ("PASS", "WARN"),
+        "measured": f"合规={'通过' if bb_cl['compliance_ok'] else '违规'} | 资产={bb_cl['assets_count']} | 未授权字体={len(bb_cl.get('unverified_fonts', []))}",
+        "threshold": "合规=通过、零未登记资产且所有字体通过商用核验",
+    })
+
+    # 追加最多 3 次打断上限审计
+    stop_aud = audit_stops(pipeline_dir, require_all=False)
+    anim_checks.append({
+        "id": "interrupt_budget",
+        "name": "最多 3 次打断上限审计",
+        "status": "PASS" if stop_aud["passed"] else "FAIL",
+        "passed": bool(stop_aud["passed"]),
+        "measured": f"已用 {stop_aud['count']}/{stop_aud['budget']} 次" + (f" ({', '.join(stop_aud['types'])})" if stop_aud["types"] else ""),
+        "threshold": f"<= {stop_aud['budget']} 次且同停点不重复",
+    })
+
+    # 若用户显式选择 jianying|hyperframes|both，按需导出并核验工程包
+    deliverables: Dict[str, Any] = {}
+    eff_export_mode = export_mode if export_mode in ("jianying", "hyperframes", "both") else "mp4"
+    if eff_export_mode != "mp4":
+        targets, _ = export_selection(eff_export_mode)
+        dur_s = max(1.0, float(audit_res.get("duration_sec") or 8.0))
+        if not (pipeline_dir / "04_edl.json").is_file():
+            tot_f = max(DEFAULT_FPS, int(round(dur_s * DEFAULT_FPS)))
+            write_json(pipeline_dir / "04_edl.json", {
+                "fps": DEFAULT_FPS,
+                "style_id": default_style_id(track),
+                "total_duration_sec": dur_s,
+                "total_frames": tot_f,
+                "clips": [{
+                    "clip_id": "anim_01",
+                    "track_role": "code_broll",
+                    "media_path": str(out_mp4.resolve()),
+                    "source_in_sec": 0.0,
+                    "source_out_sec": dur_s,
+                    "timeline_in_sec": 0.0,
+                    "timeline_out_sec": dur_s,
+                    "timeline_in_frame": 0,
+                    "timeline_out_frame": tot_f,
+                    "duration_sec": dur_s,
+                    "duration_frames": tot_f,
+                    "audio_locked": False,
+                }],
+            })
+        if not (pipeline_dir / "05_subtitles.json").is_file():
+            ae_for_sub = read_json(pipeline_dir / "03_audio_events.json") if (pipeline_dir / "03_audio_events.json").is_file() else {}
+            sub_entries = [
+                {
+                    "id": s.get("id", f"sub_{si+1:02d}"),
+                    "text": re.sub(r"[\[\]]", "", str(s.get("text") or "")).strip(),
+                    "start_sec": float(s.get("start_sec") or 0.0),
+                    "end_sec": float(s.get("end_sec") or 0.0),
+                }
+                for si, s in enumerate(ae_for_sub.get("sentences") or [])
+                if str(s.get("text") or "").strip()
+            ]
+            write_json(pipeline_dir / "05_subtitles.json", {"entries": sub_entries})
+        if not (pipeline_dir / "06_packaging.json").is_file():
+            write_json(pipeline_dir / "06_packaging.json", {"visual_elements": []})
+        if not (pipeline_dir / "08_mix_metrics.json").is_file():
+            mix_stems: Dict[str, str] = {}
+            for _rk, _fn in (("voice", "08_voice_master.wav"), ("bgm", "08_bgm_ducked.wav"), ("sfx", "08_sfx_master.wav")):
+                if (pipeline_dir / _fn).is_file():
+                    mix_stems[_rk] = _fn
+            write_json(pipeline_dir / "08_mix_metrics.json", {
+                "step": "08_mix_audio",
+                "integrated_lufs": audio_mix.get("integrated_lufs"),
+                "true_peak_dbtp": audio_mix.get("true_peak_dbtp"),
+                "ducking_applied": bool(audio_mix.get("ducking_applied")),
+                "stems": mix_stems,
+            })
+        if "jianying" in targets:
+            try:
+                deliverables["jianying"] = export_jianying_draft(pipeline_dir)
+            except Exception as exc:
+                deliverables["jianying"] = {"status": "FAIL", "errors": [str(exc)]}
+        if "hyperframes" in targets:
+            try:
+                deliverables["hyperframes"] = export_hyperframes_draft(pipeline_dir)
+            except Exception as exc:
+                deliverables["hyperframes"] = {"status": "FAIL", "errors": [str(exc)]}
+        exp_bb = verify_exports_blackbox(pipeline_dir, eff_export_mode)
+        deliverables.update(exp_bb.get("targets") or {})
+        anim_checks.append({
+            "id": "bb_export_contracts",
+            "name": "[黑盒] 外部宿主工程契约",
+            "status": exp_bb["status"],
+            "passed": exp_bb["status"] in ("PASS", "SKIPPED_UNAVAILABLE"),
+            "measured": " | ".join(f"{k}={v['status']}" for k, v in (exp_bb.get("targets") or {}).items()),
+            "threshold": "所选导出工程结构完整",
+        })
+
+    def _clean_anim_md_text(raw: Any) -> str:
+        s = _plain_cn_qa_text(raw)
+        s = re.sub(r"(?i)dBTP", "峰值分贝", s)
+        s = re.sub(r"(?i)LUFS", "音量响度标准", s)
+        s = re.sub(r"(?i)\bLRA=", "音量起伏=", s)
+        s = re.sub(r"(?i)\bTP=", "防破音峰值=", s)
+        return s
+
+    def _build_anim_qa_md(cur_checks: List[Dict[str, Any]], cur_all_ok: bool) -> str:
+        voice_mode_raw = str(audio_mix.get("voice_mode") or "").strip()
+        sfx_cnt = int(audio_mix.get("sfx_cue_count") or 0)
+        if not audio_mix.get("has_audio"):
+            mix_mode_cn = "未检测到有效音轨"
+        elif voice_mode_raw == "voice_synced":
+            mix_mode_cn = f"人声配音与背景音乐已同步调匀（含动效提示音 {sfx_cnt} 处）"
+        elif voice_mode_raw == "subtitle_narration":
+            mix_mode_cn = f"字幕旁白节奏与背景音乐已调匀（含动效提示音 {sfx_cnt} 处）"
+        else:
+            mix_mode_cn = f"纯背景音乐与动效提示音已调匀（含动效提示音 {sfx_cnt} 处）"
+
+        loud_parts: List[str] = []
+        if lufs_v is not None:
+            lufs_ok = abs(float(lufs_v) - (-14.0)) <= 2.5
+            loud_parts.append(f"整体音量 {float(lufs_v):.1f}（{'达标' if lufs_ok else '偏离标准'}）")
+        if tp_v is not None:
+            tp_ok = float(tp_v) <= TP_MAX_DBTP
+            loud_parts.append(f"防破音峰值 {float(tp_v):.1f} 分贝（{'安全不破音' if tp_ok else '存在破音风险'}）")
+        loud_suffix = f"；{'，'.join(loud_parts)}" if loud_parts else ""
+
+        _status_cn = {
+            "PASS": "✅ 通过",
+            "WARN": "⚠️ 提醒留意",
+            "FAIL": "❌ 未通过",
+            "SKIPPED_UNAVAILABLE": "⏭️ 环境未装跳过",
+            "NOT_REQUESTED": "➖ 本次未要求",
+        }
+        _anim_plain_names = {
+            "anim_pixel_audit": "动态图解画面无黑屏、无闪烁、无穿帮",
+            "anim_audio_mux": "图解配音、背景音乐与音效混音清晰不爆音",
+            "anim_commercial_fonts": "图解画面所用字体全部可免费商用",
+            "anim_dual_4k_covers": "横竖双版超清封面已生成且文字对齐",
+            "anim_compliance": "图解台词和画面用词符合平台合规要求",
+            "bb_audio_master": "成品声音饱满清晰、无爆音无穿帮",
+            "bb_compliance_and_license": "台词文案合规、素材授权状态已核清",
+            "interrupt_budget": "与你的交互确认控制在 3 次以内、没多打扰",
+            "bb_export_contracts": "可编辑工程包完整不缺素材",
+            "plain_cn_deliverables": "交付文档纯大白话、无开发术语或本机路径泄漏",
+        }
+        md_lines = [
+            f"# 知识讲解动画体检报告（共 {len(cur_checks)} 项）",
+            "",
+            f"- **结论**：{'✅ 全部自动检查通过，请看审片包确认一眼即可发布' if cur_all_ok else '❌ 存在未通过项，请先修复再发'}",
+            f"- **声音混音**：{_clean_anim_md_text(mix_mode_cn + loud_suffix)}",
+            "- **审片包**：`review_pack/01_contact_2s.png` · `review_pack/02_keyframes.png` · `review_pack/blind_review_guide.md` · `10_blind_review_pack.md`",
+            "- **封面与文案**：`09_cover_land_4k.png` · `09_cover_port_4k.png` · `09_publish_copy_pack.md` · `09_publish_ops.md`",
+            "",
+            "| 序号 | 体检项目 | 结果 | 实测情况 |",
+            "| :---: | :--- | :---: | :--- |",
+        ]
+        for idx_c, chk in enumerate(cur_checks, start=1):
+            item_cn = _anim_plain_names.get(chk["id"], _clean_anim_md_text(chk.get("name", "")))
+            st_cn = _status_cn.get(str(chk.get("status") or ""), str(chk.get("status") or ""))
+            meas_cn = _clean_anim_md_text(chk.get("measured", "")).replace("|", "｜")
+            md_lines.append(f"| {idx_c} | {item_cn} | {st_cn} | {meas_cn} |")
+        return "\n".join(md_lines) + "\n"
+
+    def _build_qa_payload(cur_checks: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], bool]:
+        cur_all_ok = all(c["passed"] for c in cur_checks)
+        pass_cnt = sum(1 for c in cur_checks if c["passed"])
+        fail_cnt = len(cur_checks) - pass_cnt
+        skip_cnt = sum(1 for c in cur_checks if c["status"] == "SKIPPED_UNAVAILABLE")
+        deliverables["mp4"] = {"status": "PASS" if cur_all_ok else "FAIL"}
+        payload: Dict[str, Any] = {
+            "step": "10_qa_inspector",
+            "mode": "knowledge-animation",
+            "video_path": str(out_mp4.resolve()),
+            "plan_sha256": compute_plan_digest(pipeline_dir),
+            "output_final_sha256": sha256_file(out_mp4),
+            "all_passed": cur_all_ok,
+            "machine_passed": cur_all_ok,
+            "approval_status": "MACHINE_PASS_PENDING_HUMAN" if cur_all_ok else "REJECTED",
+            "export_mode": eff_export_mode,
+            "required_package_hashes": {},
+            "required_manual_checks": [],
+            "pending_manual_checks": [],
+            "pass_count": pass_cnt,
+            "fail_count": fail_cnt,
+            "skipped_count": skip_cnt,
+            "total_checks": len(cur_checks),
+            "checks": cur_checks,
+            "deliverables": deliverables,
+            "animation_audit": audit_res,
+            "review_pack": rp_res,
+            "dual_4k_covers": cov_4k,
+            "publish_copy_pack": copy_pack.get("preferred_title"),
+            "license_passed": lic_rep.get("passed"),
+        }
+        return payload, cur_all_ok
+
+    _write_anim_blind_review_pack(
+        pipeline_dir,
+        out_mp4,
+        anim_title=anim_title,
+        anim_idea=anim_idea,
+        lines_cfg=lines_cfg,
+        audit_res=audit_res,
+        cov_4k=cov_4k,
+    )
+    qa_payload, all_ok = _build_qa_payload(anim_checks)
+    (pipeline_dir / "10_qa_report.md").write_text(_build_anim_qa_md(anim_checks, all_ok), encoding="utf-8")
+    write_delivery_summary(pipeline_dir, ws or {}, track, qa_payload)
+
+    # 对全套用户交付物执行大白话黑话与路径泄漏门禁（含 10_qa_report.md / 11_delivery_summary.md / 09_publish_* / 10_blind_review_pack.md）
+    deliv_leaks = list(scan_deliverable_leaks(pipeline_dir, include_qa_report_md=True))
+    extra_p = pipeline_dir / "review_pack/blind_review_guide.md"
+    if extra_p.is_file():
+        try:
+            for ln_no, ln_txt in enumerate(extra_p.read_text(encoding="utf-8").splitlines(), start=1):
+                m = DELIVERABLE_META_RE.search(ln_txt)
+                if m:
+                    deliv_leaks.append(f"review_pack/blind_review_guide.md:{ln_no}: 命中 '{m.group(0)}' ({ln_txt.strip()[:28]})")
+        except Exception:
+            pass
+
+    anim_checks.append({
+        "id": "plain_cn_deliverables",
+        "name": "交付文档纯大白话无黑话与路径泄漏",
+        "status": "PASS" if not deliv_leaks else "FAIL",
+        "passed": len(deliv_leaks) == 0,
+        "measured": "0 处英文黑话、样式代号或本机路径泄漏" if not deliv_leaks else f"检出 {len(deliv_leaks)} 处 ({deliv_leaks[0]})",
+        "threshold": "0 处英文黑话/代号/命令/本机路径泄漏",
+    })
+    qa_payload, all_ok = _build_qa_payload(anim_checks)
+    write_json(pipeline_dir / "10_qa_report.json", qa_payload)
+    (pipeline_dir / "10_qa_report.md").write_text(_build_anim_qa_md(anim_checks, all_ok), encoding="utf-8")
+    write_delivery_summary(pipeline_dir, ws or {}, track, qa_payload)
+    return qa_payload
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="short-video-studio 专业端到端流水线编排器 (支持三入口与多账号隔离)")
 
@@ -1518,6 +3001,11 @@ def main() -> None:
     g_entry.add_argument("--raw-dir", help="原始素材目录（严格只读，绝不向此目录写入任何加工文件）")
     g_entry.add_argument("--project-dir", help="可选：自定义加工项目目录（未传时自动落在 --workspace-root 下隔离目录）")
     g_entry.add_argument("--workspace-root", help="专属加工工作区根目录")
+    g_entry.add_argument("--account-name", default="", help="入口 1：建议或已有账号名称")
+    g_entry.add_argument("--industry", default="general", help="入口 1：行业标识（general / catering / auto_repair 等）")
+    g_entry.add_argument("--stage", type=int, choices=[1, 2, 3], default=1, help="入口 1：账号成长阶段（1冷启动/2稳态成长/3成熟复购）")
+    g_entry.add_argument("--offer", default="", help="入口 1：主打产品或服务（客户要买什么）")
+    g_entry.add_argument("--topic", default="", help="入口 1：首轮聚焦话题")
 
     g_audio = parser.add_argument_group("2. 口播文案与音频锁轨")
     g_audio.add_argument("--script-json", help="口播或配音台词 JSON 文件")
@@ -1569,6 +3057,10 @@ def main() -> None:
         "--director-plan", help="可选：外部 Agent 编写的 03b_director_plan.json 路径，校验通过后落盘复用",
     )
     g_visual.add_argument(
+        "--pro-director", action="store_true",
+        help="显式为 style_01/style_11 等非 style_02 风格以 native_style_mode=True 自动生成高阶导演总谱（提升剪辑与花字密度，不破坏原生风格）",
+    )
+    g_visual.add_argument(
         "--director-review-pause", action="store_true",
         help="生成构图画像与导演任务包后停下，留给大模型编写高级总谱，改完重跑续剪",
     )
@@ -1582,6 +3074,10 @@ def main() -> None:
     )
 
     g_adv = parser.add_argument_group("4. 高级门禁、入口3动画与调试开关")
+    g_adv.add_argument(
+        "--non-interactive", action="store_true",
+        help="非交互批跑模式：停点记为演练（rehearsal=True，也可设环境变量 SVS_NON_INTERACTIVE=1），不占用 3 次人工打断上限",
+    )
     g_adv.add_argument("--require-plan-confirm", action="store_true", help="严格门禁：未先确认 00_confirm_plan.md 时暂停并输出确认单")
     g_adv.add_argument("--require-lock", action="store_true", help="正式渲染前强制校验 approval_lock.json 指纹锁")
     g_adv.add_argument(
@@ -1607,7 +3103,8 @@ def main() -> None:
     g_adv.add_argument("--anim-font-mode", choices=["sans", "serif"], default="sans", help="knowledge-animation 模式：字幕与封面字体气质")
     g_adv.add_argument("--anim-blur", type=int, default=1, help="knowledge-animation 模式：运动模糊子帧数 (1=关闭, 8=电影级模糊)")
     g_adv.add_argument("--anim-lines-json", help="knowledge-animation 模式：可选自定义 lines.json（含分句与金句标记）")
-    g_adv.add_argument("--anim-audio", help="knowledge-animation 模式：可选配音 WAV/M4A（自动同步音轨并压低 BGM）")
+    g_adv.add_argument("--anim-audio", help="knowledge-animation 模式：可选配音 WAV/M4A（先音后画对齐时间轴并动态压低 BGM）")
+    g_adv.add_argument("--annotations", help="可选：review_player.html 导出的 annotations.json 批注文件路径（未传时自动探测 pipeline/annotations.json 与 out/annotations.json）")
     g_adv.add_argument("--code-spec", help="入口 3 (code-video)：已有 00_code_spec.json 路径")
     g_adv.add_argument("--code-html", help="入口 3 (code-video)：自定义程序动画 HTML 目录或入口 HTML 文件路径")
     g_adv.add_argument(
@@ -1617,6 +3114,7 @@ def main() -> None:
         help="入口 3 / 代码补镜渲染后端",
     )
     args = parser.parse_args()
+    non_interactive = bool(args.non_interactive or os.environ.get("SVS_NON_INTERACTIVE") == "1")
     if args.mode is None:
         if args.entry == "new":
             args.mode = "plan-only"
@@ -1841,6 +3339,8 @@ def main() -> None:
             style_id=active_style_id,
             v6_director=_v6_style_active(active_style_id, args.v6_director, args.no_v6_director, args.director_plan),
             v6_disabled=args.no_v6_director,
+            include_jianying_native=True,
+            non_interactive=non_interactive,
         )
     elif args.mode == "knowledge-animation":
         anim_dir = project_dir / "animation"
@@ -1851,23 +3351,46 @@ def main() -> None:
         elif script_p and script_p.is_file():
             raw_sc = read_json(script_p)
             sc_items = list(raw_sc.get("sentences") or raw_sc.get("segments") or [] if isinstance(raw_sc, dict) else raw_sc)
+            sc_items_clean = [
+                s_it for s_it in sc_items
+                if not s_it.get("is_filler") and str(s_it.get("show") or s_it.get("text") or "").strip()
+            ]
             lines_override = []
-            for s_i, s_it in enumerate(sc_items):
-                if s_it.get("is_filler"):
-                    continue
+            for s_i, s_it in enumerate(sc_items_clean):
                 s_txt = str(s_it.get("show") or s_it.get("text") or "").strip()
-                if not s_txt:
-                    continue
                 if s_i == 2:
                     lines_override.append({"id": "title_card", "text": args.anim_title, "card": True, "hold": 3.0})
+                if s_it.get("hook") is not None:
+                    is_hook = bool(s_it.get("hook"))
+                else:
+                    is_hook = (s_i == 0) or (
+                        s_i == 1
+                        and float(s_it.get("end_sec", 99.0)) <= 5.0
+                        and len(sc_items_clean) >= 5
+                    )
                 lines_override.append({
                     "id": str(s_it.get("id") or f"l{s_i + 1:02d}"),
                     "text": s_txt,
-                    "hook": bool(s_it.get("hook") or s_i < 2),
-                    "scene": bool(s_it.get("scene") or s_i >= 2),
+                    "hook": is_hook,
+                    "scene": bool(s_it.get("scene")) if s_it.get("scene") is not None else (not is_hook),
                 })
             if not any(x.get("card") for x in lines_override):
                 lines_override.insert(min(2, len(lines_override)), {"id": "title_card", "text": args.anim_title, "card": True, "hold": 3.0})
+
+        anim_audio_events_p: Optional[Path] = None
+        anim_voice_path: Optional[Path] = Path(args.anim_audio) if args.anim_audio else None
+        if anim_voice_path and anim_voice_path.is_file():
+            anim_audio_events_p, lines_override, anim_voice_path = _prepare_anim_audio_events(
+                anim_voice_path,
+                anim_dir,
+                pipeline_dir,
+                title=args.anim_title,
+                one_idea=args.anim_idea,
+                lines_override=lines_override,
+                dialect=args.dialect,
+                store_anchor=args.store_anchor,
+                whisper_model=args.whisper_model,
+            )
 
         init_res = init_animation_project(
             anim_dir,
@@ -1876,6 +3399,7 @@ def main() -> None:
             ratio=args.anim_ratio,
             font_mode=args.anim_font_mode,
             lines_override=lines_override,
+            audio_events_path=anim_audio_events_p,
         )
         br = detect_browser_renderer()
         if not br.get("available"):
@@ -1902,15 +3426,57 @@ def main() -> None:
             "--out", str(silent_mp4.resolve()),
         ], check=True, env=cap_env)
 
-        # 真正合成 BGM + 15 种程序化动效拟音 (+ 可选配音) 并规范化响度封装进 output_final.mp4
+        # 真正合成 BGM + 15 种程序化动效拟音 (+ 可选配音，绝不截断人声并随包络压低 BGM)
         audio_mix = mix_animation_audio(
             video_in=silent_mp4,
             video_out=out_mp4,
             compiled_timing=init_res["compiled_timing"],
             work_dir=anim_dir / "work",
             bgm_path=bgm_p,
-            voice_wav=Path(args.anim_audio) if args.anim_audio else None,
+            voice_wav=anim_voice_path,
         )
+        # 同步分轨与 03/08 元数据到 pipeline_dir，确保 --exports jianying|hyperframes|both 完整出包
+        stem_export_map = (
+            ("voice", audio_mix.get("voice_master_wav"), "08_voice_master.wav"),
+            ("bgm", audio_mix.get("bgm_ducked_wav"), "08_bgm_ducked.wav"),
+            ("sfx", audio_mix.get("sfx_master_wav"), "08_sfx_master.wav"),
+        )
+        exported_stems: Dict[str, str] = {}
+        for _sk, _src_wav, _dst_name in stem_export_map:
+            if _src_wav and Path(_src_wav).is_file():
+                _dst_p = pipeline_dir / _dst_name
+                shutil.copy2(_src_wav, _dst_p)
+                exported_stems[_sk] = _dst_name
+        write_json(pipeline_dir / "08_mix_metrics.json", {
+            "step": "08_mix_audio",
+            "integrated_lufs": audio_mix.get("integrated_lufs"),
+            "true_peak_dbtp": audio_mix.get("true_peak_dbtp"),
+            "ducking_applied": bool(audio_mix.get("ducking_applied")),
+            "voice_duration_sec": audio_mix.get("voice_duration_sec"),
+            "total_duration_sec": audio_mix.get("total_duration_sec"),
+            "stems": exported_stems,
+        })
+        if not (pipeline_dir / "03_audio_events.json").is_file():
+            _ct_raw = init_res.get("compiled_timing")
+            ct_doc = _ct_raw if isinstance(_ct_raw, dict) else (read_json(Path(_ct_raw)) if _ct_raw else {})
+            ct_lines = [l for l in (ct_doc.get("lines") or []) if not l.get("card") and str(l.get("text") or "").strip()]
+            ct_dur = max(1.0, float(audio_mix.get("total_duration_sec") or ct_doc.get("total_sec") or 8.0))
+            write_json(pipeline_dir / "03_audio_events.json", {
+                "step": "03_audio_events",
+                "fps": DEFAULT_FPS,
+                "locked_duration_sec": round(ct_dur, 4),
+                "locked_duration_frames": int(round(ct_dur * DEFAULT_FPS)),
+                "sentences": [
+                    {
+                        "id": str(l.get("id") or f"sent_{si+1:03d}"),
+                        "text": re.sub(r"[\[\]]", "", str(l.get("text") or "")).strip(),
+                        "start_sec": round(float(l.get("start") or 0.0), 4),
+                        "end_sec": round(float(l.get("end") or 0.0), 4),
+                    }
+                    for si, l in enumerate(ct_lines)
+                ],
+                "events": [],
+            })
 
         audit_res = audit_animation_video(out_mp4)
         audit_res["audio_mix"] = audio_mix
@@ -1922,25 +3488,44 @@ def main() -> None:
             timing_js=Path(init_res["timing_js"]),
             storyboard_md=anim_dir / "work" / "storyboard.md",
         )
-        cov_4k = render_dual_4k_code_covers(
-            pipeline_dir,
-            kicker=args.anim_idea[:18],
-            hero_lines=[args.anim_title[:4], args.anim_title[4:8] or "真相拆解"],
-            title=args.anim_title,
-            font_mode=args.anim_font_mode,
-        )
+        _build_anim_action_strips(out_mp4, pipeline_dir / "10_action_strips.jpg")
+        write_review_player_html(pipeline_dir)
+        ann_p = _resolve_annotations_path(getattr(args, "annotations", None), pipeline_dir, ws.get("out_dir"))
+        if ann_p and ann_p.is_file():
+            ann_items = load_review_annotations(ann_p)
+            if ann_items:
+                apply_review_annotations(pipeline_dir, ann_items, allow_edl_exclude=False)
+
         lines_cfg = read_json(Path(init_res["lines_json"]))
         spoken_sents = [{"id": l.get("id", f"l{i+1}"), "text": l["text"]} for i, l in enumerate(lines_cfg.get("lines", [])) if not l.get("card")]
+        hero_seed, sub_badge = _resolve_ka_cover_copy(args.anim_title, args.anim_idea, spoken_sents)
+        hero_cov = _ka_split_hero_lines(_ka_semantic_trim(hero_seed, 18), max_chars=9)
+        cov_4k = render_dual_4k_code_covers(
+            pipeline_dir,
+            kicker=_ka_semantic_trim(args.anim_idea, 16),
+            hero_lines=hero_cov,
+            title=_ka_semantic_trim(sub_badge, 16),
+            font_mode=args.anim_font_mode,
+        )
+        attr_code = _make_attribution_code(pipeline_dir, args.anim_title, active_style_id)
         copy_pack = build_publish_copy_pack(
             pipeline_dir,
             title_seed=args.anim_title,
             hook_text=args.anim_idea,
             sentences=spoken_sents,
-            keywords=[args.anim_title[:6]],
+            keywords=[_ka_semantic_trim(args.anim_title, 8)],
             track=args.track,
             cover_main=args.anim_title,
-            cover_sub=args.anim_idea[:12],
+            cover_sub=_ka_semantic_trim(args.anim_idea, 12),
             has_4k_covers=bool(cov_4k.get("ok")),
+            attribution_code=attr_code,
+        )
+        write_publish_ops_doc(
+            pipeline_dir,
+            attribution_code=attr_code,
+            preferred_title=copy_pack["preferred_title"],
+            style_id=active_style_id,
+            track=args.track,
         )
         # 合规与商业授权核验
         comp_sents = list(spoken_sents)
@@ -1958,63 +3543,50 @@ def main() -> None:
         )
         lic_rep = build_asset_license_manifest(pipeline_dir, out_dir=ws["out_dir"], licenses_path=licenses_path)
 
-        lufs_v = audio_mix.get("integrated_lufs")
-        tp_v = audio_mix.get("true_peak_dbtp")
-        audio_ok = bool(audio_mix.get("has_audio") and (lufs_v is None or abs(float(lufs_v) - (-14.0)) <= 2.5) and (tp_v is None or float(tp_v) <= -0.8))
-        fonts_ok = bool((init_res.get("fonts") or {}).get("injected"))
-        anim_checks = [
-            {"id": "anim_pixel_audit", "name": "6x6死区/闪帧/暗底亮度指纹", "status": "PASS" if audit_res.get("passed") else "FAIL", "passed": bool(audit_res.get("passed")), "measured": f"死区={len(audit_res.get('dead_zones',[]))}, 闪帧={len(audit_res.get('flash_frames',[]))}, p99={audit_res.get('luminance_fingerprint',{}).get('p99')}", "threshold": "0死区, 0闪帧, 亮度指纹达标"},
-            {"id": "anim_audio_mux", "name": "BGM+动效拟音/配音混音封装", "status": "PASS" if audio_ok else "FAIL", "passed": audio_ok, "measured": f"LUFS={lufs_v}, TP={tp_v} dBTP, 拟音={audio_mix.get('sfx_cue_count')}个", "threshold": "含立体声音轨, -14 LUFS 附近不削波"},
-            {"id": "anim_commercial_fonts", "name": "随仓开源商用字体注入", "status": "PASS" if fonts_ok else "FAIL", "passed": fonts_ok, "measured": f"已注入 {len((init_res.get('fonts') or {}).get('injected', []))} 款字体", "threshold": ">=1 款已核验开源商用字体"},
-            {"id": "anim_dual_4k_covers", "name": "横竖双比例4K代码封面", "status": "PASS" if cov_4k.get("ok") else "FAIL", "passed": bool(cov_4k.get("ok")), "measured": f"生成 {len(cov_4k.get('outputs', []))} 张", "threshold": "横版16:9 + 竖版3:4均达标"},
-            {"id": "anim_compliance", "name": "台词与多平台发布文案合规审查", "status": "PASS" if comp_rep.get("passed") else "FAIL", "passed": bool(comp_rep.get("passed")), "measured": f"红线={comp_rep.get('must_sentence_count',0)}, 提醒={comp_rep.get('warn_hit_count',0)}", "threshold": "0 条禁止红线"},
-        ]
-        all_ok = all(c["passed"] for c in anim_checks)
-        pass_cnt = sum(1 for c in anim_checks if c["passed"])
-        fail_cnt = len(anim_checks) - pass_cnt
-        qa_payload = {
-            "step": "10_qa_inspector",
-            "mode": "knowledge-animation",
-            "video_path": str(out_mp4.resolve()),
-            "plan_sha256": compute_plan_digest(pipeline_dir),
-            "output_final_sha256": sha256_file(out_mp4),
-            "all_passed": all_ok,
-            "machine_passed": all_ok,
-            "approval_status": "MACHINE_PASS_PENDING_HUMAN" if all_ok else "REJECTED",
-            "export_mode": "mp4",
-            "required_package_hashes": {},
-            "required_manual_checks": [],
-            "pending_manual_checks": [],
-            "pass_count": pass_cnt,
-            "fail_count": fail_cnt,
-            "skipped_count": 0,
-            "total_checks": len(anim_checks),
-            "checks": anim_checks,
-            "deliverables": {"mp4": {"status": "PASS" if all_ok else "FAIL"}},
-            "animation_audit": audit_res,
-            "review_pack": rp_res,
-            "dual_4k_covers": cov_4k,
-            "publish_copy_pack": copy_pack["preferred_title"],
-            "license_passed": lic_rep.get("passed"),
-        }
-        write_json(pipeline_dir / "10_qa_report.json", qa_payload)
-        (pipeline_dir / "10_qa_report.md").write_text(
-            f"# 知识讲解动画体检报告（共 {len(anim_checks)} 项）\n\n"
-            f"- **结论**：{'✅ 全部自动检查通过，请看审片包确认一眼即可发布' if all_ok else '❌ 存在未通过项，请先修复再发'}\n"
-            f"- **声音混音**：{audio_mix['voice_mode']}（响度 {lufs_v} LUFS，峰值 {tp_v} dBTP，动效拟音 {audio_mix['sfx_cue_count']} 处）\n"
-            f"- **审片包**：`review_pack/01_contact_2s.png` · `review_pack/02_keyframes.png` · `review_pack/blind_review_guide.md`\n"
-            f"- **封面与文案**：`09_cover_land_4k.png` · `09_cover_port_4k.png` · `09_publish_copy_pack.md`\n",
-            encoding="utf-8",
+        # 在 QA（含 audit_stops）之前完成 stop3_final 记账
+        record_stop_once(
+            pipeline_dir,
+            "stop3_final",
+            f"知识讲解动画出片完成({args.anim_ratio}, {audit_res.get('duration_sec')}s)",
+            rehearsal=non_interactive,
         )
+        qa_payload = _finalize_knowledge_animation_qa(
+            pipeline_dir,
+            out_mp4=out_mp4,
+            anim_dir=anim_dir,
+            ws=ws,
+            track=args.track,
+            anim_title=args.anim_title,
+            anim_idea=args.anim_idea,
+            anim_ratio=args.anim_ratio,
+            init_res=init_res,
+            audit_res=audit_res,
+            audio_mix=audio_mix,
+            rp_res=rp_res,
+            cov_4k=cov_4k,
+            copy_pack=copy_pack,
+            comp_rep=comp_rep,
+            lic_rep=lic_rep,
+            lines_cfg=lines_cfg,
+            export_mode=args.exports,
+        )
+        all_ok = bool(qa_payload["all_passed"])
         record_milestone(pipeline_dir, "stop3_final", f"知识讲解动画出片完成({args.anim_ratio}, {audit_res.get('duration_sec')}s)")
         prog_card = render_progress_card(pipeline_dir, user_type="faceless_visual", track=args.track, write_files=True)
         tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
+        _sync_anim_out_deliverables(pipeline_dir, ws["out_dir"], cov_4k)
         print(f"[knowledge-animation] 完成 -> {ws['out_dir'] / 'output_final.mp4'}")
         print("\n" + prog_card["markdown_card"])
         if not all_ok:
             sys.exit(2)
         return
     elif args.mode == "code-video":
+        ann_p = _resolve_annotations_path(getattr(args, "annotations", None), pipeline_dir, ws.get("out_dir"))
+        if ann_p and ann_p.is_file():
+            ann_items = load_review_annotations(ann_p)
+            if ann_items:
+                apply_review_annotations(pipeline_dir, ann_items, allow_edl_exclude=True)
+
         scenes_dir = _run_code_video_branch(
             pipeline_dir=pipeline_dir,
             track=args.track,
@@ -2032,6 +3604,57 @@ def main() -> None:
             whisper_model=args.whisper_model,
         )
         run_step1([scenes_dir], pipeline_dir)
+        eff_director_plan = _maybe_prepare_pro_director_plan(
+            pipeline_dir,
+            style_id=active_style_id,
+            pro_director=args.pro_director,
+            no_v6_director=args.no_v6_director,
+            director_plan_path=args.director_plan,
+        )
+
+        def _code_redraw_on_evidence_fail(ev: Dict[str, Any]) -> None:
+            spec_file = pipeline_dir / "00_code_spec.json"
+            if not spec_file.is_file():
+                return
+            spec_obj = read_json(spec_file)
+            secs = list(spec_obj.get("sections") or [])
+            if secs:
+                secs[0] = dict(secs[0])
+                secs[0]["mode"] = "kinetic_text"
+                if ev.get("unmatched_copy"):
+                    secs[0]["on_screen_text"] = str(ev["unmatched_copy"][0])[:14]
+                    secs[0]["items"] = [
+                        {"label": str(c)[:14], "subtitle": str(spec_obj.get("title") or "")[:14]}
+                        for c in ev["unmatched_copy"][:2]
+                    ]
+                spec_obj["sections"] = secs
+                spec_obj["_user_custom_sections"] = True
+                write_json(spec_file, spec_obj)
+            new_scenes_dir = _render_code_scenes_from_spec(
+                pipeline_dir=pipeline_dir,
+                track=args.track,
+                active_style_id=active_style_id,
+                code_html_p=Path(args.code_html) if args.code_html else None,
+                code_backend=args.code_backend,
+            )
+            run_step1([new_scenes_dir], pipeline_dir)
+            run_step4(
+                pipeline_dir,
+                track=args.track,
+                j_cut_frames=j_cut_frames,
+                prefer_broll_only=True,
+                style_id=active_style_id,
+                account_profile=account_profile,
+                edit_profile=edit_profile,
+                enforce_broll_gate=True,
+                allow_broll_mismatch=args.allow_broll_mismatch,
+            )
+            run_step5(pipeline_dir, track=args.track, template_id=subtitle_template)
+            run_step6(pipeline_dir, style_id=active_style_id, no_flower_text=args.no_flower_text, no_v6_director=args.no_v6_director)
+            run_step7(pipeline_dir, track=args.track, lut_name=lut_name, style_id=active_style_id)
+            run_step8(pipeline_dir, licenses_path=licenses_path, out_dir=(ws or {}).get("out_dir"))
+            run_step9(pipeline_dir, track=args.track, style_id=active_style_id, code_cover_4k=True, agent=args.agent)
+
         res = run_visual_to_delivery(
             pipeline_dir=pipeline_dir,
             track=args.track,
@@ -2062,12 +3685,46 @@ def main() -> None:
             agent=args.agent,
             v6_director=args.v6_director,
             no_v6_director=args.no_v6_director,
-            director_plan=args.director_plan,
+            pro_director=args.pro_director,
+            director_plan=eff_director_plan,
             director_review_pause=args.director_review_pause,
             auto_critic_revise=args.auto_critic_revise,
             whitelist_path=whitelist_path,
+            include_jianying_native=True,
+            non_interactive=non_interactive,
+            code_redraw_cb=_code_redraw_on_evidence_fail,
         )
     elif args.mode == "plan-only":
+        if args.entry == "new" and not args.raw_dir:
+            plan_res = run_entry_new_planning(
+                pipeline_dir,
+                track=args.track,
+                style_id=active_style_id,
+                account_name=args.account_name,
+                industry=args.industry,
+                stage=args.stage,
+                offer=args.offer,
+                topic=args.topic,
+                platform=args.platform or "douyin",
+                raw_intel_path=Path(args.raw_intel) if args.raw_intel else None,
+                script_json_path=script_p,
+            )
+            record_stop_once(
+                pipeline_dir,
+                "stop1_script",
+                "已生成账号定位、4周内容日历、首条口播稿与手机拍摄任务卡（待确认）",
+                rehearsal=non_interactive,
+            )
+            record_milestone(pipeline_dir, "stop1_script", "已产出入口1策划包与开拍前确认单（待用户确认）")
+            prog_card = render_progress_card(
+                pipeline_dir,
+                user_type="store_from_zero" if args.track == "store" else "creator_talking",
+                track=args.track,
+                write_files=True,
+            )
+            print(f"[entry:new] 已生成账号定位、4周日历、首条口播纯享稿与拍摄任务卡 -> {plan_res['confirm_plan_md']}")
+            print("\n" + prog_card["markdown_card"])
+            return
         eff_raw = _ensure_effective_raw_dir()
         _run_inventory_if_needed(eff_raw)
         # 配置：没画面判定时自己把「抽密帧 + 判定拼版图」准备好（不调模型，纯备料）。
@@ -2101,6 +3758,12 @@ def main() -> None:
             eta_summary=estimate_task_eta("full_edit", duration_sec=35.0, clip_count=max(1, len(mf_data.get("items") or []))),
             media_gaps=gaps,
         )
+        record_stop_once(
+            pipeline_dir,
+            "stop1_script",
+            "已产出开剪前文案与剪辑方案确认单（待用户确认）",
+            rehearsal=non_interactive,
+        )
         record_milestone(pipeline_dir, "stop1_script", "已产出开剪前文案与剪辑方案确认单（待用户确认）")
         prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
         print(f"[plan-only] 已生成开剪前确认单（尚未执行正式剪辑）-> {plan_doc}")
@@ -2113,6 +3776,13 @@ def main() -> None:
         patches_list = raw_patches if isinstance(raw_patches, list) else list(raw_patches.get("patches") or [])
         patch_locked_audio_sentences(pipeline_dir, patches_list, track=args.track)
         _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path)
+        eff_director_plan = _maybe_prepare_pro_director_plan(
+            pipeline_dir,
+            style_id=active_style_id,
+            pro_director=args.pro_director,
+            no_v6_director=args.no_v6_director,
+            director_plan_path=args.director_plan,
+        )
         res = run_visual_to_delivery(
             pipeline_dir=pipeline_dir,
             track=args.track,
@@ -2143,15 +3813,20 @@ def main() -> None:
             agent=args.agent,
             v6_director=args.v6_director,
             no_v6_director=args.no_v6_director,
-            director_plan=args.director_plan,
+            pro_director=args.pro_director,
+            director_plan=eff_director_plan,
             director_review_pause=args.director_review_pause,
             auto_critic_revise=args.auto_critic_revise,
             whitelist_path=whitelist_path,
+            include_jianying_native=True,
+            non_interactive=non_interactive,
         )
     else:
         if args.mode in ("full", "lock-preview"):
             eff_raw = _ensure_effective_raw_dir()
             _run_inventory_if_needed(eff_raw)
+            if not args.no_vision_package:
+                _ensure_vision_package(eff_raw, pipeline_dir)
             run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"))
             run_step2(
                 pipeline_dir,
@@ -2166,6 +3841,8 @@ def main() -> None:
                 multi_speaker=args.multi_speaker,
                 glossary_dirs=[eff_raw, project_dir],
             )
+            if not args.no_polish:
+                _ensure_polish_package(pipeline_dir)
             record_milestone(pipeline_dir, "stop1_script", "Step 2 脚本转写与合规门禁完成")
             if args.require_plan_confirm and not is_plan_confirmed(pipeline_dir):
                 tr_data = read_json(pipeline_dir / "02_transcript.json") if (pipeline_dir / "02_transcript.json").is_file() else {}
@@ -2179,6 +3856,12 @@ def main() -> None:
                     style_id=active_style_id,
                     eta_summary=estimate_task_eta("full_edit", duration_sec=35.0, clip_count=max(1, len(mf_data.get("items") or []))),
                     media_gaps=gaps,
+                )
+                record_stop_once(
+                    pipeline_dir,
+                    "stop1_script",
+                    "严格方案确认门禁生效，待用户确认文案与方案",
+                    rehearsal=non_interactive,
                 )
                 prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
                 print(f"[GATE] 严格方案确认门禁已生效：请先审阅 {plan_doc} 并执行 workflow_guard.py confirm-plan 后再正式开剪。")
@@ -2228,6 +3911,18 @@ def main() -> None:
             _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path)
             print("[pipeline] 只改画面模式：Step 1–3 已锁定音轨保持原封不动，仅按音轨事件重排画面。")
 
+        eff_director_plan = _maybe_prepare_pro_director_plan(
+            pipeline_dir,
+            style_id=active_style_id,
+            pro_director=args.pro_director,
+            no_v6_director=args.no_v6_director,
+            director_plan_path=args.director_plan,
+        )
+        ann_p = _resolve_annotations_path(getattr(args, "annotations", None), pipeline_dir, ws.get("out_dir"))
+        if ann_p and ann_p.is_file() and args.mode != "lock-preview":
+            ann_items = load_review_annotations(ann_p)
+            if ann_items:
+                apply_review_annotations(pipeline_dir, ann_items, allow_edl_exclude=True)
         res = run_visual_to_delivery(
             pipeline_dir=pipeline_dir,
             track=args.track,
@@ -2258,11 +3953,26 @@ def main() -> None:
             agent=args.agent,
             v6_director=args.v6_director,
             no_v6_director=args.no_v6_director,
-            director_plan=args.director_plan,
+            pro_director=args.pro_director,
+            director_plan=eff_director_plan,
             director_review_pause=args.director_review_pause,
             auto_critic_revise=args.auto_critic_revise,
             whitelist_path=whitelist_path,
+            include_jianying_native=True,
+            non_interactive=non_interactive,
         )
+
+    if res.get("paused_for_director"):
+        record_stop_once(
+            pipeline_dir,
+            "stop2_blind_audio",
+            "导演审稿暂停：构图画像与任务包已生成，待编写或确认导演总谱",
+            rehearsal=non_interactive,
+        )
+        prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
+        print(f"[pipeline] 已在导演审稿点暂停 -> {res.get('tasks_path')}")
+        print("\n" + prog_card["markdown_card"])
+        return
 
     if lock_files:
         locked_after = [sha256_file(path) for path in lock_files]
@@ -2273,15 +3983,42 @@ def main() -> None:
             "tracks": [{"path": str(path), "before_sha256": digest, "after_sha256": digest}
                        for path, digest in zip(lock_files, locked_after)],
         })
-    if args.mode != "lock-preview" and not res["qa_report"]["all_passed"]:
+
+    if args.mode == "lock-preview":
+        record_stop_once(
+            pipeline_dir,
+            "stop2_blind_audio",
+            "已产出锁定音轨与低清粗剪预览（待确认）",
+            rehearsal=non_interactive,
+        )
+        prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
+        print("\n[OK] 粗剪预览执行完毕。")
+        print("\n" + prog_card["markdown_card"])
+        return
+
+    # 与 v6_on 解耦：全部风格在实拍/代码成片收尾均补跑原生可编辑剪映草稿（异常仅 warn 不阻断）
+    exp_targets, _ = export_selection(args.exports)
+    if "jianying" in exp_targets and "jianying_native" not in res and not args.simulate_jy_fail:
+        try:
+            from export_jianying_native import export_native_draft
+            res["jianying_native"] = export_native_draft(pipeline_dir)
+        except Exception as exc:  # noqa: BLE001 - 原生草稿失败不得阻断出片
+            print(f"[pipeline] [WARN] 剪映原生草稿导出失败（{exc}）")
+            res["jianying_native"] = {"status": "failed", "error": str(exc)}
+
+    if not res["qa_report"]["all_passed"]:
         print(f"[ERROR] 必检失败：{res['qa_report']['blocking_checks']}，详见 10_qa_report.md")
         sys.exit(2)
 
-    if args.mode != "lock-preview":
-        record_milestone(pipeline_dir, "stop3_final", res["qa_report"]["approval_status"])
+    record_stop_once(
+        pipeline_dir,
+        "stop3_final",
+        f"成片与质检完成({res['qa_report']['approval_status']})",
+        rehearsal=non_interactive,
+    )
+    record_milestone(pipeline_dir, "stop3_final", res["qa_report"]["approval_status"])
     prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
-    if args.mode != "lock-preview":
-        tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
+    tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
 
     print("\n[OK] 流水线执行完毕。")
     print("\n" + prog_card["markdown_card"])

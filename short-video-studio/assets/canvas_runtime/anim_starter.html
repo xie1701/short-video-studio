@@ -5,7 +5,7 @@
   <title>内容驱动知识讲解动画舞台</title>
   <style>
     /* @fonts */
-    html, body { margin: 0; padding: 0; background: #05070d; overflow: hidden; }
+    html, body { margin: 0; padding: 0; background: #161E32; overflow: hidden; }
   </style>
 </head>
 <body>
@@ -27,7 +27,7 @@
         question: "把抽象原理变成一眼看懂的画面",
         font_mode: "sans",
         total_sec: 12,
-        palette: { bg: "#05070d", ink: "#f1f5f9", sub: "#94a3b8", accent: "#5ce1e6", accent2: "#f59e0b", alert: "#fb7185" },
+        palette: { bg: "#161E32", ink: "#f1f5f9", sub: "#94a3b8", accent: "#5ce1e6", accent2: "#f59e0b", alert: "#fb7185" },
         lines: [],
         content_scenes: [],
       };
@@ -38,20 +38,20 @@
         height: H,
         stage,
         seed: 31,
-        bloom: 0.72,
-        vignette: 0.48,
-        grain: 0.12,
+        bloom: 0.35,
+        vignette: 0.36,
+        grain: 0.10,
         palette: TDATA.palette,
       });
 
       const lines = TDATA.lines || [];
       const totalDur = Math.max(4, Number(TDATA.total_sec || 12));
       K.setCaptions(lines, TDATA.font_mode || "sans");
-      // 柔和信息图表暗底背景（禁用星空噪点干扰，用细网格+微尘呈现专业质感）
+      // 柔和信息图表深靛蓝背景（禁用星空噪点干扰，用细网格+柔光+微尘呈现专业质感）
       K.setAtmosphereKeys([
-        [0, { haze: 0.22, warm: 0.08, stars: 0.0, dust: 0.24, bokeh: 0.10, grid: 0.26 }],
-        [totalDur * 0.5, { haze: 0.28, warm: 0.14, stars: 0.0, dust: 0.30, bokeh: 0.14, grid: 0.32 }],
-        [totalDur, { haze: 0.22, warm: 0.12, stars: 0.0, dust: 0.22, bokeh: 0.10, grid: 0.24 }],
+        [0, { haze: 0.16, warm: 0.06, stars: 0.0, dust: 0.22, bokeh: 0.10, grid: 0.24 }],
+        [totalDur * 0.5, { haze: 0.20, warm: 0.09, stars: 0.0, dust: 0.26, bokeh: 0.12, grid: 0.30 }],
+        [totalDur, { haze: 0.16, warm: 0.07, stars: 0.0, dust: 0.22, bokeh: 0.10, grid: 0.24 }],
       ]);
 
       const contentScenes = (window.SVS_SCENES && window.SVS_SCENES.length)
@@ -108,6 +108,82 @@
         c.restore();
       }
 
+      function drawGlassCard(c, x, y, w, h, r, borderCol, highlightMode, t) {
+        c.save();
+        roundRectPath(c, x, y, w, h, r);
+        const bgGrad = c.createLinearGradient(x, y, x, y + h);
+        if (highlightMode) {
+          bgGrad.addColorStop(0, "rgba(30, 34, 54, 0.88)");
+          bgGrad.addColorStop(1, "rgba(18, 24, 42, 0.90)");
+        } else {
+          bgGrad.addColorStop(0, "rgba(20, 29, 50, 0.86)");
+          bgGrad.addColorStop(1, "rgba(15, 22, 40, 0.90)");
+        }
+        c.fillStyle = bgGrad;
+        c.fill();
+        c.strokeStyle = borderCol;
+        c.lineWidth = highlightMode ? 2.8 : 2.0;
+        c.stroke();
+
+        // 顶部磨砂高光内边线 + 平滑扫光高光带
+        c.save();
+        c.clip();
+        const shimmerU = 0.5 - 0.5 * Math.cos(t * 1.15);
+        const sx = x - w * 0.25 + shimmerU * (w * 1.15);
+        const sheen = c.createLinearGradient(sx, y, sx + w * 0.35, y + h * 0.45);
+        sheen.addColorStop(0, "rgba(255, 255, 255, 0)");
+        sheen.addColorStop(0.5, "rgba(255, 255, 255, 0.065)");
+        sheen.addColorStop(1, "rgba(255, 255, 255, 0)");
+        c.fillStyle = sheen;
+        c.fillRect(x, y, w, h);
+
+        c.strokeStyle = "rgba(255, 255, 255, 0.16)";
+        c.lineWidth = 1.5;
+        c.beginPath();
+        c.moveTo(x + r, y + 1.5);
+        c.lineTo(x + w - r, y + 1.5);
+        c.stroke();
+        c.restore();
+        c.restore();
+      }
+
+      function drawBackdropLayer(t) {
+        const bg = K.bgCtx;
+        bg.save();
+        bg.globalCompositeOperation = "destination-over";
+        // 深靛蓝/深石板渐变底板（确保全屏背景亮度稳在 23–25 区间，绝不触发近黑门禁且不拉高均亮）
+        const gx = W * (0.35 + 0.12 * Math.sin(t * 0.45));
+        const gy = H * (0.32 + 0.10 * Math.cos(t * 0.38));
+        const baseGrad = bg.createLinearGradient(0, 0, W, H);
+        baseGrad.addColorStop(0, "#0F1523");
+        baseGrad.addColorStop(0.52, "#121A2C");
+        baseGrad.addColorStop(1, "#141D31");
+        bg.fillStyle = baseGrad;
+        bg.fillRect(0, 0, W, H);
+
+        // 柔光环境呼吸光斑（连续微动，兼顾层次感与 6x6 活跃度）
+        const r1 = Math.max(W, H) * 0.52;
+        const glow1 = bg.createRadialGradient(gx, gy, 0, gx, gy, r1);
+        const a1 = 0.07 + 0.025 * Math.sin(t * 1.4);
+        glow1.addColorStop(0, K.rgba(K.P.accent, a1));
+        glow1.addColorStop(0.5, K.rgba("#293B63", a1 * 0.65));
+        glow1.addColorStop(1, "rgba(22, 30, 50, 0)");
+        bg.fillStyle = glow1;
+        bg.fillRect(0, 0, W, H);
+
+        const gx2 = W * (0.68 - 0.12 * Math.cos(t * 0.52));
+        const gy2 = H * (0.62 - 0.10 * Math.sin(t * 0.44));
+        const r2 = Math.max(W, H) * 0.44;
+        const glow2 = bg.createRadialGradient(gx2, gy2, 0, gx2, gy2, r2);
+        const a2 = 0.05 + 0.02 * Math.cos(t * 1.25);
+        glow2.addColorStop(0, K.rgba(K.P.accent2, a2));
+        glow2.addColorStop(0.55, K.rgba("#283558", a2 * 0.5));
+        glow2.addColorStop(1, "rgba(22, 30, 50, 0)");
+        bg.fillStyle = glow2;
+        bg.fillRect(0, 0, W, H);
+        bg.restore();
+      }
+
       // --- 1. 巨型核心数字卡 (big_stat) ---
       function drawBigStat(c, sc, p, t) {
         const d = sc.data || {};
@@ -117,39 +193,50 @@
         const shown = hasNum
           ? `${(d.prefix || "")}${Math.round(numVal * S.ease.outCubic(Math.min(1, p * 1.6)))}${d.unit}`
           : valText;
+        const floatY = Math.sin(t * 1.65) * 9;
+        const floatX = Math.cos(t * 1.15) * 5;
         const cardW = BOX_W * 0.86;
         const cardH = BOX_H * 0.72;
-        const x0 = SAFE_CX - cardW / 2;
-        const y0 = SAFE_CY - cardH / 2;
+        const x0 = SAFE_CX + floatX - cardW / 2;
+        const y0 = SAFE_CY + floatY - cardH / 2;
 
         c.save();
-        roundRectPath(c, x0, y0, cardW, cardH, 28);
-        c.fillStyle = "rgba(15, 23, 42, 0.72)";
+        drawGlassCard(c, x0, y0, cardW, cardH, 28, K.rgba(K.P.accent, 0.52), false, t);
+
+        // 顶部往返扫描高亮条（平滑余弦往返，无瞬跳）
+        const scanU = 0.5 - 0.5 * Math.cos(t * 1.4);
+        const scanW = Math.max(96, cardW * 0.16);
+        const scanX = x0 + 28 + scanU * Math.max(20, cardW - 56 - scanW);
+        c.fillStyle = K.rgba(K.P.accent2, 0.90);
+        roundRectPath(c, scanX, y0 - 2.5, scanW, 5, 3);
         c.fill();
-        c.strokeStyle = K.rgba(K.P.accent, 0.48);
-        c.lineWidth = 2.4;
+
+        // 背景细环刻度微旋转
+        c.save();
+        c.translate(SAFE_CX + floatX, SAFE_CY + floatY + 6);
+        c.rotate(t * 0.28);
+        c.strokeStyle = K.rgba(K.P.accent, 0.16);
+        c.lineWidth = 2;
+        c.setLineDash([12, 14]);
+        c.beginPath();
+        c.arc(0, 0, Math.min(cardW, cardH) * 0.36, 0, S.TAU);
         c.stroke();
+        c.restore();
 
-        // 顶部流动扫描高亮线（持续微动防死区）
-        const scanX = x0 + 30 + ((t * 140) % Math.max(40, cardW - 140));
-        c.fillStyle = K.rgba(K.P.accent2, 0.85);
-        roundRectPath(c, scanX, y0 - 2, 84, 5, 3);
-        c.fill();
-
-        drawKickerPill(c, d.kicker || sc.kicker || "核心数据", SAFE_CX, y0 + 52, K.P.accent);
+        drawKickerPill(c, d.kicker || sc.kicker || "核心数据", SAFE_CX + floatX, y0 + 52, K.P.accent);
 
         const bigPx = fitFont(c, shown, cardW * 0.82, Math.round(Math.min(W, H) * 0.15), 900, K.fontSans, 56);
         c.textAlign = "center";
         c.textBaseline = "middle";
-        c.shadowColor = K.rgba(K.P.accent2, 0.55);
-        c.shadowBlur = 28;
+        c.shadowColor = K.rgba(K.P.accent2, 0.45 + 0.15 * Math.sin(t * 2.2));
+        c.shadowBlur = 24 + 8 * Math.sin(t * 2.2);
         c.fillStyle = K.P.accent2;
-        c.fillText(shown, SAFE_CX, SAFE_CY + 6);
+        c.fillText(shown, SAFE_CX + floatX, SAFE_CY + floatY + 6);
         c.shadowBlur = 0;
 
         fitFont(c, d.caption || sc.title || "", cardW * 0.84, Math.round(Math.min(W, H) * 0.036), 600, K.fontSans, 22);
-        c.fillStyle = K.rgba(K.P.ink, 0.90);
-        c.fillText(d.caption || sc.title || "", SAFE_CX, y0 + cardH - 58);
+        c.fillStyle = K.rgba(K.P.ink, 0.92);
+        c.fillText(d.caption || sc.title || "", SAFE_CX + floatX, y0 + cardH - 58);
         c.restore();
       }
 
@@ -161,19 +248,21 @@
           { label: "锚点选项", value: 18, display: "18", highlight: true },
         ];
         const maxV = Math.max(...bars.map((b) => Math.max(1, Number(b.value || 1))));
+        const floatY = Math.sin(t * 1.5) * 8;
         const chartW = BOX_W * 0.88;
         const chartH = BOX_H * 0.78;
         const x0 = SAFE_CX - chartW / 2;
-        const y0 = SAFE_CY - chartH / 2;
+        const y0 = SAFE_CY + floatY - chartH / 2;
         const baseY = y0 + chartH - 72;
         const topY = y0 + 96;
         const usableH = Math.max(120, baseY - topY);
 
         c.save();
+        drawGlassCard(c, x0 - 24, y0 - 14, chartW + 48, chartH + 28, 26, K.rgba(K.P.accent, 0.34), false, t);
         drawKickerPill(c, d.kicker || sc.title || "直观对比", SAFE_CX, y0 + 26, K.P.accent);
 
         // 水平参考虚线
-        c.strokeStyle = "rgba(148, 163, 184, 0.20)";
+        c.strokeStyle = "rgba(148, 163, 184, 0.24)";
         c.lineWidth = 1.4;
         for (let k = 0; k <= 3; k++) {
           const gy = baseY - (usableH * k) / 3;
@@ -189,7 +278,7 @@
         bars.forEach((b, i) => {
           const prog = S.ease.outBack(S.prog(p, i * 0.12, 0.45 + i * 0.14));
           const ratio = Math.max(0.14, Number(b.value || 1) / maxV);
-          const pulse = 1 + 0.012 * Math.sin(t * 2.6 + i);
+          const pulse = 1 + 0.024 * Math.sin(t * 2.4 + i * 1.1);
           const bh = usableH * ratio * Math.min(1, Math.max(0.05, prog)) * pulse;
           const bx = x0 + slotW * i + (slotW - barW) / 2;
           const by = baseY - bh;
@@ -197,12 +286,12 @@
 
           const grad = c.createLinearGradient(bx, by, bx, baseY);
           grad.addColorStop(0, col);
-          grad.addColorStop(1, K.rgba(col, 0.24));
+          grad.addColorStop(1, K.rgba(col, 0.28));
           roundRectPath(c, bx, by, barW, bh, 16);
           c.fillStyle = grad;
           c.fill();
-          c.strokeStyle = K.rgba(col, 0.9);
-          c.lineWidth = 2;
+          c.strokeStyle = K.rgba(col, 0.92);
+          c.lineWidth = 2.2;
           c.stroke();
 
           // 顶值标签
@@ -215,14 +304,14 @@
           // 底部类目标签
           fitFont(c, String(b.label || ""), slotW * 0.88, Math.round(Math.min(W, H) * 0.030), 600, K.fontSans, 18);
           c.textBaseline = "top";
-          c.fillStyle = K.rgba(K.P.ink, 0.92);
+          c.fillStyle = K.rgba(K.P.ink, 0.94);
           c.fillText(String(b.label || ""), bx + barW / 2, baseY + 18);
         });
 
         // 差额连接标注（若有 delta_note）
         if (d.delta_note && bars.length >= 2) {
           const midX = SAFE_CX;
-          const badgeY = topY + 22 + Math.sin(t * 2.2) * 4;
+          const badgeY = topY + 22 + Math.sin(t * 2.2) * 6;
           drawKickerPill(c, d.delta_note, midX, badgeY, K.P.alert || "#fb7185");
         }
         c.restore();
@@ -236,7 +325,7 @@
         const gap = Math.round(W * 0.035);
         const cardW = (BOX_W - gap) / 2;
         const cardH = BOX_H * 0.72;
-        const y0 = SAFE_CY - cardH / 2;
+        const baseY0 = SAFE_CY - cardH / 2;
         const lx = SAFE_CX - gap / 2 - cardW;
         const rx = SAFE_CX + gap / 2;
 
@@ -245,36 +334,43 @@
 
         c.save();
         [
-          { x: lx - (1 - pL) * 40, alpha: pL, obj: left, col: K.P.sub || "#94a3b8", borderCol: "rgba(148,163,184,0.45)" },
-          { x: rx + (1 - pR) * 40, alpha: pR, obj: right, col: K.P.accent2, borderCol: K.rgba(K.P.accent2, 0.85) },
+          { x: lx - (1 - pL) * 40, dy: Math.sin(t * 1.6) * 8, alpha: pL, obj: left, borderCol: "rgba(148,163,184,0.52)" },
+          { x: rx + (1 - pR) * 40, dy: Math.sin(t * 1.6 + Math.PI) * 8, alpha: pR, obj: right, borderCol: K.rgba(K.P.accent2, 0.88) },
         ].forEach((side, idx) => {
+          const sy = baseY0 + side.dy;
           c.save();
           c.globalAlpha *= side.alpha;
-          roundRectPath(c, side.x, y0, cardW, cardH, 24);
-          c.fillStyle = idx === 1 ? "rgba(30, 24, 14, 0.78)" : "rgba(15, 23, 42, 0.72)";
-          c.fill();
-          c.strokeStyle = side.borderCol;
-          c.lineWidth = idx === 1 ? 3 : 2;
-          c.stroke();
+          drawGlassCard(c, side.x, sy, cardW, cardH, 24, side.borderCol, idx === 1, t + idx * 0.9);
 
-          drawKickerPill(c, side.obj.tag, side.x + cardW / 2, y0 + 54, idx === 1 ? K.P.accent2 : K.P.accent);
+          drawKickerPill(c, side.obj.tag, side.x + cardW / 2, sy + 54, idx === 1 ? K.P.accent2 : K.P.accent);
           fitFont(c, side.obj.title, cardW * 0.84, Math.round(Math.min(W, H) * 0.044), 800, K.fontSans, 24);
           c.textAlign = "center";
           c.textBaseline = "middle";
           c.fillStyle = "#ffffff";
-          c.fillText(side.obj.title, side.x + cardW / 2, y0 + cardH * 0.50);
+          c.fillText(side.obj.title, side.x + cardW / 2, sy + cardH * 0.50);
 
           fitFont(c, side.obj.desc || "", cardW * 0.84, Math.round(Math.min(W, H) * 0.028), 500, K.fontSans, 18);
-          c.fillStyle = K.rgba(K.P.ink, 0.78);
-          c.fillText(side.obj.desc || "", side.x + cardW / 2, y0 + cardH * 0.74);
+          c.fillStyle = K.rgba(K.P.ink, 0.82);
+          c.fillText(side.obj.desc || "", side.x + cardW / 2, sy + cardH * 0.74);
           c.restore();
         });
 
-        // 居中脉冲 VS 圆章
-        const vsR = Math.round(Math.min(W, H) * 0.046) * (1 + 0.04 * Math.sin(t * 3.2));
+        // 居中脉冲 VS 圆章 + 旋转外圈
+        const vsR = Math.round(Math.min(W, H) * 0.046) * (1 + 0.05 * Math.sin(t * 2.8));
+        c.save();
+        c.translate(SAFE_CX, SAFE_CY);
+        c.rotate(t * 0.65);
+        c.strokeStyle = K.rgba(K.P.accent, 0.55);
+        c.lineWidth = 2;
+        c.setLineDash([8, 8]);
+        c.beginPath();
+        c.arc(0, 0, vsR + 10, 0, S.TAU);
+        c.stroke();
+        c.restore();
+
         c.beginPath();
         c.arc(SAFE_CX, SAFE_CY, vsR, 0, S.TAU);
-        c.fillStyle = "#0b1120";
+        c.fillStyle = "#18223A";
         c.fill();
         c.strokeStyle = K.P.accent2;
         c.lineWidth = 3;
@@ -297,49 +393,53 @@
         ];
         const n = steps.length;
         c.save();
-        drawKickerPill(c, d.kicker || sc.title || "核心机制", SAFE_CX, SAFE_CY - BOX_H * 0.40, K.P.accent);
+        drawKickerPill(c, d.kicker || sc.title || "核心机制", SAFE_CX, SAFE_CY - BOX_H * 0.40 + Math.sin(t * 1.4) * 4, K.P.accent);
 
-        const activeIdx = Math.min(n - 1, Math.floor(((p * 1.15) % 1) * n));
+        // 平滑连续高亮波（无离散跳转，杜绝单帧跳变）
+        const phasePos = (t * 0.68) % n;
+        function nodeEmphasis(idx) {
+          const rawD = Math.abs(idx - phasePos);
+          const cycD = Math.min(rawD, n - rawD);
+          return Math.max(0, 1 - cycD * 1.1);
+        }
+
         if (!isPort) {
           const gap = 34;
           const nodeW = (BOX_W - gap * (n - 1)) / n;
           const nodeH = BOX_H * 0.56;
           const xStart = SAFE_CX - BOX_W / 2;
-          const y0 = SAFE_CY - nodeH / 2 + 24;
+          const baseY0 = SAFE_CY - nodeH / 2 + 24;
           steps.forEach((st, i) => {
             const sp = S.ease.outCubic(S.prog(p, i * 0.14, 0.34 + i * 0.14));
+            const emph = nodeEmphasis(i);
             const nx = xStart + i * (nodeW + gap);
-            const isAct = i === activeIdx;
+            const ny = baseY0 + (1 - sp) * 26 + Math.sin(t * 1.7 + i * 1.2) * 8 - emph * 8;
             c.save();
             c.globalAlpha *= sp;
-            roundRectPath(c, nx, y0 + (1 - sp) * 26, nodeW, nodeH, 20);
-            c.fillStyle = isAct ? "rgba(22, 36, 56, 0.90)" : "rgba(15, 23, 42, 0.72)";
-            c.fill();
-            c.strokeStyle = isAct ? K.P.accent2 : K.rgba(K.P.accent, 0.45);
-            c.lineWidth = isAct ? 3.2 : 1.8;
-            c.stroke();
+            const borderC = emph > 0.45 ? K.P.accent2 : K.rgba(K.P.accent, 0.50);
+            drawGlassCard(c, nx, ny, nodeW, nodeH, 20, borderC, emph > 0.45, t + i * 0.5);
 
             c.font = `900 ${Math.round(Math.min(W, H) * 0.048)}px ${K.fontSans}`;
             c.textAlign = "left";
             c.textBaseline = "top";
-            c.fillStyle = isAct ? K.P.accent2 : K.P.accent;
-            c.fillText(st.num || `0${i + 1}`, nx + 24, y0 + 24);
+            c.fillStyle = emph > 0.45 ? K.P.accent2 : K.P.accent;
+            c.fillText(st.num || `0${i + 1}`, nx + 24, ny + 24);
 
             fitFont(c, st.title, nodeW - 44, Math.round(Math.min(W, H) * 0.036), 800, K.fontSans, 20);
             c.fillStyle = "#ffffff";
-            c.fillText(st.title, nx + 24, y0 + nodeH * 0.44);
+            c.fillText(st.title, nx + 24, ny + nodeH * 0.44);
 
             fitFont(c, st.desc || "", nodeW - 44, Math.round(Math.min(W, H) * 0.024), 500, K.fontSans, 16);
-            c.fillStyle = K.rgba(K.P.ink, 0.78);
-            c.fillText(st.desc || "", nx + 24, y0 + nodeH * 0.68);
+            c.fillStyle = K.rgba(K.P.ink, 0.82);
+            c.fillText(st.desc || "", nx + 24, ny + nodeH * 0.68);
             c.restore();
 
             if (i < n - 1) {
               const ax0 = nx + nodeW + 6;
               const ax1 = nx + nodeW + gap - 6;
-              const ay = y0 + nodeH / 2;
+              const ay = baseY0 + nodeH / 2;
               K.drawLuminousLine(c, [[ax0, ay], [ax1, ay]], K.P.accent, 3, 0.85);
-              const px = S.lerp(ax0, ax1, (t * 0.9 + i * 0.3) % 1);
+              const px = S.lerp(ax0, ax1, 0.5 - 0.5 * Math.cos(t * 2.2 + i * 0.8));
               K.drawCore(c, px, ay, 6, 0.95, K.P.accent2);
             }
           });
@@ -352,30 +452,27 @@
           const yStart = SAFE_CY - (nodeH * n + gap * (n - 1)) / 2 + 24;
           steps.forEach((st, i) => {
             const sp = S.ease.outCubic(S.prog(p, i * 0.14, 0.34 + i * 0.14));
-            const ny = yStart + i * (nodeH + gap);
-            const isAct = i === activeIdx;
+            const emph = nodeEmphasis(i);
+            const ny = yStart + i * (nodeH + gap) + Math.sin(t * 1.7 + i * 1.1) * 6;
+            const nx = x0 + Math.cos(t * 1.2 + i) * 4;
             c.save();
             c.globalAlpha *= sp;
-            roundRectPath(c, x0, ny, nodeW, nodeH, 20);
-            c.fillStyle = isAct ? "rgba(22, 36, 56, 0.90)" : "rgba(15, 23, 42, 0.74)";
-            c.fill();
-            c.strokeStyle = isAct ? K.P.accent2 : K.rgba(K.P.accent, 0.45);
-            c.lineWidth = isAct ? 3 : 1.8;
-            c.stroke();
+            const borderC = emph > 0.45 ? K.P.accent2 : K.rgba(K.P.accent, 0.50);
+            drawGlassCard(c, nx, ny, nodeW, nodeH, 20, borderC, emph > 0.45, t + i * 0.5);
 
             c.font = `900 44px ${K.fontSans}`;
             c.textAlign = "left";
             c.textBaseline = "middle";
-            c.fillStyle = isAct ? K.P.accent2 : K.P.accent;
-            c.fillText(st.num || `0${i + 1}`, x0 + 28, ny + nodeH / 2);
+            c.fillStyle = emph > 0.45 ? K.P.accent2 : K.P.accent;
+            c.fillText(st.num || `0${i + 1}`, nx + 28, ny + nodeH / 2);
 
             fitFont(c, st.title, nodeW - 140, 38, 800, K.fontSans, 22);
             c.fillStyle = "#ffffff";
-            c.fillText(st.title, x0 + 110, ny + nodeH * 0.38);
+            c.fillText(st.title, nx + 110, ny + nodeH * 0.38);
 
             fitFont(c, st.desc || "", nodeW - 140, 26, 500, K.fontSans, 18);
-            c.fillStyle = K.rgba(K.P.ink, 0.78);
-            c.fillText(st.desc || "", x0 + 110, ny + nodeH * 0.70);
+            c.fillStyle = K.rgba(K.P.ink, 0.82);
+            c.fillText(st.desc || "", nx + 110, ny + nodeH * 0.70);
             c.restore();
           });
         }
@@ -387,32 +484,47 @@
         const d = sc.data || {};
         const pct = Math.max(5, Math.min(95, Number(d.percent || 68)));
         const r = Math.min(BOX_W, BOX_H) * 0.32;
+        const floatY = Math.sin(t * 1.6) * 8;
         const cx = SAFE_CX - (isPort ? 0 : BOX_W * 0.16);
-        const cy = SAFE_CY + (isPort ? -40 : 12);
+        const cy = SAFE_CY + floatY + (isPort ? -40 : 12);
         const prog = S.ease.outCubic(Math.min(1, p * 1.4));
         const sweep = (pct / 100) * S.TAU * prog;
 
         c.save();
-        drawKickerPill(c, d.kicker || sc.title || "结构占比", SAFE_CX, SAFE_CY - BOX_H * 0.42, K.P.accent);
+        drawKickerPill(c, d.kicker || sc.title || "结构占比", SAFE_CX, SAFE_CY - BOX_H * 0.42 + floatY * 0.5, K.P.accent);
+
+        // 外围旋转虚线刻度环（持续稳健微动防静态死区）
+        c.save();
+        c.translate(cx, cy);
+        c.rotate(t * 0.38);
+        c.strokeStyle = K.rgba(K.P.accent, 0.36);
+        c.lineWidth = 2.4;
+        c.setLineDash([10, 14]);
+        c.beginPath();
+        c.arc(0, 0, r + 28, 0, S.TAU);
+        c.stroke();
+        c.restore();
 
         // 底环
         c.beginPath();
         c.arc(cx, cy, r, 0, S.TAU);
-        c.strokeStyle = "rgba(148, 163, 184, 0.22)";
-        c.lineWidth = 28;
+        c.strokeStyle = "rgba(148, 163, 184, 0.28)";
+        c.lineWidth = 20;
         c.stroke();
 
         // 主占比亮环
         c.beginPath();
         c.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + sweep);
         c.strokeStyle = K.P.accent2;
-        c.lineWidth = 28;
+        c.lineWidth = 20;
         c.lineCap = "round";
         c.stroke();
 
-        // 末端发光核心点
+        // 末端发光核心点 + 沿弧微光扫动
         const endA = -Math.PI / 2 + sweep;
         K.drawCore(c, cx + Math.cos(endA) * r, cy + Math.sin(endA) * r, 9, 0.95, "#ffffff");
+        const orbA = -Math.PI / 2 + sweep * (0.5 - 0.5 * Math.cos(t * 1.7));
+        K.drawCore(c, cx + Math.cos(orbA) * r, cy + Math.sin(orbA) * r, 6, 0.8, K.P.accent);
 
         // 环内数值
         c.textAlign = "center";
@@ -432,10 +544,8 @@
           { col: K.P.accent2, label: d.primary_label || "主力项", val: `${pct}%` },
           { col: K.P.accent, label: d.secondary_label || "其余项", val: `${100 - pct}%` },
         ].forEach((row, idx) => {
-          const ry = ly + idx * 66;
-          roundRectPath(c, lx, ry, legW, 52, 12);
-          c.fillStyle = "rgba(15, 23, 42, 0.72)";
-          c.fill();
+          const ry = ly + idx * 66 + Math.sin(t * 1.8 + idx) * 4;
+          drawGlassCard(c, lx, ry, legW, 52, 12, K.rgba(row.col, 0.48), idx === 0, t + idx);
           c.fillStyle = row.col;
           c.fillRect(lx + 14, ry + 14, 12, 24);
           c.textAlign = "left";
@@ -459,15 +569,17 @@
           { label: "拐点", y: 0.78 },
           { label: "放大", y: 0.92 },
         ];
+        const floatY = Math.sin(t * 1.55) * 7;
         const cw = BOX_W * 0.86;
         const ch = BOX_H * 0.68;
         const x0 = SAFE_CX - cw / 2;
-        const y0 = SAFE_CY - ch / 2 + 24;
+        const y0 = SAFE_CY + floatY - ch / 2 + 24;
 
         c.save();
-        drawKickerPill(c, d.kicker || sc.title || "变化趋势", SAFE_CX, y0 - 42, K.P.accent);
+        drawGlassCard(c, x0 - 24, y0 - 20, cw + 48, ch + 68, 24, K.rgba(K.P.accent, 0.36), false, t);
+        drawKickerPill(c, d.kicker || sc.title || "变化趋势", SAFE_CX, y0 - 44, K.P.accent);
 
-        c.strokeStyle = "rgba(148, 163, 184, 0.25)";
+        c.strokeStyle = "rgba(148, 163, 184, 0.30)";
         c.lineWidth = 2;
         c.beginPath();
         c.moveTo(x0, y0 + ch);
@@ -478,7 +590,7 @@
 
         const pts = ptsRaw.map((pt, idx) => [
           x0 + (cw * idx) / (ptsRaw.length - 1),
-          y0 + ch - pt.y * (ch - 32) - 16,
+          y0 + ch - pt.y * (ch - 32) - 16 + Math.sin(t * 1.9 + idx * 0.8) * 3,
         ]);
         const drawCount = Math.max(2, Math.ceil(pts.length * S.ease.outCubic(Math.min(1, p * 1.4))));
         const visPts = pts.slice(0, drawCount);
@@ -490,17 +602,23 @@
           c.textAlign = "center";
           c.textBaseline = "top";
           c.font = `600 22px ${K.fontSans}`;
-          c.fillStyle = K.rgba(K.P.ink, 0.85);
+          c.fillStyle = K.rgba(K.P.ink, 0.90);
           c.fillText(ptsRaw[idx].label || "", pt[0], y0 + ch + 14);
         });
 
-        // 沿线移动数据微光点
+        // 平滑往返巡航微光点与垂直参考线（无 wrap 跳变）
         if (visPts.length >= 2) {
-          const u = (t * 0.45) % 1;
+          const u = 0.5 - 0.5 * Math.cos(t * 1.1);
           const seg = Math.min(visPts.length - 2, Math.floor(u * (visPts.length - 1)));
           const localU = u * (visPts.length - 1) - seg;
           const mx = S.lerp(visPts[seg][0], visPts[seg + 1][0], localU);
           const my = S.lerp(visPts[seg][1], visPts[seg + 1][1], localU);
+          c.strokeStyle = K.rgba(K.P.accent2, 0.25);
+          c.lineWidth = 1.5;
+          c.beginPath();
+          c.moveTo(mx, y0 + 8);
+          c.lineTo(mx, y0 + ch);
+          c.stroke();
           K.drawCore(c, mx, my, 8, 1.0, "#ffffff");
         }
         c.restore();
@@ -513,22 +631,19 @@
           { name: "基础规格", price: "¥16", tag: "常规" },
           { name: "升级大杯", price: "¥18", tag: "主推最划算", highlight: true },
         ];
+        const floatY = Math.sin(t * 1.55) * 8;
+        const floatX = Math.cos(t * 1.1) * 4;
         const cardW = Math.min(BOX_W * 0.82, 760);
         const cardH = Math.min(BOX_H * 0.84, 150 + items.length * 104);
-        const x0 = SAFE_CX - cardW / 2;
-        const y0 = SAFE_CY - cardH / 2;
+        const x0 = SAFE_CX + floatX - cardW / 2;
+        const y0 = SAFE_CY + floatY - cardH / 2;
 
         c.save();
-        roundRectPath(c, x0, y0, cardW, cardH, 26);
-        c.fillStyle = "rgba(15, 23, 42, 0.88)";
-        c.fill();
-        c.strokeStyle = K.rgba(K.P.accent, 0.55);
-        c.lineWidth = 2.4;
-        c.stroke();
+        drawGlassCard(c, x0, y0, cardW, cardH, 26, K.rgba(K.P.accent, 0.55), false, t);
 
         // 顶部窗口条
         roundRectPath(c, x0, y0, cardW, 64, 26);
-        c.fillStyle = "rgba(30, 41, 59, 0.85)";
+        c.fillStyle = "rgba(38, 52, 84, 0.88)";
         c.fill();
         ["#fb7185", "#f59e0b", "#34d399"].forEach((dotC, di) => {
           c.beginPath();
@@ -540,7 +655,7 @@
         c.textBaseline = "middle";
         fitFont(c, d.header || sc.title || "真实场景清单", cardW - 180, 28, 700, K.fontSans, 18);
         c.fillStyle = "#ffffff";
-        c.fillText(d.header || sc.title || "真实场景清单", SAFE_CX, y0 + 32);
+        c.fillText(d.header || sc.title || "真实场景清单", SAFE_CX + floatX, y0 + 32);
 
         items.forEach((it, idx) => {
           const sp = S.ease.outCubic(S.prog(p, idx * 0.14, 0.36 + idx * 0.14));
@@ -549,10 +664,10 @@
           c.save();
           c.globalAlpha *= sp;
           roundRectPath(c, x0 + 28, ry, cardW - 56, 82, 16);
-          c.fillStyle = isHi ? "rgba(245, 158, 11, 0.22)" : "rgba(30, 41, 59, 0.65)";
+          c.fillStyle = isHi ? "rgba(245, 158, 11, 0.24)" : "rgba(38, 52, 82, 0.72)";
           c.fill();
-          c.strokeStyle = isHi ? K.P.accent2 : "rgba(148, 163, 184, 0.28)";
-          c.lineWidth = isHi ? 2.6 + 0.6 * Math.sin(t * 4.0) : 1.4;
+          c.strokeStyle = isHi ? K.P.accent2 : "rgba(148, 163, 184, 0.34)";
+          c.lineWidth = isHi ? 2.6 + 0.7 * Math.sin(t * 3.4) : 1.5;
           c.stroke();
 
           c.textAlign = "left";
@@ -563,7 +678,7 @@
 
           if (it.tag) {
             c.font = `600 20px ${K.fontSans}`;
-            c.fillStyle = isHi ? K.P.accent2 : K.rgba(K.P.ink, 0.65);
+            c.fillStyle = isHi ? K.P.accent2 : K.rgba(K.P.ink, 0.72);
             c.fillText(it.tag, x0 + 52, ry + 62);
           }
 
@@ -582,31 +697,39 @@
         const titleTxt = String(d.headline || sc.title || TDATA.title || "知识拆解");
         const subTxt = String(d.subline || TDATA.question || "");
         const enTxt = String(d.en || TDATA.subtitle_en || "KNOWLEDGE EXPLAINER").toUpperCase();
+        const floatY = Math.sin(t * 1.65) * 9;
+        const floatX = Math.cos(t * 1.1) * 5;
+        const cx = SAFE_CX + floatX;
+        const cy = SAFE_CY + floatY;
         c.save();
-        // 横向发光细线（替代旧版星球圆环）
-        const lineW = BOX_W * (0.45 + 0.35 * S.ease.outCubic(Math.min(1, p * 1.4)));
-        K.drawLuminousLine(c, [[SAFE_CX - lineW / 2, SAFE_CY - 125], [SAFE_CX + lineW / 2, SAFE_CY - 125]], K.P.accent, 2.2, 0.75);
-        K.drawLuminousLine(c, [[SAFE_CX - lineW / 2, SAFE_CY + 172], [SAFE_CX + lineW / 2, SAFE_CY + 172]], K.P.accent2, 2.2, 0.65);
-        const dotX = SAFE_CX - lineW / 2 + ((t * 180) % Math.max(40, lineW));
-        K.drawCore(c, dotX, SAFE_CY - 125, 6, 0.9, "#ffffff");
+        // 居中磨砂海报背板 + 发光分隔细线
+        const cardW = BOX_W * 0.92;
+        const cardH = BOX_H * 0.66;
+        drawGlassCard(c, cx - cardW / 2, cy - cardH / 2 + 12, cardW, cardH, 28, K.rgba(K.P.accent, 0.38), false, t);
 
-        const tSize = fitFont(c, titleTxt, W * 0.84, Math.round(Math.min(W, H) * (isPort ? 0.095 : 0.11)), 900, K.fontSerif, 44);
+        const lineW = BOX_W * (0.45 + 0.35 * S.ease.outCubic(Math.min(1, p * 1.4)));
+        K.drawLuminousLine(c, [[cx - lineW / 2, cy - 125], [cx + lineW / 2, cy - 125]], K.P.accent, 2.2, 0.80);
+        K.drawLuminousLine(c, [[cx - lineW / 2, cy + 172], [cx + lineW / 2, cy + 172]], K.P.accent2, 2.2, 0.70);
+        const dotX = cx - lineW / 2 + (0.5 - 0.5 * Math.cos(t * 1.35)) * Math.max(40, lineW);
+        K.drawCore(c, dotX, cy - 125, 6, 0.95, "#ffffff");
+
+        const tSize = fitFont(c, titleTxt, W * 0.80, Math.round(Math.min(W, H) * 0.075), 900, K.fontSerif, 40);
         c.textAlign = "center";
         c.textBaseline = "middle";
-        c.shadowColor = K.rgba(K.P.accent, 0.65);
-        c.shadowBlur = 28;
+        c.shadowColor = K.rgba(K.P.accent, 0.50);
+        c.shadowBlur = 12 + 3 * Math.sin(t * 2.0);
         c.fillStyle = "#ffffff";
-        c.fillText(titleTxt, SAFE_CX, SAFE_CY - 14);
+        c.fillText(titleTxt, cx, cy - 14);
         c.shadowBlur = 0;
 
-        fitFont(c, enTxt, W * 0.78, Math.round(tSize * 0.22), 600, K.fontSans, 16);
-        c.fillStyle = K.rgba(K.P.accent, 0.88);
-        c.fillText(enTxt, SAFE_CX, SAFE_CY + tSize * 0.64);
+        fitFont(c, enTxt, W * 0.74, Math.round(tSize * 0.22), 600, K.fontSans, 16);
+        c.fillStyle = K.rgba(K.P.accent, 0.92);
+        c.fillText(enTxt, cx, cy + tSize * 0.64);
 
         if (subTxt) {
-          fitFont(c, subTxt, W * 0.82, Math.round(tSize * 0.26), 600, K.fontSans, 20);
-          c.fillStyle = K.rgba(K.P.ink, 0.88);
-          c.fillText(subTxt, SAFE_CX, SAFE_CY + tSize * 1.18);
+          fitFont(c, subTxt, W * 0.78, Math.round(tSize * 0.26), 600, K.fontSans, 20);
+          c.fillStyle = K.rgba(K.P.ink, 0.90);
+          c.fillText(subTxt, cx, cy + tSize * 1.18);
         }
         c.restore();
       }
@@ -633,8 +756,22 @@
 
       function render(t) {
         K.begin(t);
+        drawBackdropLayer(t);
         const c = K.ctx;
         const customMap = window.SVS_CUSTOM_RENDERERS || {};
+
+        // 顶部柔和进度推进线（连续推进，增强节奏感并防长句死区）
+        const progRatio = S.clamp(t / Math.max(1, totalDur), 0, 1);
+        c.save();
+        c.fillStyle = "rgba(148, 163, 184, 0.22)";
+        roundRectPath(c, W * 0.08, Math.round(H * 0.025), W * 0.84, 4, 2);
+        c.fill();
+        if (progRatio > 0.005) {
+          c.fillStyle = K.rgba(K.P.accent, 0.88);
+          roundRectPath(c, W * 0.08, Math.round(H * 0.025), W * 0.84 * progRatio, 4, 2);
+          c.fill();
+        }
+        c.restore();
 
         for (const sc of contentScenes) {
           const st = Number(sc.start || 0);
@@ -650,6 +787,52 @@
         }
         K.end(t);
       }
+
+      S.wait(
+        (async () => {
+          const allChars = new Set();
+          const pushTxt = (s) => {
+            for (const ch of String(s || "")) allChars.add(ch);
+          };
+          pushTxt(TDATA.title);
+          pushTxt(TDATA.oneIdea);
+          pushTxt(JSON.stringify(lines));
+          pushTxt(JSON.stringify(contentScenes));
+          const warmSample = Array.from(allChars).join("").slice(0, 512) || "标题字幕数字0123456789%";
+          if (document.fonts && typeof document.fonts.load === "function") {
+            const specs = [
+              "500 32px SVSSans",
+              "600 36px SVSSans",
+              "700 42px SVSSans",
+              "800 54px SVSSans",
+              "900 64px SVSSans",
+              "700 48px SVSSerif",
+            ];
+            await Promise.all(specs.map((f) => document.fonts.load(f, warmSample).catch(() => {})));
+            await document.fonts.ready.catch(() => {});
+          }
+          try {
+            const warmCv = document.createElement("canvas");
+            warmCv.width = 256;
+            warmCv.height = 64;
+            const wctx = warmCv.getContext("2d");
+            if (wctx) {
+              for (const fw of ["500", "700", "800", "900"]) {
+                wctx.font = `${fw} 36px SVSSans, sans-serif`;
+                wctx.fillText(warmSample, 4, 44);
+              }
+            }
+          } catch {}
+          // Pre-warm DOM subtitle glyph rasterization and shadow compositor before READY=true
+          if (K && K.renderCaptionAndHud) {
+            for (const ln of lines.slice(0, 12)) {
+              const tMid = (Number(ln.start || 0) + Number(ln.end || 0.2)) * 0.5;
+              K.renderCaptionAndHud(tMid);
+            }
+            K.renderCaptionAndHud(0);
+          }
+        })()
+      );
 
       S.mount({ width: W, height: H, fps: 30, duration: totalDur, stage, scenes: scenesMeta, render });
     })();

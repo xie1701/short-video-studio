@@ -368,10 +368,8 @@ def clean_all_vibe_assets(raw_dir: Path | None = None, out_dir: Path | None = No
 
 def get_style_sound_profile(style_id: str) -> Optional[Dict[str, Any]]:
     """
-    获取 style_01 ~ style_24 各自的声音包（BGM + 音效均来自该风格自己的源草稿）。
+    获取 style_01 ~ style_24 各自的声音包（CC0 随仓音库 + 本地自备覆盖，绝不跨风格借曲）。
 
-    实测事故：旧版对没建包的风格按 archetype 回落到别的风格（style_21 抽到 style_01 的 BGM
-    和 style_01/15 的音效）。现在 manifest 里 24 套齐备，不再跨风格借：
     **找不到就是找不到，返回 None，让调用方自己决定不放**。
     """
     mf_path = SOUND_VIBE_DIR / "vibe_sound_manifest.json"
@@ -387,8 +385,21 @@ def get_style_sound_profile(style_id: str) -> Optional[Dict[str, Any]]:
     if raw_prof.get("bgm_wav"):
         raw_prof["bgm_wav"] = _resolve_asset_path(raw_prof["bgm_wav"])
     resolved_sfx: Dict[str, str] = {}
+    for role, sp in (raw_prof.get("cc0_sfx") or {}).items():
+        resolved_sfx[role] = _resolve_asset_path(sp)
     for role, sp in (raw_prof.get("sfx") or {}).items():
         resolved_sfx[role] = _resolve_asset_path(sp)
+    # 扫描随仓平铺 sound_vibe/sfx/<style_id>_<role>.wav（严格本风格前缀）
+    sfx_flat_dir = SOUND_VIBE_DIR / "sfx"
+    if sfx_flat_dir.is_dir():
+        flat_re = re.compile(rf"^{re.escape(target_sid)}_(.+)$")
+        for p in sorted(sfx_flat_dir.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in (".wav", ".m4a", ".ogg", ".flac"):
+                continue
+            m = flat_re.match(p.stem)
+            if m:
+                role = m.group(1).split("_", 1)[0].lower()
+                resolved_sfx.setdefault(role, str(p.resolve()))
 
     # 用户自备原版音效：sound_vibe/user/<style_id>/<role>.(wav|mp3|m4a|aac|flac|ogg)
     user_roles: List[str] = []
@@ -396,12 +407,13 @@ def get_style_sound_profile(style_id: str) -> Optional[Dict[str, Any]]:
     loc = local_assets_dir(ASSETS_DIR)
     if loc is not None:
         user_dirs.append(loc / "sound_vibe" / "user" / style_id)
+    check_roles = sorted(set(resolved_sfx) | {"transition", "accent", "ui", "receipt", "cut", "hook", "info", "misc"})
     for user_dir in user_dirs:
         if not user_dir.is_dir():
             continue
         exts = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg")
         pool = [p for p in user_dir.glob("**/*") if p.is_file() and p.suffix.lower() in exts]
-        for role in list(resolved_sfx):
+        for role in check_roles:
             hit = next((p for p in pool if p.stem.lower() == str(role).lower()), None)
             if hit is not None:
                 resolved_sfx[role] = str(hit)
@@ -419,7 +431,7 @@ def get_default_sound_profile(track: str = "store") -> Optional[Dict[str, Any]]:
     注意：这是跨曲目兜底，只应在“确实不知道是哪个风格”时使用；
     带风格上下文的调用必须用 get_style_sound_profile(style_id)。
     """
-    return get_style_sound_profile("style_01" if track == "store" else "style_12")
+    return get_style_sound_profile("style_01" if track == "store" else "style_11")
 
 
 def main() -> None:

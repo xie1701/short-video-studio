@@ -73,6 +73,11 @@ from typing import Any, Dict, List, Optional, Tuple
 US = 1_000_000
 CANVAS_W, CANVAS_H = 1080, 1920
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from common import find_bin
+
 # 角色回落链：写出来的素材角色 → 可以顶替的角色（按顺序）
 # 音频刻意不互通：音乐床（bgm）与音效（sfx）不是同一种东西 —— 把 15s 音乐床
 # 切成十来个音效槽会把声音弄成断续噪声，比「没声音效」更不诚实，所以 sfx 缺素材
@@ -525,9 +530,10 @@ def probe_media(path: Path) -> dict:
     宽高与解码帧不一致，uv 裁切会越界（crop=1920:966 在 1080 宽的帧上直接报错）。
     """
     info = {"duration": 0.0, "width": 0, "height": 0, "rotation": 0}
+    ffprobe_bin = find_bin("ffprobe") or "ffprobe"
     try:
         proc = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+            [ffprobe_bin, "-v", "error", "-select_streams", "v:0",
              "-show_entries",
              "stream=width,height:stream_side_data=rotation:stream_tags=rotate:format=duration",
              "-of", "json", str(path)],
@@ -556,7 +562,7 @@ def probe_media(path: Path) -> dict:
         pass
     if info["duration"] <= 0:
         try:
-            proc = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+            proc = subprocess.run([ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
                                    "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
             info["duration"] = max(0.0, float((proc.stdout or "").strip() or 0.0))
         except Exception:

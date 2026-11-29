@@ -43,7 +43,9 @@ from common import (  # noqa: E402
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    ffprobe_media,
     maybe_reexec_in_venv,
+    media_duration_sec,
     read_json,
     resolve_audio_stems,
     write_json,
@@ -462,30 +464,54 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     root_uuid = _uid()
     total_sec = float(edl.get("total_duration_sec") or 0.0)
 
-    # 视频轨
+    # 视频轨（单调微秒游标对齐：消除独立 round(..., 4) 导致的 100us 舍入重叠）
     video_mats: List[Dict[str, Any]] = []
     speeds: List[Dict[str, Any]] = []
     video_segs: List[Dict[str, Any]] = []
     media_seen: Dict[str, str] = {}
+    media_phys_dur_us: Dict[str, int] = {}
+    prev_end_us = 0
     for clip in edl.get("clips") or []:
         src = Path(str(clip.get("media_path") or ""))
         if not src.is_file():
             continue
-        if str(src) not in media_seen:
+        src_key = str(src)
+        if src_key not in media_seen:
             dst = draft_dir / "materials" / "video" / src.name
             if not dst.exists():
                 shutil.copy2(src, dst)
-            media_seen[str(src)] = dst.name
-        dur = float(clip.get("duration_sec") or 0.0)
-        mat, spd = build_video_material(draft_dir / "materials" / "video" / media_seen[str(src)], dur, root_uuid, proj_name)
+            media_seen[src_key] = dst.name
+        if src_key not in media_phys_dur_us:
+            phys_sec = 0.0
+            try:
+                phys_sec = float(media_duration_sec(ffprobe_media(src)) or 0.0)
+            except Exception:
+                phys_sec = 0.0
+            media_phys_dur_us[src_key] = _us(phys_sec) if phys_sec > 0.0 else 0
+        tl_in = float(clip.get("timeline_in_sec") or 0.0)
+        raw_dur = float(clip.get("duration_sec") or 0.0)
+        tl_out = float(clip.get("timeline_out_sec") if clip.get("timeline_out_sec") is not None else (tl_in + raw_dur))
+        tl_in_us = max(prev_end_us, _us(tl_in))
+        tl_out_us = max(tl_in_us + 1, _us(tl_out))
+        dur_us = tl_out_us - tl_in_us
+        dur = dur_us / US
+        phys_dur_us = media_phys_dur_us[src_key]
+        if phys_dur_us <= 0:
+            src_dur_fb = float(clip.get("source_duration_sec") or 0.0)
+            phys_dur_us = _us(src_dur_fb) if src_dur_fb > 0.0 else dur_us
+        mat, spd = build_video_material(draft_dir / "materials" / "video" / media_seen[src_key], phys_dur_us / US, root_uuid, proj_name)
+        mat["duration"] = phys_dur_us
         video_mats.append(mat)
         speeds.append(spd)
-        video_segs.append(
-            build_video_segment(
-                mat["id"], spd["id"],
-                float(clip.get("source_in_sec") or 0.0), dur, float(clip.get("timeline_in_sec") or 0.0),
-            )
+        vseg = build_video_segment(
+            mat["id"], spd["id"],
+            float(clip.get("source_in_sec") or 0.0), dur, tl_in_us / US,
         )
+        vseg["source_timerange"]["duration"] = dur_us
+        vseg["target_timerange"]["start"] = tl_in_us
+        vseg["target_timerange"]["duration"] = dur_us
+        video_segs.append(vseg)
+        prev_end_us = tl_out_us
 
     # 字幕轨 / 动态花字舞台多轨（真文字，可编辑）
     texts: List[Dict[str, Any]] = []

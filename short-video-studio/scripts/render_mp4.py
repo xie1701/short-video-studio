@@ -39,6 +39,7 @@ from common import (
     SUBTITLE_SYMMETRIC_MAX_W,
     TP_MAX_DBTP,
     _wcag_rel_lum,
+    build_subtitle_cache_payload,
     compute_centered_crop_frac,
     compute_crop_transform,
     compute_segment_cache_key,
@@ -62,6 +63,7 @@ from common import (
     parse_manifest_faces,
     parse_video_stream_geometry,
     read_json,
+    resolve_render_subtitle_template,
     run_cmd,
     sec_to_frames,
     sha256_file,
@@ -2075,12 +2077,15 @@ def _render_ai_person_matting_segment(
             for bi, bov in enumerate(back_ovs):
                 bpath = str(bov["path"])
                 bx, by = int(bov.get("x") or 0), int(bov.get("y") or 0)
-                rs = max(0.0, float(bov.get("rel_start") or 0.0))
-                re_t = max(rs + 0.04, float(bov.get("rel_end") or clip_dur))
+                rs = max(0.0, min(max(0.0, clip_dur - 0.04), float(bov.get("rel_start") or 0.0)))
+                raw_re_s = bov.get("rel_end")
+                re_t = min(clip_dur, max(rs + 0.04, clip_dur if raw_re_s is None else float(raw_re_s)))
+                if re_t <= rs + 0.02:
+                    continue
                 ov_ss = max(0.0, float(bov.get("ov_offset") or 0.0))
                 in_i = len([x for x in cmd_inputs_s if x == "-i"])
                 if bpath.lower().endswith(".png"):
-                    cmd_inputs_s.extend(["-loop", "1", "-t", f"{clip_dur + 0.2:.4f}", "-i", bpath])
+                    cmd_inputs_s.extend(["-loop", "1", "-t", f"{min(clip_dur + 0.05, re_t + 0.05):.4f}", "-i", bpath])
                     b_stream = f"[{in_i}:v]"
                 else:
                     if ov_ss > 0.01:
@@ -2256,12 +2261,15 @@ def _render_ai_person_matting_segment(
             for bi, bov in enumerate(back_ovs):
                 bpath = str(bov["path"])
                 bx, by = int(bov.get("x") or 0), int(bov.get("y") or 0)
-                rs = max(0.0, float(bov.get("rel_start") or 0.0))
-                re_t = max(rs + 0.04, float(bov.get("rel_end") or clip_dur))
+                rs = max(0.0, min(max(0.0, clip_dur - 0.04), float(bov.get("rel_start") or 0.0)))
+                raw_re_b = bov.get("rel_end")
+                re_t = min(clip_dur, max(rs + 0.04, clip_dur if raw_re_b is None else float(raw_re_b)))
+                if re_t <= rs + 0.02:
+                    continue
                 ov_ss = max(0.0, float(bov.get("ov_offset") or 0.0))
                 in_i = (len([x for x in cmd_inputs if x == "-i"]))
                 if bpath.lower().endswith(".png"):
-                    cmd_inputs.extend(["-loop", "1", "-t", f"{clip_dur + 0.2:.4f}", "-i", bpath])
+                    cmd_inputs.extend(["-loop", "1", "-t", f"{min(clip_dur + 0.05, re_t + 0.05):.4f}", "-i", bpath])
                     b_stream = f"[{in_i}:v]"
                 else:
                     if ov_ss > 0.01:
@@ -2282,7 +2290,7 @@ def _render_ai_person_matting_segment(
             fc_stages.append(f"[fg_raw][mm]alphamerge{scale_fg}[fg_cut]")
             if has_out_layer:
                 fc_stages.append(f"color=c={out_hex}:s={CANVAS_WIDTH}x{CANVAS_HEIGHT}:r={fps}:d={clip_dur + 0.2:.4f},format=rgba[wc]")
-                fc_stages.append(f"[{out_idx}:v]format=gray,gblur=sigma=0.5[om]")
+                fc_stages.append(f"[{out_idx}:v]format=gray,gblur=sigma=0.35[om]")
                 fc_stages.append(f"[wc][om]alphamerge{scale_fg}[white_outline]")
                 fc_stages.append(f"{bg_lbl}[white_outline]overlay=x={ox}:y={oy}:shortest=1[m1]")
                 fc_stages.append(f"[m1][fg_cut]overlay=x={ox}:y={oy}:shortest=1,{tail_str}[vout]")
@@ -2902,6 +2910,39 @@ def build_base_video_track(
     return base_mp4
 
 
+def write_subtitle_cache_key(
+    work_dir: Path,
+    idx: int,
+    sub: Dict[str, Any],
+    tpl: Dict[str, Any],
+    font_path: Optional[str],
+    sub_meta: Optional[Dict[str, Any]] = None,
+) -> str:
+    """将字幕实际渲染指纹与自适应参数写入 .key / .meta.json，供 export_jianying 严格对齐命中缓存。"""
+    meta = sub_meta if isinstance(sub_meta, dict) else {}
+    shadow_boost = float(1.0 if meta.get("shadow_boost") is None else meta.get("shadow_boost"))
+    stroke_extra = int(0 if meta.get("stroke_extra") is None else meta.get("stroke_extra"))
+    bg_pill_applied = bool(meta.get("bg_pill_applied"))
+    sub_cache_key = compute_segment_cache_key(
+        build_subtitle_cache_payload(
+            sub.get("text"),
+            sub.get("words"),
+            tpl,
+            font_path,
+            shadow_boost=shadow_boost,
+            stroke_extra=stroke_extra,
+            bg_pill_applied=bg_pill_applied,
+        )
+    )
+    (work_dir / f"sub_{idx:03d}.key").write_text(sub_cache_key, encoding="utf-8")
+    write_json(work_dir / f"sub_{idx:03d}.meta.json", {
+        "shadow_boost": shadow_boost,
+        "stroke_extra": stroke_extra,
+        "bg_pill_applied": bg_pill_applied,
+    })
+    return sub_cache_key
+
+
 def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
     ffmpeg_bin = find_bin("ffmpeg")
     if not ffmpeg_bin:
@@ -2924,6 +2965,8 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         + list(work_dir.glob("ks_*.mov"))
         + list(work_dir.glob("_batch_*.mp4"))
         + list(work_dir.glob("sub_*.png"))
+        + list(work_dir.glob("sub_*.key"))
+        + list(work_dir.glob("sub_*.meta.json"))
     ):
         stale.unlink(missing_ok=True)
 
@@ -2943,19 +2986,9 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         return []
 
     templates = load_subtitle_templates()
-    tpl_id = subs_data.get("template_id") or "style_01"
-    base_tpl = templates.get(tpl_id) or next(iter(templates.values()))
-    tpl = {**base_tpl, **subs_data["template_config"]} if isinstance(subs_data.get("template_config"), dict) else dict(base_tpl)
-    font_path = subs_data.get("font_path") or find_commercial_font(tpl.get("font_candidates"))
     style_id = pkg_data.get("style_id") or load_style_applied(pipeline_dir) or "style_01"
-    if exact_dur >= 12.0 and not (pkg_data.get("kinetic_stage") or {}).get("enabled"):
-        try:
-            from style_visual_truth import get_visual_truth
-            _sub_patch = (get_visual_truth(style_id).get("subtitle_patch") or {})
-            if _sub_patch:
-                tpl = {**tpl, **_sub_patch}
-        except Exception:
-            pass
+    tpl = resolve_render_subtitle_template(subs_data, pkg_data, templates, style_id, exact_dur)
+    font_path = subs_data.get("font_path") or find_commercial_font(tpl.get("font_candidates"))
 
     def _scale_png_for_preview(src_p: Path, tag: str) -> Path:
         if not preview:
@@ -3035,19 +3068,51 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         if elem_kind_d not in ("persistent_top_bar", "opening_profile_card") and truth_panel_spans:
             if any(min(e_t, pe) - max(s_t, ps) >= 0.25 for ps, pe in truth_panel_spans):
                 continue
-        # 若命中 V11 30fps 透明 HTML 动态前景花字（全屏 1080x1920 argb .mov），直接走全屏叠加（仅跳过与底字幕字面完全重叠的普通 flower_text）
+        # 若命中 V11 30fps 透明 HTML 动态前景花字（全屏 1080x1920 argb .mov），直接走全屏叠加（跳过与底字幕复读的花字/前景贴纸/高重合大字）
+        is_poster_burst = str(elem.get("opening_mode") or "") == "store_poster_burst"
+        elem_txt_d = str(elem.get("text_or_asset") or elem.get("text") or "")
+        subs_entries_d = subs_data.get("entries") or []
+        _kc_var_d = str(elem.get("callout_variant") or "")
+        _is_dedupe_callout = (
+            elem_kind_d in ("flower_text", "stamp_tag")
+            or (elem_kind_d == "kinetic_callout" and _kc_var_d not in ("s06_vertical_poem", "s24_vertical_yellow"))
+        )
+
+        def _center_burst_high_ov() -> bool:
+            ft = _norm_cn(elem_txt_d)
+            if len(ft) < 2:
+                return False
+            ft_set = set(ft)
+            for sub in subs_entries_d:
+                if sub.get("suppressed"):
+                    continue
+                if float(sub.get("end_sec", 0.0)) <= s_t or float(sub.get("start_sec", 0.0)) >= e_t:
+                    continue
+                st = _norm_cn(sub.get("text"))
+                if not st:
+                    continue
+                if ft == st or st in ft or (ft in st and len(ft) >= len(st) * 0.65) or (sum(1 for ch in ft_set if ch in st) / float(len(ft_set))) >= 0.82:
+                    return True
+            return False
+
         if idx in v11_callout_mov_map and v11_callout_mov_map[idx].is_file():
-            if elem_kind_d in ("flower_text", "stamp_tag") and _flower_duplicates_subtitle(str(elem.get("text_or_asset") or elem.get("text") or ""), s_t, e_t, subs_data.get("entries") or []):
+            if (_is_dedupe_callout and _flower_duplicates_subtitle(elem_txt_d, s_t, e_t, subs_entries_d)) or (
+                not is_poster_burst and elem_kind_d == "center_burst_title" and (
+                    (style_id in _DEDUPE_MINIMAL_STYLES and _flower_duplicates_subtitle(elem_txt_d, s_t, e_t, subs_entries_d))
+                    or _center_burst_high_ov()
+                )
+            ):
                 continue
             prepared_pkg_ovs.append((idx, elem, v11_callout_mov_map[idx], 0, 0, s_t, e_t, None, False, True))
             continue
-        is_poster_burst = str(elem.get("opening_mode") or "") == "store_poster_burst"
         if (not is_poster_burst) and (
-            elem_kind_d in ("flower_text", "stamp_tag")
+            _is_dedupe_callout
             or (elem_kind_d == "center_burst_title" and style_id in _DEDUPE_MINIMAL_STYLES)
         ):
-            if _flower_duplicates_subtitle(str(elem.get("text_or_asset") or elem.get("text") or ""), s_t, e_t, subs_data.get("entries") or []):
+            if _flower_duplicates_subtitle(elem_txt_d, s_t, e_t, subs_entries_d):
                 continue
+        if (not is_poster_burst) and elem_kind_d == "center_burst_title" and _center_burst_high_ov():
+            continue
         ov_path: Path
         is_video_ov = False
         pw, ph = 400, 120
@@ -3164,7 +3229,9 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             def_x = max(SAFE_ZONE["x_min"], (CANVAS_WIDTH - pw) // 2)
             def_y = max(active_y_min, SAFE_ZONE["y_min"] + 40)
             is_behind_elem = (str(elem.get("z_layer") or "") == "behind_person") or (
-                style_id in ("style_10", "style_16") and elem_kind_s == "center_burst_title"
+                style_id in ("style_10", "style_16")
+                and elem_kind_s == "center_burst_title"
+                and str(elem.get("z_layer") or "") != "foreground"
             )
             avoid_faces = [] if is_behind_elem else _pad_faces_for_head_avoidance(_faces_at_time(s_t))
             px, py = _place_from_final_bbox(elem, pw, ph, zone_ov, (def_x, def_y), avoid_faces)
@@ -3242,9 +3309,15 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
     if (not preview) and prepared_pkg_ovs:
         for p_idx, p_elem, ov_p, bx, by, s_t, e_t, _br, _fi, _iv in prepared_pkg_ovs:
             z_layer_p = str(p_elem.get("z_layer") or "")
+            if z_layer_p == "foreground":
+                continue
             is_behind_person = (z_layer_p == "behind_person")
             is_center_burst = (str(p_elem.get("kind") or "") == "center_burst_title")
-            allow_auto_aroll = is_behind_person or (is_center_burst and style_id in ("style_10", "style_16"))
+            allow_auto_aroll = is_behind_person or (
+                is_center_burst
+                and style_id in ("style_10", "style_16")
+                and int(p_elem.get("callout_y") or by or 0) < 700
+            )
             if not (is_behind_person or is_center_burst):
                 continue
             cut_overlap = 0.0
@@ -3267,20 +3340,28 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
                         eligible = True
                 elif allow_auto_aroll and str(c_it.get("track_role") or "") == "a_roll" and l_mode in ("", "none"):
                     mp_c = str(c_it.get("media_path") or "")
-                    has_face_c = bool(faces_by_mp4.get(mp_c) or (Path(mp_c).is_file() and faces_by_mp4.get(str(Path(mp_c).resolve()))))
-                    if has_face_c:
-                        eligible = True
-                        clips_base[ci]["pip_layout"] = {
-                            "mode": "self_matting_behind_text",
-                            "cutout": True,
-                            "self_matting": True,
-                            "single_source": True,
-                            "fg_scale": 1.0,
-                            "outline_px": 0,
-                            "matting_quality": "accurate",
-                            "face_framing": "face_center",
-                            "back_overlays": [],
-                        }
+                    faces_c = faces_by_mp4.get(mp_c) or (Path(mp_c).is_file() and faces_by_mp4.get(str(Path(mp_c).resolve()))) or []
+                    if faces_c:
+                        valid_fc = [f for f in faces_c if int(f.get("w") or 0) > 0 and int(f.get("h") or 0) > 0]
+                        head_top_c = min((max(0, int(int(f["y"]) - 0.55 * int(f["h"]))) for f in valid_fc), default=CANVAS_HEIGHT)
+                        max_area_c = max(((float(f["w"]) * float(f["h"])) / float(CANVAS_WIDTH * CANVAS_HEIGHT) for f in valid_fc), default=0.0)
+                        elem_bb_h = int((p_elem.get("final_bbox") or p_elem.get("bbox") or {}).get("h") or 140)
+                        elem_y_eff = int(p_elem.get("callout_y") or by or 260)
+                        if max_area_c >= 0.10 and head_top_c < elem_y_eff + elem_bb_h * 0.55:
+                            eligible = False
+                        else:
+                            eligible = True
+                            clips_base[ci]["pip_layout"] = {
+                                "mode": "self_matting_behind_text",
+                                "cutout": True,
+                                "self_matting": True,
+                                "single_source": True,
+                                "fg_scale": 1.0,
+                                "outline_px": 0,
+                                "matting_quality": "accurate",
+                                "face_framing": "face_center",
+                                "back_overlays": [],
+                            }
                 if eligible:
                     cut_overlap += ov_l
                     matched_clips.append((ci, ov_s - c_s, ov_e - c_s, ov_s, ov_e))
@@ -3290,38 +3371,40 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
                 covered_spans: List[Tuple[float, float]] = []
                 for ci, rs_c, re_c, abs_s, abs_e in matched_clips:
                     c_s = float(clips_base[ci].get("timeline_in_sec") or 0.0)
+                    c_dur_i = max(0.04, float(clips_base[ci].get("timeline_out_sec") or 0.0) - c_s)
                     lay_new = dict(clips_base[ci].get("pip_layout") or {})
                     b_list = list(lay_new.get("back_overlays") or [])
                     b_list.append({
                         "path": str(ov_p),
                         "x": int(bx),
                         "y": int(by),
-                        "rel_start": round(rs_c, 4),
-                        "rel_end": round(re_c, 4),
+                        "rel_start": round(max(0.0, rs_c), 4),
+                        "rel_end": round(min(c_dur_i, max(rs_c + 0.04, re_c)), 4),
                         "ov_offset": round(max(0.0, c_s - s_t), 4),
                     })
                     lay_new["back_overlays"] = b_list
                     clips_base[ci]["pip_layout"] = lay_new
                     covered_spans.append((abs_s, abs_e))
-                # 缺口保护：若 [s_t, e_t] 中夹杂未走抠像的短 B-roll 片段，保留其对应的非遮挡补丁窗，防止文字半途闪灭
-                covered_spans.sort()
-                cur_u = s_t
-                for cs_u, ce_u in covered_spans:
-                    if cs_u - cur_u >= 0.25:
+                # 单句型 behind_person 花字严禁通过 extra_uncovered_overlays 跨句/跨镜泄出到后续 b_roll
+                if not is_behind_person:
+                    covered_spans.sort()
+                    cur_u = s_t
+                    for cs_u, ce_u in covered_spans:
+                        if cs_u - cur_u >= 0.25:
+                            extra_uncovered_overlays.append((
+                                ov_p,
+                                int(round(bx * scale_k)),
+                                int(round(by * scale_k)),
+                                cur_u, cs_u, _br, False, _iv,
+                            ))
+                        cur_u = max(cur_u, ce_u)
+                    if e_t - cur_u >= 0.25:
                         extra_uncovered_overlays.append((
                             ov_p,
                             int(round(bx * scale_k)),
                             int(round(by * scale_k)),
-                            cur_u, cs_u, _br, False, _iv,
+                            cur_u, e_t, _br, False, _iv,
                         ))
-                    cur_u = max(cur_u, ce_u)
-                if e_t - cur_u >= 0.25:
-                    extra_uncovered_overlays.append((
-                        ov_p,
-                        int(round(bx * scale_k)),
-                        int(round(by * scale_k)),
-                        cur_u, e_t, _br, False, _iv,
-                    ))
             elif is_behind_person:
                 fallback_lower_idxs.add(p_idx)
     edl_for_base["clips"] = clips_base
@@ -3404,17 +3487,8 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
                 "end_sec": round(e_t, 3),
                 **sub_meta,
             })
-        # 同步写入 .key 指纹，供 export_jianying.py 零重复渲染直接命中字幕 PNG 缓存
-        sub_cache_key = compute_segment_cache_key({
-            "text": sub.get("text"),
-            "words": sub.get("words"),
-            "tpl": tpl,
-            "font_path": font_path,
-            "shadow_boost": sub_meta.get("shadow_boost"),
-            "stroke_extra": sub_meta.get("stroke_extra"),
-            "bg_pill_applied": bool(sub_meta.get("bg_pill_applied")),
-        })
-        (work_dir / f"sub_{idx:03d}.key").write_text(sub_cache_key, encoding="utf-8")
+        # 同步写入 .key 指纹与自适应参数元数据，供 export_jianying.py 零重复渲染直接命中字幕 PNG 缓存
+        write_subtitle_cache_key(work_dir, idx, sub, tpl, font_path, sub_meta)
         px, py = _place_for(sw_px, sh_px)
         overlays.append((
             _scale_png_for_preview(sub_png, f"s{idx}"),

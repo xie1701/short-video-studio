@@ -38,6 +38,7 @@ from common import (
     find_commercial_font,
     find_source_font,
     get_cached_font,
+    load_style_applied,
     load_subtitle_templates,
     maybe_reexec_in_venv,
     parse_manifest_faces,
@@ -434,8 +435,9 @@ def _pseg_cut_clean(
         atomic_spans.append((a, b, flag))
 
     for tm in hard_prot:
+        tm_flag = "mq" if _NUM_UNIT_PRESPLIT_RE.fullmatch(tm) else "nz"
         for m in re.finditer(re.escape(tm), s):
-            _claim(m.start(), m.end(), "nz")
+            _claim(m.start(), m.end(), tm_flag)
     for m_hyph in _HYPHEN_ASCII_TOKEN_RE.finditer(s):
         _claim(m_hyph.start(), m_hyph.end(), "nz")
     for m_alnum in _ALNUM_MIXED_TOKEN_RE.finditer(s):
@@ -1024,6 +1026,10 @@ def dp_segment_short_lines(
         tok_before_len[_end_p] = len(_w_p)
         tok_after_word[_cursor_p] = _w_p
         tok_before_word[_end_p] = _w_p
+        if _flag_p in {"mq", "m"} and len(_w_p) >= 2 and (
+            _w_p[0] in (_DEMO_ORD_MQ_START | {"头"}) or _w_p[0].isdigit()
+        ):
+            prot_spans.append((_cursor_p, _end_p))
         _cursor_p = _end_p
 
     # 通用形态句法保护（无特定片源字面词）：重叠量词「一XX」、代词+自己/哋、通用「NP+的/嘅+单字名」
@@ -4654,18 +4660,22 @@ def run_step5(
     ]
     templates = load_subtitle_templates()
     if not template_id or template_id not in templates:
-        template_id = "store_bold_yellow" if track == "store" else "creator_clean_white"
-    tpl = templates[template_id]
+        _inferred_tid = load_style_applied(pipeline_dir) or str(edl.get("style_id") or "")
+        if _inferred_tid and _inferred_tid in templates:
+            template_id = _inferred_tid
+        else:
+            template_id = "store_bold_yellow" if track == "store" else "creator_clean_white"
+    base_tpl = dict(templates[template_id])
     # 字体优先级：源模版原版字体（放 assets/style_spectrum/fonts/<style_id>/）> 可商用替代
-    source_font_family = tpl.get("source_font_family") or (tpl.get("font_substitution") or {}).get("source_font")
-    source_font = find_source_font(source_font_family, template_id, tpl.get("font_candidates"))
+    source_font_family = base_tpl.get("source_font_family") or (base_tpl.get("font_substitution") or {}).get("source_font")
+    source_font = find_source_font(source_font_family, template_id, base_tpl.get("font_candidates"))
     exact_font = bool(source_font)
-    font_path = source_font or find_commercial_font(tpl.get("font_candidates"), verified_only=True) or find_commercial_font()
-    strip_punct = bool(tpl.get("punct_stripped", True))
+    font_path = source_font or find_commercial_font(base_tpl.get("font_candidates"), verified_only=True) or find_commercial_font()
+    strip_punct = bool(base_tpl.get("punct_stripped", True))
 
     entries: List[Dict[str, Any]] = []
     ass_dialogues: List[str] = []
-    kw_hex_bgr = tpl["keyword_color"].lstrip("#")
+    kw_hex_bgr = base_tpl["keyword_color"].lstrip("#")
     ass_kw_color = f"&H00{kw_hex_bgr[4:6]}{kw_hex_bgr[2:4]}{kw_hex_bgr[0:2]}&"
 
     raw_intel_p = pipeline_dir / "00_raw_intel.json"
@@ -4703,20 +4713,21 @@ def run_step5(
             _truth_sub_patch = dict(get_visual_truth(template_id).get("subtitle_patch") or {})
         except Exception:
             _truth_sub_patch = {}
+    render_tpl = dict(base_tpl)
     if _truth_sub_patch:
-        tpl = {**tpl, **_truth_sub_patch}
-        kw_hex_bgr = str(tpl.get("keyword_color") or "#FFE28A").lstrip("#")
+        render_tpl = {**render_tpl, **_truth_sub_patch}
+        kw_hex_bgr = str(render_tpl.get("keyword_color") or "#FFE28A").lstrip("#")
         if len(kw_hex_bgr) >= 6:
             ass_kw_color = f"&H00{kw_hex_bgr[4:6]}{kw_hex_bgr[2:4]}{kw_hex_bgr[0:2]}&"
-    tpl_char_cap = max(8, int(tpl.get("max_chars_hard", 96)))
-    base_fs = int(_truth_sub_patch.get("font_size") or tpl.get("font_size", 62))
+    tpl_char_cap = max(8, int(render_tpl.get("max_chars_hard", 96)))
+    base_fs = int(_truth_sub_patch.get("font_size") or render_tpl.get("font_size", 62))
     _line_px = SUBTITLE_SYMMETRIC_MAX_W - 8
     _chars_by_font = max(4, int(SUBTITLE_SYMMETRIC_MAX_W // max(1, base_fs)))
-    _cfg_max_chars = int(_truth_sub_patch.get("max_chars_per_line") or tpl.get("max_chars_per_line", 10))
+    _cfg_max_chars = int(_truth_sub_patch.get("max_chars_per_line") or render_tpl.get("max_chars_per_line", 10))
     tpl_max_chars = max(4, min(tpl_char_cap, _cfg_max_chars, _chars_by_font))
-    kw_scale_f = float(_truth_sub_patch.get("keyword_scale") or tpl.get("keyword_scale", 1.133))
+    kw_scale_f = float(_truth_sub_patch.get("keyword_scale") or render_tpl.get("keyword_scale", 1.133))
     eff_measure_fs = base_fs
-    dual_banner = bool(tpl.get("dual_line_banner"))
+    dual_banner = bool(render_tpl.get("dual_line_banner"))
     def _faces_for_window(st_s: float, en_s: float) -> List[Dict[str, Any]]:
         out_f: List[Dict[str, Any]] = []
         for c in edl.get("clips", []):
@@ -4776,7 +4787,7 @@ def run_step5(
                     active_faces.extend(faces_by_mp4.get(str(c.get("media_path", "")), []))
             ch_kws = [k for k in (ch.get("keywords") or []) if str(k).strip() and str(k).strip() in str(ch["text"])]
             final_bbox, face_avoid_dy = _compute_authoritative_subtitle_bbox(
-                ch["text"], tpl, font_path, active_faces, keywords=ch_kws, terms=prot_terms,
+                ch["text"], render_tpl, font_path, active_faces, keywords=ch_kws, terms=prot_terms,
             )
             safe_ok, safe_msg = check_bbox_in_safe_zone(final_bbox)
             suppressed = False
@@ -4875,7 +4886,7 @@ def run_step5(
             raw_ch_kws = ch.get("keywords", sent_eff.get("keywords", []))
             ch_kws = [k for k in raw_ch_kws if str(k).strip() and str(k).strip() in str(ch["text"])]
             final_bbox, face_avoid_dy = _compute_authoritative_subtitle_bbox(
-                ch["text"], tpl, font_path, active_faces, keywords=ch_kws, terms=sent_prot,
+                ch["text"], render_tpl, font_path, active_faces, keywords=ch_kws, terms=sent_prot,
             )
             safe_ok, safe_msg = check_bbox_in_safe_zone(final_bbox)
 
@@ -4985,7 +4996,7 @@ def run_step5(
                     cur_e["words"] = list(cur_e.get("words") or []) + list(nxt_e.get("words") or [])
                     cur_e["keywords"] = list(dict.fromkeys(list(cur_e.get("keywords") or []) + list(nxt_e.get("keywords") or [])))
                     _merge_sids(cur_e, nxt_e)
-                    bb0, dy0 = _compute_authoritative_subtitle_bbox(cur_e["text"], tpl, font_path, _faces_for_window(float(cur_e["start_sec"]), float(cur_e["end_sec"])), keywords=cur_e.get("keywords"), terms=prot_terms)
+                    bb0, dy0 = _compute_authoritative_subtitle_bbox(cur_e["text"], render_tpl, font_path, _faces_for_window(float(cur_e["start_sec"]), float(cur_e["end_sec"])), keywords=cur_e.get("keywords"), terms=prot_terms)
                     cur_e["bbox"] = cur_e["final_bbox"] = bb0
                     cur_e["face_avoid_dy"] = int(dy0)
                     cur_e["safe_zone_ok"], cur_e["safe_msg"] = check_bbox_in_safe_zone(bb0)
@@ -5006,7 +5017,7 @@ def run_step5(
                     if nw and nw[0].get("start_sec") is not None:
                         nxt_e["start_sec"] = round(float(nw[0]["start_sec"]), 4)
                 _merge_sids(cur_e, nxt_e)
-                bb0, dy0 = _compute_authoritative_subtitle_bbox(cur_e["text"], tpl, font_path, _faces_for_window(float(cur_e["start_sec"]), float(cur_e["end_sec"])), keywords=cur_e.get("keywords"), terms=prot_terms)
+                bb0, dy0 = _compute_authoritative_subtitle_bbox(cur_e["text"], render_tpl, font_path, _faces_for_window(float(cur_e["start_sec"]), float(cur_e["end_sec"])), keywords=cur_e.get("keywords"), terms=prot_terms)
                 cur_e["bbox"] = cur_e["final_bbox"] = bb0
                 cur_e["face_avoid_dy"] = int(dy0)
                 cur_e["safe_zone_ok"], cur_e["safe_msg"] = check_bbox_in_safe_zone(bb0)
@@ -5021,13 +5032,13 @@ def run_step5(
                     n2["words"] = list(nxt_e.get("words") or []) + list(n2.get("words") or [])
                     n2["keywords"] = list(dict.fromkeys(list(nxt_e.get("keywords") or []) + list(n2.get("keywords") or [])))
                     _merge_sids(n2, nxt_e)
-                    bb2, dy2 = _compute_authoritative_subtitle_bbox(n2["text"], tpl, font_path, _faces_for_window(float(n2["start_sec"]), float(n2["end_sec"])), keywords=n2.get("keywords"), terms=prot_terms)
+                    bb2, dy2 = _compute_authoritative_subtitle_bbox(n2["text"], render_tpl, font_path, _faces_for_window(float(n2["start_sec"]), float(n2["end_sec"])), keywords=n2.get("keywords"), terms=prot_terms)
                     n2["bbox"] = n2["final_bbox"] = bb2
                     n2["face_avoid_dy"] = int(dy2)
                     n2["safe_zone_ok"], n2["safe_msg"] = check_bbox_in_safe_zone(bb2)
                     entries.pop(k_cross + 1)
                     continue
-                bb1, dy1 = _compute_authoritative_subtitle_bbox(nxt_e["text"], tpl, font_path, _faces_for_window(float(nxt_e["start_sec"]), float(nxt_e["end_sec"])), keywords=nxt_e.get("keywords"), terms=prot_terms)
+                bb1, dy1 = _compute_authoritative_subtitle_bbox(nxt_e["text"], render_tpl, font_path, _faces_for_window(float(nxt_e["start_sec"]), float(nxt_e["end_sec"])), keywords=nxt_e.get("keywords"), terms=prot_terms)
                 nxt_e["bbox"] = nxt_e["final_bbox"] = bb1
                 nxt_e["face_avoid_dy"] = int(dy1)
                 nxt_e["safe_zone_ok"], nxt_e["safe_msg"] = check_bbox_in_safe_zone(bb1)
@@ -5069,7 +5080,7 @@ def run_step5(
             f"{{\\q2\\an5\\pos({ass_cx},{ass_cy})}}{ass_text}"
         )
 
-    safe_ass_style = _build_safe_ass_style(tpl["ass_style"], font_path, font_size=base_fs)
+    safe_ass_style = _build_safe_ass_style(render_tpl["ass_style"], font_path, font_size=base_fs)
     ass_content = "\n".join([
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -5091,9 +5102,15 @@ def run_step5(
     (pipeline_dir / "05_subtitles.ass").write_text(ass_content, encoding="utf-8")
 
     # 同步导出纯净单行 SRT 与逐行断句检查报告（含字/秒节奏与保护词防拆核验）
+    # 注意：style_02 等动态舞台模式虽关闭画面底部硬字幕烧录（_kinetic_stage_suppressed=True），
+    # 但外挂 05_subtitles.srt 仍必须完整导出全部台词与精确时间轴，绝不可输出 0 字节文件。
     srt_lines: List[str] = []
     check_lines: List[str] = [f"字幕模板：{template_id} | 总条数：{len(entries)} | 让位挂起：{suppressed_count}", ""]
-    active_entries = [e for e in entries if not e.get("suppressed")]
+    active_entries = [
+        e for e in entries
+        if str(e.get("text") or "").strip()
+        and (_kinetic_stage_suppressed or not e.get("suppressed") or e.get("suppress_reason") == "kinetic_typography_stage")
+    ]
     for s_idx, ent in enumerate(active_entries, start=1):
         srt_lines.append(f"{s_idx}\n{fmt_srt_time(ent['start_sec'])} --> {fmt_srt_time(ent['end_sec'])}\n{ent['text']}\n")
         dur_e = max(0.05, float(ent["end_sec"]) - float(ent["start_sec"]))
@@ -5113,15 +5130,15 @@ def run_step5(
                 if m.start() < cut_i < m.end():
                     broken_terms.append(f"{a['id']}/{b['id']} 拆开了「{tm}」")
     check_lines.append("\n保护词防拆检查：" + ("通过" if not broken_terms else "；".join(broken_terms)))
-    (pipeline_dir / "05_subtitles.srt").write_text("\n".join(srt_lines), encoding="utf-8")
+    (pipeline_dir / "05_subtitles.srt").write_text("\n".join(srt_lines) + ("\n" if srt_lines else ""), encoding="utf-8")
     (pipeline_dir / "05_subtitle_check.txt").write_text("\n".join(check_lines) + "\n", encoding="utf-8")
 
     out_json = {
         "step": "05_subtitles",
         "template_id": template_id,
-        "template_name": tpl["name"],
+        "template_name": base_tpl["name"],
         "font_path": font_path,
-        "font_license": tpl["license"],
+        "font_license": base_tpl["license"],
         "font_source_family": source_font_family,
         "font_exact_match": exact_font,
         "exact_1to1_hint": (
@@ -5130,7 +5147,8 @@ def run_step5(
             "当前为可商用替代字体；把源模版字体放进 assets/style_spectrum/fonts/"
             f"{template_id}/ 即可按原版字形渲染"
         ),
-        "template_config": tpl,
+        "template_config": base_tpl,
+        **({"truth_subtitle_patch": _truth_sub_patch} if _truth_sub_patch else {}),
         "count": len(entries),
         "suppressed_count": suppressed_count,
         "kinetic_stage_suppressed": _kinetic_stage_suppressed,

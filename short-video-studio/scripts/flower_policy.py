@@ -67,7 +67,8 @@ _BAD_HEAD = ("我哋", "我们", "我", "你", "嘅", "的", "仲", "就", "系"
              "𠮶", "所以", "但是", "因为", "然后", "大家", "呢个", "这个",
              # 问句开头：花字不能是半句提问（"唔知道大家…"）
              "唔知道", "不知道", "知唔知", "你知唔知", "点解")
-_BAD_TAIL = ("嘅", "的", "了", "把", "跟", "同", "和", "就", "系", "都", "仲", "呀", "啦", "嘛", "呢", "啊")
+_BAD_TAIL = ("嘅", "的", "了", "把", "跟", "同", "和", "就", "系", "都", "仲", "呀", "啦", "嘛", "呢", "啊",
+             "是", "在", "地", "得", "着", "过", "被", "给", "与", "向", "从")
 TRIGGER_ALLOW_SHARE = 0.10
 
 
@@ -80,7 +81,7 @@ def text_quality_issue(text: str) -> str:
         return f"以口语虚词开头（{t}），是半截子"
     if any(t.startswith(h) for h in _BAD_HEAD):
         return f"以口语虚词开头（{t[:3]}…），读者看到的是半句"
-    if any(t.endswith(tl) for tl in _BAD_TAIL):
+    if any(t.endswith(tl) for tl in _BAD_TAIL) and not t.endswith("实事求是"):
         return f"以虚词结尾（…{t[-1]}），是半截子"
     return ""
 
@@ -253,7 +254,13 @@ class FlowerPolicy:
             if hold <= 0:
                 hold = min(self.hold_max, max(self.hold_min, 0.28 * max(1, len(ntext)) + 0.9))
             hold = max(self.hold_min, min(self.hold_max, hold))
-            end = round(min(duration, t + hold), 3)
+            end_cap = duration
+            if cand.get("sentence_end_sec") is not None:
+                try:
+                    end_cap = min(end_cap, float(cand["sentence_end_sec"]))
+                except (TypeError, ValueError):
+                    pass
+            end = round(min(end_cap, t + hold), 3)
             if end - t < HARD_MIN_HOLD_SEC:
                 drop("hold_too_short", trigger, f"停留 {end - t:.2f}s < {HARD_MIN_HOLD_SEC}s（会闪一下）")
                 continue

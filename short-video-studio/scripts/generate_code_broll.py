@@ -127,9 +127,10 @@ def resolve_style_palette(
     style_id: Optional[str],
     track: str = "store",
     register: Optional[str] = None,
+    prefer_dark: bool = False,
 ) -> Dict[str, Any]:
     """根据视觉语域 (B6) / 风格谱 ID / 轨道返回专属排版色板与字体候选。"""
-    if register == "warm_food":
+    if register == "warm_food" and not prefer_dark:
         return {
             "archetype_id": "register_warm_food",
             "bg_hex": "#FAF4E8",
@@ -143,7 +144,7 @@ def resolve_style_palette(
             "font_candidates": None,
             "is_light": True,
         }
-    if register == "craft_paper":
+    if register == "craft_paper" and not prefer_dark:
         return {
             "archetype_id": "register_craft_paper",
             "bg_hex": "#F4EFE6",
@@ -208,16 +209,19 @@ def resolve_style_palette(
         rgb = hex_to_rgba(acc_h, (255, 213, 79, 255))[:3]
         return "#FFFFFF" if contrast_ratio((255, 255, 255), rgb) >= contrast_ratio((15, 23, 42), rgb) else "#0F172A"
 
-    # 数据驱动判定亮底/暗底：优先读色板测量均值 y_mean_255 或主背景亮度 (>= 165)，并结合流派兜底
+    # 数据驱动判定亮底/暗底：优先读色板测量均值 y_mean_255 或主背景亮度 (>= 165)，并结合流派兜底；
+    # 若上游显式锁定深色模式 (prefer_dark=True)，禁止强插亮白/米白板破坏主题视觉一致性
     bg_y_meas = cl.get("bg_y_mean_255")
-    if bg_y_meas is not None:
+    if prefer_dark:
+        is_light_style = False
+    elif bg_y_meas is not None:
         is_light_style = float(bg_y_meas) >= 165.0
     elif top5:
         is_light_style = _luma_255(top5[0]) >= 165.0
     else:
         is_light_style = (arch == "arch_06_paper_stopmotion") or (style_id in ("style_05", "style_12", "style_18"))
 
-    if arch == "arch_06_paper_stopmotion" or style_id == "style_05":
+    if not prefer_dark and (arch == "arch_06_paper_stopmotion" or style_id == "style_05"):
         acc_h = "#B91C1C" if contrast_ratio((185, 28, 28), (244, 239, 230)) >= 4.5 else "#DC2626"
         return {
             "archetype_id": arch,
@@ -232,7 +236,7 @@ def resolve_style_palette(
             "font_candidates": f_cands,
             "is_light": True,
         }
-    if is_light_style:
+    if not prefer_dark and is_light_style:
         cand_acc = kw_col if contrast_ratio(hex_to_rgba(kw_col, 255)[:3], (246, 245, 240)) >= 3.2 else "#111827"
         return {
             "archetype_id": arch,
@@ -246,6 +250,21 @@ def resolve_style_palette(
             "border_hex": "#D1D5DB",
             "font_candidates": f_cands,
             "is_light": True,
+        }
+    if prefer_dark and (arch == "arch_06_paper_stopmotion" or style_id in ("style_05", "style_12", "style_18")):
+        cand_acc = kw_col if contrast_ratio(hex_to_rgba(kw_col, 255)[:3], (11, 15, 23)) >= 4.5 else default_acc
+        return {
+            "archetype_id": arch or "dark_unified",
+            "bg_hex": "#0E121B",
+            "card_bg_hex": "#161C29",
+            "grid_hex": "#1E2638",
+            "title_hex": "#F8FAFC",
+            "sub_hex": "#94A3B8",
+            "accent_hex": cand_acc,
+            "badge_text_hex": _pick_badge_fg(cand_acc),
+            "border_hex": "#2A344B",
+            "font_candidates": f_cands,
+            "is_light": False,
         }
     if arch == "arch_05_cinema_slow_space":
         acc_h = kw_col if (kw_col.upper() != "#FFFFFF" and contrast_ratio(hex_to_rgba(kw_col, 255)[:3], (17, 17, 19)) >= 4.5) else "#E6C67A"
@@ -312,6 +331,17 @@ def _format_chart_value(val: float, ratio_p: float, unit: str) -> str:
     return f"{num_str}{unit}"
 
 
+def _mix_hex(hex_a: str, hex_b: str, t: float) -> str:
+    """线性混合两个 #RRGGBB 色值，用于生成与风格谱协调的层次渐变与高亮色。"""
+    ra, ga, ba, _ = hex_to_rgba(hex_a, (24, 24, 28, 255))
+    rb, gb, bb, _ = hex_to_rgba(hex_b, (255, 255, 255, 255))
+    w = max(0.0, min(1.0, float(t)))
+    r = int(round(ra + (rb - ra) * w))
+    g = int(round(ga + (gb - ga) * w))
+    b = int(round(ba + (bb - ba) * w))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
 def render_broll_clip_pillow(
     output_mp4: Path,
     mode: str,
@@ -325,6 +355,8 @@ def render_broll_clip_pillow(
     track: str = "store",
     register: Optional[str] = None,
     anchor_delay_sec: float = 0.15,
+    prefer_dark: bool = False,
+    pip_corner: Optional[str] = None,
 ) -> Path:
     """用 Pillow 绘制矢量缓动卡片，通过 rawvideo pipe:0 直推 FFmpeg 并复用背景图与尾帧 bytes，提速 10×。"""
     from PIL import Image, ImageDraw, ImageFont
@@ -334,15 +366,17 @@ def render_broll_clip_pillow(
         raise RuntimeError("需要 ffmpeg 编码补镜视频。")
 
     duration_sec = max(2.6, float(duration_sec))
-    pal = resolve_style_palette(style_id, track=track, register=register)
+    eff_prefer_dark = bool(prefer_dark) or bool(bg_hex and (0.2126 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[2]) < 120.0)
+    pal = resolve_style_palette(style_id, track=track, register=register, prefer_dark=eff_prefer_dark)
     use_bg = bg_hex or pal["bg_hex"]
     use_accent = accent_hex or pal["accent_hex"]
     card_bg = pal["card_bg_hex"]
-    grid_col = pal["grid_hex"]
+    grid_col = _mix_hex(use_bg, pal["title_hex"], 0.12) if pal.get("is_light") else pal["grid_hex"]
     title_col = pal["title_hex"]
     sub_col = pal["sub_hex"]
-    border_col = pal["border_hex"]
+    border_col = _mix_hex(pal["border_hex"], use_accent, 0.25) if pal.get("is_light") else pal["border_hex"]
     badge_txt_col = pal["badge_text_hex"]
+    pip_tr = str(pip_corner or "").lower() == "tr"
 
     font_path = find_commercial_font(pal.get("font_candidates"))
     f_badge = get_cached_font(font_path, 26) or ImageFont.load_default()
@@ -367,20 +401,38 @@ def render_broll_clip_pillow(
     }
 
     safe_right = SAFE_ZONE["x_max"] - 24  # 856px 严格留边
-    max_title_w = safe_right - 88         # 768px
+    panel_left = 72 if pip_tr else 88
+    max_title_w = safe_right - panel_left
+    title_fit_w = min(max_title_w, 576) if pip_tr else max_title_w
 
-    # 预渲染静态背景+网格图层，避免每帧重绘
-    base_bg = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), use_bg)
+    # 预渲染静态背景+全画幅网格+底部视觉摘要带，避免每帧重绘
+    stage_bg = _mix_hex(use_bg, pal["border_hex"], 0.24) if pal.get("is_light") else use_bg
+    base_bg = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), stage_bg)
     bg_draw = ImageDraw.Draw(base_bg)
-    for gx in range(88, 860, 130):
-        bg_draw.line([(gx, 190), (gx, 1440)], fill=grid_col, width=1)
-    for gy in range(210, 1440, 130):
-        bg_draw.line([(72, gy), (safe_right, gy)], fill=grid_col, width=1)
-    mode_tag = mode_tags.get(mode, "重点提示")
-    bg_draw.rounded_rectangle([88, 224, 290, 276], radius=12, fill=use_accent)
-    bg_draw.text((189, 250), mode_tag, fill=badge_txt_col, font=f_badge, anchor="mm")
+    for gx in range(72, CANVAS_WIDTH, 110):
+        bg_draw.line([(gx, 0), (gx, CANVAS_HEIGHT)], fill=grid_col, width=1)
+    for gy in range(80, CANVAS_HEIGHT, 110):
+        bg_draw.line([(0, gy), (CANVAS_WIDTH, gy)], fill=grid_col, width=1)
+    # 柔和编辑框线，避开底部字幕带与右上角画中画圆窗（x>=690, y<=550）
+    frame_tint = _mix_hex(use_bg, "#FFFFFF", 0.35) if pal.get("is_light") else _mix_hex(use_bg, "#FFFFFF", 0.03)
+    if pip_tr:
+        bg_draw.rounded_rectangle([52, 184, 668, 532], radius=24, fill=frame_tint, outline=border_col, width=2)
+        bg_draw.rounded_rectangle([52, 560, safe_right + 18, 1188], radius=24, fill=frame_tint, outline=border_col, width=2)
+    else:
+        bg_draw.rounded_rectangle([56, 184, safe_right + 18, 1176], radius=24, fill=frame_tint, outline=border_col, width=2)
+    # 底部视觉进度摘要带（避开 1180..1468 字幕带）
+    summary_y = 1484
+    bg_draw.rounded_rectangle([panel_left, summary_y, safe_right, summary_y + 72], radius=18, fill=card_bg, outline=border_col, width=2)
+    bg_draw.rounded_rectangle([panel_left + 16, summary_y + 18, panel_left + 26, summary_y + 54], radius=5, fill=use_accent)
+    sum_lbl = f"{mode_tags.get(mode, '重点提示')} · 共 {max(1, min(4, len(items)))} 项拆解"
+    fs_sum, ts_sum = _fit_single_line(bg_draw, sum_lbl, font_path, 26, max_title_w - 80, min_size=20)
+    bg_draw.text((panel_left + 44, summary_y + 36), ts_sum, fill=sub_col, font=fs_sum, anchor="lm")
 
-    f_title, fit_title = _fit_single_line(bg_draw, title, font_path, 60, max_title_w, min_size=34)
+    mode_tag = mode_tags.get(mode, "重点提示")
+    bg_draw.rounded_rectangle([panel_left, 224, panel_left + 202, 276], radius=12, fill=use_accent)
+    bg_draw.text((panel_left + 101, 250), mode_tag, fill=badge_txt_col, font=f_badge, anchor="mm")
+
+    f_title, fit_title = _fit_single_line(bg_draw, title, font_path, 50 if pip_tr else 60, title_fit_w, min_size=32)
 
     cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
@@ -409,15 +461,18 @@ def render_broll_clip_pillow(
             tp = 0.35 + 0.65 * damped_spring(t_sec, t0=0.0, freq=2.4, zeta=0.62)
             tp_clamped = max(0.0, min(1.0, tp))
             ty = int(340 + (1.0 - tp) * 26)
-            draw.text((88, ty), fit_title, fill=title_col, font=f_title)
-            draw.rectangle([88, ty + 84, 88 + int(min(max_title_w, 620) * tp_clamped), ty + 90], fill=use_accent)
+            draw.text((panel_left, ty), fit_title, fill=title_col, font=f_title)
+            draw.rectangle([panel_left, ty + 84, panel_left + int(min(title_fit_w, 500 if pip_tr else 620) * tp_clamped), ty + 90], fill=use_accent)
 
             if mode == "proportion":
-                raw_vals = [max(1.0, float(it.get("value") or 1.0)) for it in items[:4]]
+                show_prop = items[:4]
+                raw_vals = [max(1.0, float(it.get("value") or 1.0)) for it in show_prop]
                 tot_v = max(1e-5, sum(raw_vals))
                 pcts = [v * 100.0 / tot_v for v in raw_vals]
                 p_bar = max(0.0, min(1.0, damped_spring(t_sec, t0=anchor_delay_sec, freq=2.0, zeta=0.65)))
-                bar_x0, bar_x1, bar_y0, bar_y1 = 88, safe_right, 480, 566
+                bar_y0 = 574 if pip_tr else 480
+                bar_y1 = bar_y0 + (68 if len(show_prop) >= 4 else 82)
+                bar_x0, bar_x1 = panel_left, safe_right
                 draw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=18, fill=card_bg, outline=border_col, width=2)
                 seg_colors = ["#B45309", "#1D4ED8", "#047857", "#6D28D9"] if pal.get("is_light") else [use_accent, "#38BDF8", "#34D399", "#E879F9"]
                 cur_x = bar_x0 + 8
@@ -436,128 +491,149 @@ def render_broll_clip_pillow(
                         draw.rounded_rectangle([cur_x, bar_y0 + 10, ex, bar_y1 - 10], radius=12, fill=seg_colors[si % len(seg_colors)])
                     cur_x = ex + gap_w
 
-                for idx, (it, pct) in enumerate(zip(items[:3], pcts[:3])):
+                p_card_h = 108 if (pip_tr and len(show_prop) >= 4) else (116 if len(show_prop) >= 4 else 148)
+                p_step = 120 if (pip_tr and len(show_prop) >= 4) else (132 if len(show_prop) >= 4 else 172)
+                p_start_y = bar_y1 + 18
+                for idx, (it, pct) in enumerate(zip(show_prop, pcts)):
                     p_c = max(0.0, min(1.0, stagger_progress(t_sec, idx, base_t0=anchor_delay_sec, step_sec=0.12)))
                     if p_c <= 0.02:
                         continue
-                    cy = 600 + idx * 172
-                    draw.rounded_rectangle([88, cy, safe_right, cy + 148], radius=16, fill=card_bg, outline=border_col, width=2)
-                    draw.rounded_rectangle([104, cy + 28, 120, cy + 120], radius=6, fill=seg_colors[idx % len(seg_colors)])
-                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 38, safe_right - 300)
-                    draw.text((142, cy + 36), tl, fill=title_col, font=fl)
+                    cy = p_start_y + idx * p_step
+                    draw.rounded_rectangle([panel_left, cy, safe_right, cy + p_card_h], radius=16, fill=card_bg, outline=border_col, width=2)
+                    draw.rounded_rectangle([panel_left + 16, cy + 20, panel_left + 30, cy + p_card_h - 20], radius=6, fill=seg_colors[idx % len(seg_colors)])
+                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 34 if p_card_h < 130 else 38, safe_right - panel_left - 212)
+                    draw.text((panel_left + 54, cy + (20 if p_card_h < 130 else 36)), tl, fill=title_col, font=fl)
                     if it.get("subtitle"):
-                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 28, safe_right - 300)
-                        draw.text((142, cy + 92), ts_txt, fill=sub_col, font=fs)
-                    draw.text((safe_right - 32, cy + 74), f"{int(round(pct * p_c))}%", fill=seg_colors[idx % len(seg_colors)], font=f_num_big, anchor="rm")
+                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 25 if p_card_h < 130 else 28, safe_right - panel_left - 212)
+                        draw.text((panel_left + 54, cy + (66 if p_card_h < 130 else 92)), ts_txt, fill=sub_col, font=fs)
+                    draw.text((safe_right - 32, cy + p_card_h // 2), f"{int(round(pct * p_c))}%", fill=seg_colors[idx % len(seg_colors)], font=f_num_big, anchor="rm")
 
             elif mode == "day_night":
+                dn_base = 574 if pip_tr else 490
                 for idx, it in enumerate(items[:2]):
                     delay = anchor_frames + idx * 10
                     p_c = ease_out_cubic((fi - delay) / 10.0)
                     if p_c <= 0.02:
                         continue
-                    cy = 490 + idx * 340
+                    cy = dn_base + idx * (300 if pip_tr else 320)
                     tag_bg = "#D97706" if idx == 0 else "#1E3A8A"
                     tag_lbl = str(it.get("tag") or ("昼 · 日间档" if idx == 0 else "夜 · 晚市档"))[:10]
-                    draw.rounded_rectangle([88, cy, safe_right, cy + 240], radius=22, fill=card_bg, outline=border_col, width=2)
-                    draw.rounded_rectangle([116, cy + 26, 310, cy + 74], radius=12, fill=tag_bg)
-                    draw.text((213, cy + 50), tag_lbl, fill="#FFFFFF", font=f_badge, anchor="mm")
-                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 38, safe_right - 148)
-                    draw.text((116, cy + 104), tl, fill=title_col, font=fl)
+                    draw.rounded_rectangle([panel_left, cy, safe_right, cy + 240], radius=22, fill=card_bg, outline=border_col, width=2)
+                    draw.rounded_rectangle([panel_left + 28, cy + 26, panel_left + 222, cy + 74], radius=12, fill=tag_bg)
+                    draw.text((panel_left + 125, cy + 50), tag_lbl, fill="#FFFFFF", font=f_badge, anchor="mm")
+                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 38, safe_right - panel_left - 60)
+                    draw.text((panel_left + 28, cy + 104), tl, fill=title_col, font=fl)
                     if it.get("subtitle"):
-                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 28, safe_right - 148)
-                        draw.text((116, cy + 166), ts_txt, fill=sub_col, font=fs)
+                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 28, safe_right - panel_left - 60)
+                        draw.text((panel_left + 28, cy + 166), ts_txt, fill=sub_col, font=fs)
                     if idx == 0 and len(items) >= 2:
-                        draw.line([(472, cy + 248), (472, cy + 324)], fill=use_accent, width=6)
-                        draw.polygon([(454, cy + 308), (490, cy + 308), (472, cy + 332)], fill=use_accent)
+                        draw.line([(472, cy + 248), (472, cy + 288 if pip_tr else cy + 308)], fill=use_accent, width=6)
+                        tip_y = cy + (298 if pip_tr else 318)
+                        draw.polygon([(454, tip_y - 24), (490, tip_y - 24), (472, tip_y)], fill=use_accent)
 
             elif mode == "chips":
-                static_chip_text_w = safe_right - 236
+                static_chip_text_w = safe_right - panel_left - 148
+                ch_base = 574 if pip_tr else 500
+                ch_h = 122 if (pip_tr and len(items[:4]) >= 4) else 136
+                ch_step = 138 if (pip_tr and len(items[:4]) >= 4) else 170
                 for idx, it in enumerate(items[:4]):
                     delay = anchor_frames + idx * 6
                     p_c = ease_out_cubic((fi - delay) / 8.0)
                     if p_c <= 0.02:
                         continue
-                    cy = 500 + idx * 175
+                    cy = ch_base + idx * ch_step
                     ox = int((1.0 - p_c) * 48)
-                    draw.rounded_rectangle([88 + ox, cy, safe_right, cy + 136], radius=68, fill=card_bg, outline=use_accent, width=3)
-                    draw.ellipse([120 + ox, cy + 38, 180 + ox, cy + 98], fill=use_accent)
+                    draw.rounded_rectangle([panel_left + ox, cy, safe_right, cy + ch_h], radius=min(68, ch_h // 2), fill=card_bg, outline=use_accent, width=3)
+                    draw.ellipse([panel_left + 32 + ox, cy + ch_h // 2 - 30, panel_left + 92 + ox, cy + ch_h // 2 + 30], fill=use_accent)
                     f_chk, _ = _fit_single_line(draw, "✓", font_path, 38, 60)
-                    draw.text((150 + ox, cy + 68), "✓", fill=badge_txt_col, font=f_chk, anchor="mm")
-                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 38, static_chip_text_w)
-                    draw.text((208 + ox, cy + 68), tl, fill=title_col, font=fl, anchor="lm")
+                    draw.text((panel_left + 62 + ox, cy + ch_h // 2), "✓", fill=badge_txt_col, font=f_chk, anchor="mm")
+                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 36 if ch_h < 134 else 38, static_chip_text_w)
+                    draw.text((panel_left + 120 + ox, cy + ch_h // 2), tl, fill=title_col, font=fl, anchor="lm")
 
             elif mode == "versus":
-                for idx, it in enumerate(items[:3]):
+                show_vs = items[:4]
+                vs_base = 574 if pip_tr else 480
+                vs_h = 134 if (pip_tr and len(show_vs) >= 4) else (142 if len(show_vs) >= 4 else 172)
+                vs_step = 148 if (pip_tr and len(show_vs) >= 4) else (158 if len(show_vs) >= 4 else 200)
+                for idx, it in enumerate(show_vs):
                     delay = anchor_frames + idx * 6
                     p_c = ease_out_cubic((fi - delay) / 9.0)
                     if p_c <= 0.02:
                         continue
-                    cy = 480 + idx * 210
+                    cy = vs_base + idx * vs_step
                     is_good = bool(it.get("positive", idx % 2 == 1))
                     side_col = "#16A34A" if is_good else "#DC2626"
                     mark = "✓" if is_good else "✗"
-                    draw.rounded_rectangle([88, cy, safe_right, cy + 172], radius=18, fill=card_bg, outline=side_col, width=3)
-                    draw.ellipse([116, cy + 48, 180, cy + 112], fill=side_col)
-                    f_mk, _ = _fit_single_line(draw, mark, font_path, 38, 60)
-                    draw.text((148, cy + 80), mark, fill="#FFFFFF", font=f_mk, anchor="mm")
-                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 38, safe_right - 234)
-                    draw.text((206, cy + 40), tl, fill=title_col, font=fl)
+                    draw.rounded_rectangle([panel_left, cy, safe_right, cy + vs_h], radius=18, fill=card_bg, outline=side_col, width=3)
+                    draw.ellipse([panel_left + 28, cy + vs_h // 2 - 30, panel_left + 88, cy + vs_h // 2 + 30], fill=side_col)
+                    f_mk, _ = _fit_single_line(draw, mark, font_path, 36, 60)
+                    draw.text((panel_left + 58, cy + vs_h // 2), mark, fill="#FFFFFF", font=f_mk, anchor="mm")
+                    fl, tl = _fit_single_line(draw, str(it.get("label", "")), font_path, 34 if vs_h < 155 else 38, safe_right - panel_left - 146)
+                    draw.text((panel_left + 118, cy + (22 if vs_h < 155 else 40)), tl, fill=title_col, font=fl)
                     if it.get("subtitle"):
-                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 28, safe_right - 234)
-                        draw.text((206, cy + 104), ts_txt, fill=sub_col, font=fs)
+                        fs, ts_txt = _fit_single_line(draw, str(it["subtitle"]), font_path, 25 if vs_h < 155 else 28, safe_right - panel_left - 146)
+                        draw.text((panel_left + 118, cy + (80 if vs_h < 155 else 104)), ts_txt, fill=sub_col, font=fs)
 
             else:
-                base_y = 480
-                card_h = 196 if mode != "flow_diagram" else 188
-                max_val = max([float(it["value"]) for it in items[:3] if isinstance(it.get("value"), (int, float))] + [100.0])
-                static_flow_w = (safe_right - 24) - (88 + 128)
-                static_card_w = (safe_right - 28) - (88 + 44)
-                static_bar_max = max(120, (safe_right - 88) - 230)
-                for idx, item in enumerate(items[:3]):
-                    p = stagger_progress(t_sec, idx, base_t0=anchor_delay_sec, step_sec=0.12, freq=2.3, zeta=0.58)
-                    if p <= 0.01:
-                        continue
-                    p_val = max(0.0, min(1.0, p))
-                    cy = base_y + idx * (card_h + 24)
-                    offset_x = max(-8, int((1.0 - p) * 64))
-                    x1, x2 = 88 + offset_x, safe_right
+                show_items = items[:4]
+                base_y = 574 if pip_tr else 480
+                if len(show_items) >= 4:
+                    card_h = 134 if pip_tr else 142
+                    card_gap = 14 if pip_tr else 16
+                else:
+                    card_h = (168 if pip_tr else 196) if mode != "flow_diagram" else (164 if pip_tr else 188)
+                    card_gap = 18 if pip_tr else 24
+                max_val = max([float(it["value"]) for it in show_items if isinstance(it.get("value"), (int, float))] + [100.0])
+                static_flow_w = (safe_right - 24) - (panel_left + 128)
+                static_card_w = (safe_right - 28) - (panel_left + 44)
+                static_bar_max = max(120, (safe_right - panel_left) - 230)
+                compact_card = card_h <= 150
+                for idx, item in enumerate(show_items):
+                    p = stagger_progress(t_sec, idx, base_t0=(0.0 if idx == 0 else anchor_delay_sec * 0.5), step_sec=0.10, freq=2.3, zeta=0.58)
+                    p_val = max(0.35, min(1.0, p))
+                    cy = base_y + idx * (card_h + card_gap)
+                    offset_x = max(-6, int((1.0 - p_val) * 32))
+                    x1, x2 = panel_left + offset_x, safe_right
                     draw.rounded_rectangle([x1, cy, x2, cy + card_h], radius=18, fill=card_bg, outline=border_col, width=2)
-                    draw.rounded_rectangle([x1 + 14, cy + 28, x1 + 22, cy + card_h - 28], radius=4, fill=use_accent)
+                    draw.rounded_rectangle([x1 + 14, cy + 20, x1 + 22, cy + card_h - 20], radius=4, fill=use_accent)
 
                     raw_lbl = str(item.get("label", ""))
                     raw_sub = str(item.get("subtitle", ""))
                     val = item.get("value")
 
                     if mode == "flow_diagram":
-                        draw.ellipse([x1 + 42, cy + 32, x1 + 104, cy + 94], fill=use_accent)
-                        f_idx, _ = _fit_single_line(draw, str(idx + 1), font_path, 36, 54)
-                        draw.text((x1 + 73, cy + 63), str(idx + 1), fill=badge_txt_col, font=f_idx, anchor="mm")
-                        fl, tl = _fit_single_line(draw, raw_lbl, font_path, 36, static_flow_w)
-                        draw.text((x1 + 128, cy + 38), tl, fill=title_col, font=fl)
+                        cir_y = cy + (26 if compact_card else 32)
+                        cir_d = 56 if compact_card else 62
+                        draw.ellipse([x1 + 42, cir_y, x1 + 42 + cir_d, cir_y + cir_d], fill=use_accent)
+                        f_idx, _ = _fit_single_line(draw, str(idx + 1), font_path, 32 if compact_card else 36, 54)
+                        draw.text((x1 + 42 + cir_d // 2, cir_y + cir_d // 2), str(idx + 1), fill=badge_txt_col, font=f_idx, anchor="mm")
+                        fl, tl = _fit_single_line(draw, raw_lbl, font_path, 34 if compact_card else 36, static_flow_w)
+                        draw.text((x1 + 128, cy + (24 if compact_card else 38)), tl, fill=title_col, font=fl)
                         if raw_sub:
-                            fs, ts_txt = _fit_single_line(draw, raw_sub, font_path, 28, static_flow_w)
-                            draw.text((x1 + 128, cy + 104), ts_txt, fill=sub_col, font=fs)
-                        if idx < len(items[:3]) - 1:
-                            draw.line([(x1 + 73, cy + card_h), (x1 + 73, cy + card_h + 28)], fill=use_accent, width=4)
+                            fs, ts_txt = _fit_single_line(draw, raw_sub, font_path, 25 if compact_card else 28, static_flow_w)
+                            draw.text((x1 + 128, cy + (84 if compact_card else 104)), ts_txt, fill=sub_col, font=fs)
+                        if idx < len(show_items) - 1:
+                            draw.line([(x1 + 42 + cir_d // 2, cy + card_h), (x1 + 42 + cir_d // 2, cy + card_h + card_gap + 4)], fill=use_accent, width=4)
                     else:
-                        fl, tl = _fit_single_line(draw, raw_lbl, font_path, 38, static_card_w)
-                        draw.text((x1 + 44, cy + 28), tl, fill=title_col, font=fl)
+                        fl, tl = _fit_single_line(draw, raw_lbl, font_path, 34 if compact_card else 38, static_card_w)
+                        draw.text((x1 + 44, cy + (20 if compact_card else 28)), tl, fill=title_col, font=fl)
                         if mode == "data_chart" and isinstance(val, (int, float)):
                             unit = str(item.get("unit") if item.get("unit") is not None else ("%" if "%" in raw_lbl else ""))
                             ratio = max(0.05, min(1.0, float(val) / max(1e-5, max_val))) * p_val
-                            draw.rounded_rectangle([x1 + 44, cy + 108, x1 + 44 + static_bar_max, cy + 142], radius=14, fill=grid_col)
+                            bar_top = cy + (84 if compact_card else 108)
+                            bar_bot = bar_top + (28 if compact_card else 34)
+                            draw.rounded_rectangle([x1 + 44, bar_top, x1 + 44 + static_bar_max, bar_bot], radius=14, fill=grid_col)
                             draw.rounded_rectangle(
-                                [x1 + 44, cy + 108, x1 + 44 + max(24, int(static_bar_max * ratio)), cy + 142],
+                                [x1 + 44, bar_top, x1 + 44 + max(24, int(static_bar_max * ratio)), bar_bot],
                                 radius=14,
                                 fill=use_accent,
                             )
                             val_txt = _format_chart_value(float(val), p_val, unit)
-                            fv, tv = _fit_single_line(draw, val_txt, font_path, 36, 150)
-                            draw.text((x2 - 30, cy + 125), tv, fill=use_accent, font=fv, anchor="rm")
+                            fv, tv = _fit_single_line(draw, val_txt, font_path, 34 if compact_card else 36, 150)
+                            draw.text((x2 - 30, (bar_top + bar_bot) // 2), tv, fill=use_accent, font=fv, anchor="rm")
                         elif raw_sub:
-                            fs, ts_txt = _fit_single_line(draw, raw_sub, font_path, 28, static_card_w)
-                            draw.text((x1 + 44, cy + 108), ts_txt, fill=sub_col, font=fs)
+                            fs, ts_txt = _fit_single_line(draw, raw_sub, font_path, 25 if compact_card else 28, static_card_w)
+                            draw.text((x1 + 44, cy + (84 if compact_card else 108)), ts_txt, fill=sub_col, font=fs)
 
             raw_bytes = img.tobytes()
             proc.stdin.write(raw_bytes)
@@ -588,6 +664,7 @@ def _build_broll_html_page(
     anchor_delay_sec: float = 0.15,
     frame_seq_rels: Optional[List[str]] = None,
     fps: int = DEFAULT_FPS,
+    pip_corner: Optional[str] = None,
 ) -> str:
     mode_tags = {
         "kinetic_text": "核心观点",
@@ -600,7 +677,22 @@ def _build_broll_html_page(
     }
     mode_tag = mode_tags.get(mode, "重点提示")
     safe_right = SAFE_ZONE["x_max"] - 24
-    panel_w = safe_right - 88
+    pip_tr = str(pip_corner or "").lower() == "tr"
+    panel_left = 72 if pip_tr else 88
+    panel_w = safe_right - panel_left
+    title_w = min(panel_w, 576) if pip_tr else panel_w
+    cards_top = 576 if pip_tr else 446
+    cards_h = 598 if pip_tr else 674
+    badge_top = 222 if pip_tr else 202
+    title_top = 314 if pip_tr else 266
+    summary_top = 1484 if pip_tr else 1138
+    stage_frame_top = 560 if pip_tr else 186
+    stage_frame_left = 52 if pip_tr else 64
+    stage_frame_w = (panel_w + 40) if pip_tr else (panel_w + 48)
+    stage_frame_h = 630 if pip_tr else 1004
+    header_frame_dom = '<div class="header-frame"></div>' if pip_tr else ""
+    is_light = bool(pal.get("is_light"))
+
     items_json = json.dumps(items[:4], ensure_ascii=False)
     seq_json = json.dumps(list(frame_seq_rels or []), ensure_ascii=False)
     font_face_css = ""
@@ -611,7 +703,67 @@ def _build_broll_html_page(
             f"src: url('{html.escape(font_rel_url)}') format('{fmt}'); font-display: block; }}"
         )
     ff_name = "'SVSCodeFont', 'PingFang SC', sans-serif" if font_rel_url else "'PingFang SC', sans-serif"
-    card_shadow = "0 12px 32px rgba(0,0,0,0.28)" if not pal.get("is_light") else "0 10px 26px rgba(40,30,20,0.08)"
+
+    if is_light:
+        stage_bg_css = (
+            f"linear-gradient(162deg, {_mix_hex(pal['bg_hex'], pal['accent_hex'], 0.09)} 0%, "
+            f"{pal['bg_hex']} 40%, {_mix_hex(pal['bg_hex'], pal['border_hex'], 0.42)} 100%)"
+        )
+        grid_line_col = _mix_hex(pal["bg_hex"], pal["title_hex"], 0.14)
+        frame_bg_css = (
+            f"linear-gradient(180deg, {_mix_hex(pal['bg_hex'], '#FFFFFF', 0.48)} 0%, "
+            f"{_mix_hex(pal['bg_hex'], pal['border_hex'], 0.22)} 100%)"
+        )
+        card_bg_css = (
+            f"linear-gradient(135deg, {pal['card_bg_hex']} 0%, "
+            f"{_mix_hex(pal['card_bg_hex'], pal['accent_hex'], 0.08)} 100%)"
+        )
+        card_border_col = _mix_hex(pal["border_hex"], pal["accent_hex"], 0.36)
+        card_shadow = "0 14px 32px rgba(15,23,42,0.12), 0 3px 10px rgba(15,23,42,0.06)"
+        bar_track_bg = _mix_hex(pal["grid_hex"], pal["title_hex"], 0.10)
+        kicker_bg = _mix_hex(pal["card_bg_hex"], pal["accent_hex"], 0.14)
+        kicker_fg = pal["title_hex"]
+        ar, ag, ab, _ = hex_to_rgba(pal["accent_hex"], (17, 24, 39, 255))
+        orb_col = "#64748B22" if (0.2126 * ar + 0.7152 * ag + 0.0722 * ab) < 70 else f"{pal['accent_hex']}26"
+    else:
+        stage_bg_css = (
+            f"radial-gradient(ellipse at 28% 22%, {_mix_hex(pal['bg_hex'], pal['accent_hex'], 0.10)} 0%, "
+            f"{pal['bg_hex']} 62%, {_mix_hex(pal['bg_hex'], '#000000', 0.22)} 100%)"
+        )
+        grid_line_col = pal["grid_hex"]
+        frame_bg_css = (
+            f"linear-gradient(180deg, {_mix_hex(pal['bg_hex'], '#FFFFFF', 0.03)} 0%, "
+            f"{_mix_hex(pal['bg_hex'], pal['accent_hex'], 0.04)} 100%)"
+        )
+        card_bg_css = (
+            f"linear-gradient(135deg, {pal['card_bg_hex']} 0%, "
+            f"{_mix_hex(pal['card_bg_hex'], pal['accent_hex'], 0.06)} 100%)"
+        )
+        card_border_col = pal["border_hex"]
+        card_shadow = "0 14px 36px rgba(0,0,0,0.34)"
+        bar_track_bg = pal["grid_hex"]
+        kicker_bg = _mix_hex(pal["card_bg_hex"], pal["accent_hex"], 0.18)
+        kicker_fg = pal["accent_hex"]
+        orb_col = f"{pal['accent_hex']}30"
+
+    header_frame_css = (
+        f"""
+    .header-frame {{
+      position: absolute;
+      left: 52px;
+      top: 186px;
+      width: 616px;
+      height: 344px;
+      border-radius: 26px;
+      border: 2px solid {card_border_col};
+      background: {frame_bg_css};
+      box-shadow: {card_shadow};
+      opacity: {0.92 if is_light else 0.85};
+      pointer-events: none;
+    }}"""
+        if pip_tr
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -632,6 +784,7 @@ def _build_broll_html_page(
       position: relative;
       width: {CANVAS_WIDTH}px;
       height: {CANVAS_HEIGHT}px;
+      background: {stage_bg_css};
       overflow: hidden;
     }}
     .camera-rig {{
@@ -642,41 +795,64 @@ def _build_broll_html_page(
     }}
     .bg-grid {{
       position: absolute;
-      inset: 190px {CANVAS_WIDTH - safe_right}px 740px 72px;
+      inset: 0;
       background-image:
-        linear-gradient(to right, {pal['grid_hex']} 1px, transparent 1px),
-        linear-gradient(to bottom, {pal['grid_hex']} 1px, transparent 1px);
-      background-size: 130px 130px;
-      opacity: 0.72;
+        linear-gradient(to right, {grid_line_col} 1.5px, transparent 1.5px),
+        linear-gradient(to bottom, {grid_line_col} 1.5px, transparent 1.5px);
+      background-size: 96px 96px;
+      opacity: {0.88 if is_light else 0.76};
+    }}
+    .ambient-highlight {{
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle at 26% 26%, {pal['accent_hex']}24 0%, transparent 54%),
+        radial-gradient(circle at 78% 76%, {pal['accent_hex']}1C 0%, transparent 50%);
+      pointer-events: none;
+    }}
+    {header_frame_css}
+    .stage-frame {{
+      position: absolute;
+      left: {stage_frame_left}px;
+      top: {stage_frame_top}px;
+      width: {stage_frame_w}px;
+      height: {stage_frame_h}px;
+      border-radius: 26px;
+      border: 2px solid {card_border_col};
+      background: {frame_bg_css};
+      box-shadow: {card_shadow};
+      opacity: {0.92 if is_light else 0.85};
+      pointer-events: none;
     }}
     .glow-orb {{
       position: absolute;
-      width: 520px;
-      height: 520px;
+      width: 540px;
+      height: 540px;
       border-radius: 50%;
-      background: radial-gradient(circle, {pal['accent_hex']}28 0%, transparent 72%);
+      background: radial-gradient(circle, {orb_col} 0%, transparent 70%);
       pointer-events: none;
     }}
     .mode-badge {{
       position: absolute;
-      left: 88px;
-      top: 222px;
-      padding: 10px 26px;
+      left: {panel_left}px;
+      top: {badge_top}px;
+      padding: {10 if pip_tr else 8}px {26 if pip_tr else 24}px;
       border-radius: 12px;
       background: {pal['accent_hex']};
       color: {pal['badge_text_hex']};
-      font-size: 28px;
+      font-size: {28 if pip_tr else 26}px;
       font-weight: 800;
       letter-spacing: 0.04em;
+      box-shadow: 0 6px 18px {pal['accent_hex']}33;
     }}
     .title-wrap {{
       position: absolute;
-      left: 88px;
-      top: 316px;
-      width: {panel_w}px;
+      left: {panel_left}px;
+      top: {title_top}px;
+      width: {title_w}px;
     }}
     .main-title {{
-      font-size: 56px;
+      font-size: {50 if pip_tr else 52}px;
       line-height: 1.18;
       font-weight: 800;
       color: {pal['title_hex']};
@@ -685,28 +861,46 @@ def _build_broll_html_page(
       text-overflow: ellipsis;
     }}
     .title-bar {{
-      margin-top: 14px;
+      margin-top: {14 if pip_tr else 10}px;
+      max-width: 100%;
       height: 6px;
       border-radius: 4px;
       background: {pal['accent_hex']};
       transform-origin: left center;
     }}
+    .title-meta {{
+      margin-top: {14 if pip_tr else 10}px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: {6 if pip_tr else 5}px 16px;
+      border-radius: 999px;
+      background: {kicker_bg};
+      border: 1.5px solid {card_border_col};
+      font-size: {22 if pip_tr else 21}px;
+      font-weight: 700;
+      color: {kicker_fg};
+    }}
     .cards-area {{
       position: absolute;
-      left: 88px;
-      top: 446px;
+      left: {panel_left}px;
+      top: {cards_top}px;
       width: {panel_w}px;
-      height: 690px;
+      height: {cards_h}px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
       overflow: hidden;
     }}
     .pip-frame-box {{
       position: relative;
+      flex: 0 0 212px;
       width: 100%;
-      height: 220px;
+      height: 212px;
       border-radius: 18px;
       border: 2px solid {pal['accent_hex']};
       overflow: hidden;
-      margin-bottom: 16px;
       background: #000;
       box-shadow: {card_shadow};
     }}
@@ -721,19 +915,28 @@ def _build_broll_html_page(
       left: 0;
       top: 0;
       width: 44px;
-      height: 640px;
+      height: {cards_h}px;
       pointer-events: none;
       z-index: 2;
     }}
     .card {{
       position: relative;
-      background: {pal['card_bg_hex']};
-      border: 2px solid {pal['border_hex']};
+      flex: 1 1 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      background: {card_bg_css};
+      border: 2.5px solid {card_border_col};
       border-radius: 20px;
-      padding: 18px 24px 18px 32px;
-      margin-bottom: 16px;
+      padding: 16px 24px 16px 34px;
+      margin-bottom: 0;
       box-shadow: {card_shadow};
       overflow: hidden;
+    }}
+    .cards-area.dense-4 .card {{
+      padding: 12px 22px 12px 32px;
+      border-radius: 18px;
     }}
     .card.flow-mode {{
       margin-left: 48px;
@@ -747,30 +950,60 @@ def _build_broll_html_page(
     .card-accent-strip {{
       position: absolute;
       left: 14px;
-      top: 22px;
-      bottom: 22px;
-      width: 8px;
-      border-radius: 4px;
+      top: 18px;
+      bottom: 18px;
+      width: 10px;
+      border-radius: 5px;
       background: {pal['accent_hex']};
     }}
+    .card-top-row {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }}
+    .card.has-val .card-top-row {{
+      padding-right: 136px;
+    }}
+    .card-kicker {{
+      flex-shrink: 0;
+      padding: 4px 12px;
+      border-radius: 8px;
+      background: {kicker_bg};
+      color: {kicker_fg};
+      font-size: 20px;
+      font-weight: 800;
+    }}
     .card-lbl {{
-      font-size: 36px;
+      font-size: 34px;
       font-weight: 700;
       color: {pal['title_hex']};
-      line-height: 1.25;
-      padding-right: 120px;
+      line-height: 1.24;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .cards-area.dense-4 .card-lbl {{
+      font-size: 30px;
     }}
     .card-sub {{
-      margin-top: 10px;
-      font-size: 28px;
+      margin-top: 8px;
+      font-size: 26px;
       color: {pal['sub_hex']};
-      line-height: 1.3;
+      line-height: 1.28;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .cards-area.dense-4 .card-sub {{
+      margin-top: 5px;
+      font-size: 23px;
     }}
     .bar-track {{
-      margin-top: 16px;
-      height: 28px;
-      border-radius: 14px;
-      background: {pal['grid_hex']};
+      margin-top: 12px;
+      height: 24px;
+      border-radius: 12px;
+      background: {bar_track_bg};
       overflow: hidden;
       position: relative;
     }}
@@ -786,30 +1019,31 @@ def _build_broll_html_page(
     }}
     .bar-fill {{
       height: 100%;
-      border-radius: 14px;
+      border-radius: 12px;
       background: linear-gradient(90deg, {pal['accent_hex']}, {pal['accent_hex']}CC);
     }}
     .val-readout {{
       position: absolute;
       right: 26px;
-      top: 20px;
-      font-size: 38px;
+      top: 18px;
+      font-size: 36px;
       font-weight: 800;
       color: {pal['accent_hex']};
     }}
     .prop-hero-row {{
+      flex: 0 0 auto;
       display: flex;
       align-items: center;
       gap: 22px;
-      margin-bottom: 18px;
       padding: 12px 18px;
-      background: {pal['card_bg_hex']};
-      border: 2px solid {pal['border_hex']};
+      background: {card_bg_css};
+      border: 2.5px solid {card_border_col};
       border-radius: 20px;
+      box-shadow: {card_shadow};
     }}
     .donut-svg {{
-      width: 132px;
-      height: 132px;
+      width: 118px;
+      height: 118px;
       flex-shrink: 0;
     }}
     .prop-track {{
@@ -817,29 +1051,84 @@ def _build_broll_html_page(
       display: flex;
       gap: 6px;
       padding: 8px;
-      height: 68px;
+      height: 62px;
       background: {pal['bg_hex']};
-      border: 2px solid {pal['border_hex']};
+      border: 2px solid {card_border_col};
       border-radius: 16px;
     }}
     .prop-seg {{
       height: 100%;
       border-radius: 10px;
     }}
-    .motion-rail {{
+    .summary-band {{
       position: absolute;
-      left: 88px;
-      top: 1142px;
+      left: {panel_left}px;
+      top: {summary_top}px;
       width: {panel_w}px;
-      height: 6px;
-      border-radius: 3px;
-      background: {pal['grid_hex']};
+      padding: {14 if pip_tr else 8}px 20px;
+      border-radius: 16px;
+      background: {card_bg_css};
+      border: 2px solid {card_border_col};
+      box-shadow: {card_shadow};
+      display: flex;
+      flex-direction: column;
+      gap: {10 if pip_tr else 6}px;
+    }}
+    .summary-row {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: {22 if pip_tr else 19}px;
+      font-weight: 700;
+      color: {pal['title_hex']};
+    }}
+    .summary-pill {{
+      padding: 3px 12px;
+      border-radius: 999px;
+      background: {pal['accent_hex']};
+      color: {pal['badge_text_hex']};
+      font-size: 18px;
+      font-weight: 800;
+    }}
+    .motion-rail {{
+      width: 100%;
+      height: 8px;
+      border-radius: 4px;
+      background: {bar_track_bg};
       overflow: hidden;
     }}
     .motion-dot {{
       height: 100%;
-      border-radius: 3px;
+      border-radius: 4px;
       background: {pal['accent_hex']};
+    }}
+    .footer-visual-band {{
+      position: absolute;
+      left: {panel_left}px;
+      top: {1600 if pip_tr else 1488}px;
+      width: {panel_w}px;
+      height: 110px;
+      border-radius: 20px;
+      border: 1.5px solid {card_border_col};
+      background: {frame_bg_css};
+      opacity: {0.82 if is_light else 0.72};
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 28px;
+      pointer-events: none;
+    }}
+    .footer-bars {{
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      height: 44px;
+    }}
+    .footer-bars span {{
+      width: 10px;
+      border-radius: 5px;
+      background: {pal['accent_hex']};
+      opacity: 0.72;
     }}
   </style>
 </head>
@@ -847,14 +1136,34 @@ def _build_broll_html_page(
   <div class="canvas-stage" id="stage">
     <div class="camera-rig" id="camera-rig">
       <div class="bg-grid" id="bg-grid"></div>
+      <div class="ambient-highlight"></div>
+      {header_frame_dom}
+      <div class="stage-frame"></div>
       <div class="glow-orb" id="orb"></div>
       <div class="mode-badge" id="badge">{html.escape(mode_tag)}</div>
       <div class="title-wrap" id="title-wrap">
         <div class="main-title" id="main-title">{html.escape(title)}</div>
         <div class="title-bar" id="title-bar"></div>
+        <div class="title-meta" id="title-meta">{html.escape(mode_tag)} · {min(4, max(1, len(items)))} 项重点</div>
       </div>
       <div class="cards-area" id="cards-area"></div>
-      <div class="motion-rail"><div class="motion-dot" id="motion-dot"></div></div>
+      <div class="summary-band" id="summary-band">
+        <div class="summary-row">
+          <span id="summary-text">{html.escape(mode_tag)} · {html.escape(title[:12])}</span>
+          <span class="summary-pill" id="summary-count">{min(4, max(1, len(items)))} 要点</span>
+        </div>
+        <div class="motion-rail"><div class="motion-dot" id="motion-dot"></div></div>
+      </div>
+      <div class="footer-visual-band" aria-hidden="true">
+        <span style="font-size:22px;font-weight:700;color:{pal['sub_hex']};">{html.escape(mode_tag)} · 结构化要点拆解</span>
+        <div class="footer-bars">
+          <span style="height:20px;"></span>
+          <span style="height:36px;"></span>
+          <span style="height:28px;"></span>
+          <span style="height:44px;"></span>
+          <span style="height:30px;"></span>
+        </div>
+      </div>
     </div>
   </div>
   <script>
@@ -865,8 +1174,10 @@ def _build_broll_html_page(
       var FPS = {int(fps)};
       var DUR = {duration_sec:.4f};
       var ANCHOR_T = {anchor_delay_sec:.4f};
+      var IS_PIP_TR = {json.dumps(pip_tr)};
+      var TITLE_BAR_W = IS_PIP_TR ? 500 : 620;
       var ACCENT = {json.dumps(pal['accent_hex'])};
-      var IS_LIGHT = {json.dumps(bool(pal.get('is_light')))};
+      var IS_LIGHT = {json.dumps(is_light)};
       var SEG_COLORS = IS_LIGHT
         ? ['#B45309', '#1D4ED8', '#047857', '#6D28D9']
         : [ACCENT, '#38BDF8', '#34D399', '#E879F9'];
@@ -916,7 +1227,7 @@ def _build_broll_html_page(
       var propSegs = [];
       var donutCircle = null;
       var flowPath = null;
-      var flowPathLen = 480;
+      var flowPathLen = 620;
       var cardNodes = [];
       var vals = ITEMS.map(function (it) {{ return typeof it.value === 'number' ? it.value : 0; }});
       var maxVal = Math.max.apply(null, vals.concat([100]));
@@ -959,10 +1270,10 @@ def _build_broll_html_page(
       if (MODE === 'flow_diagram' && ITEMS.length > 1) {{
         var svgNS2 = 'http://www.w3.org/2000/svg';
         var fSvg = document.createElementNS(svgNS2, 'svg');
-        fSvg.setAttribute('viewBox', '0 0 44 640');
+        fSvg.setAttribute('viewBox', '0 0 44 {cards_h}');
         fSvg.setAttribute('class', 'flow-svg-rail');
         flowPath = document.createElementNS(svgNS2, 'path');
-        flowPath.setAttribute('d', 'M 22 42 C 36 160, 8 280, 22 440');
+        flowPath.setAttribute('d', 'M 22 42 C 36 210, 8 420, 22 {max(440, cards_h - 48)}');
         flowPath.setAttribute('fill', 'none');
         flowPath.setAttribute('stroke', ACCENT);
         flowPath.setAttribute('stroke-width', '5');
@@ -973,10 +1284,15 @@ def _build_broll_html_page(
         cardsEl.appendChild(fSvg);
       }}
 
-      var maxItems = (FRAME_SEQ && FRAME_SEQ.length > 0) ? 2 : 3;
-      ITEMS.slice(0, maxItems).forEach(function (it, idx) {{
+      var maxItems = (FRAME_SEQ && FRAME_SEQ.length > 0) ? 3 : 4;
+      var shownItems = ITEMS.slice(0, maxItems);
+      if (shownItems.length >= 4 || (FRAME_SEQ && FRAME_SEQ.length > 0 && shownItems.length >= 3)) {{
+        cardsEl.classList.add('dense-4');
+      }}
+      shownItems.forEach(function (it, idx) {{
         var c = document.createElement('div');
-        c.className = 'card' + (MODE === 'flow_diagram' ? ' flow-mode' : '');
+        var hasVal = ((MODE === 'data_chart' || MODE === 'proportion') && typeof it.value === 'number');
+        c.className = 'card' + (MODE === 'flow_diagram' ? ' flow-mode' : '') + (hasVal ? ' has-val' : '');
         var strip = document.createElement('div');
         strip.className = 'card-accent-strip';
         if (MODE === 'proportion') strip.style.background = SEG_COLORS[idx % SEG_COLORS.length];
@@ -992,14 +1308,24 @@ def _build_broll_html_page(
         }}
         c.appendChild(strip);
 
+        var topRow = document.createElement('div');
+        topRow.className = 'card-top-row';
+        var kicker = document.createElement('span');
+        kicker.className = 'card-kicker';
+        if (MODE === 'flow_diagram') kicker.textContent = '步骤 ' + (idx + 1);
+        else if (MODE === 'versus') kicker.textContent = (typeof it.positive === 'boolean' ? it.positive : (idx % 2 === 1)) ? '✓ 正确' : '✗ 误区';
+        else if (MODE === 'data_chart') kicker.textContent = '指标 0' + (idx + 1);
+        else kicker.textContent = '要点 0' + (idx + 1);
+        topRow.appendChild(kicker);
+
         var lbl = document.createElement('div');
         lbl.className = 'card-lbl';
         var prefix = '';
-        if (MODE === 'flow_diagram') prefix = (idx + 1) + '. ';
-        else if (MODE === 'chips') prefix = '✓ ';
+        if (MODE === 'chips') prefix = '✓ ';
         else if (MODE === 'day_night') prefix = (idx % 2 === 0) ? '☀ 白昼 · ' : '☾ 夜间 · ';
         lbl.textContent = prefix + String(it.label || '');
-        c.appendChild(lbl);
+        topRow.appendChild(lbl);
+        c.appendChild(topRow);
 
         var readoutEl = null, fillEl = null;
         if (MODE === 'data_chart' && typeof it.value === 'number') {{
@@ -1051,7 +1377,7 @@ def _build_broll_html_page(
         }}
 
         var orb = document.getElementById('orb');
-        orb.style.left = (220 + Math.sin(curT * 1.4) * 160) + 'px';
+        orb.style.left = (200 + Math.sin(curT * 1.4) * 140) + 'px';
         orb.style.top = (280 + Math.cos(curT * 1.1) * 110) + 'px';
 
         var bg = document.getElementById('bg-grid');
@@ -1060,9 +1386,9 @@ def _build_broll_html_page(
         var tp = 0.35 + 0.65 * dampedSpring(curT, 0.0, 2.4, 0.62);
         var tw = document.getElementById('title-wrap');
         tw.style.transform = 'translateY(' + ((1 - tp) * 26).toFixed(2) + 'px)';
-        document.getElementById('title-bar').style.width = (clamp(tp, 0, 1) * 620).toFixed(1) + 'px';
+        document.getElementById('title-bar').style.width = (clamp(tp, 0, 1) * TITLE_BAR_W).toFixed(1) + 'px';
 
-        var barP = clamp(dampedSpring(curT, ANCHOR_T, 2.0, 0.65), 0, 1);
+        var barP = clamp(0.30 + 0.70 * dampedSpring(curT, 0.0, 2.0, 0.65), 0.30, 1);
         propSegs.forEach(function (ps) {{
           ps.el.style.width = Math.max(4, ps.pct * barP).toFixed(2) + '%';
         }});
@@ -1071,15 +1397,15 @@ def _build_broll_html_page(
           donutCircle.setAttribute('stroke-dashoffset', (276.46 * (1.0 - leadRatio)).toFixed(2));
         }}
         if (flowPath) {{
-          var fpP = clamp(dampedSpring(curT, ANCHOR_T, 1.6, 0.72), 0, 1);
+          var fpP = clamp(0.25 + 0.75 * dampedSpring(curT, 0.0, 1.6, 0.72), 0.25, 1);
           flowPath.setAttribute('stroke-dashoffset', (flowPathLen * (1.0 - fpP)).toFixed(2));
         }}
 
         cardNodes.forEach(function (cn, i) {{
-          var p = dampedSpring(curT, ANCHOR_T + i * 0.11, 2.3, 0.58);
-          var pc = clamp(p, 0, 1);
-          cn.el.style.opacity = clamp(p * 1.35, 0, 1).toFixed(3);
-          cn.el.style.transform = 'translateX(' + ((1 - p) * 58).toFixed(2) + 'px) scale(' + (0.96 + 0.04 * p).toFixed(4) + ')';
+          var p = dampedSpring(curT, (i === 0 ? 0.0 : ANCHOR_T * 0.5 + (i - 1) * 0.09), 2.3, 0.58);
+          var pc = clamp(0.32 + 0.68 * p, 0.32, 1);
+          cn.el.style.opacity = '1';
+          cn.el.style.transform = 'translateX(' + ((1 - p) * 28).toFixed(2) + 'px) scale(' + (0.975 + 0.025 * p).toFixed(4) + ')';
           if (cn.fillEl && typeof cn.item.value === 'number') {{
             var targetPct = clamp((cn.item.value / maxVal) * 100, 6, 100) * pc;
             cn.fillEl.style.width = targetPct.toFixed(2) + '%';
@@ -1126,6 +1452,7 @@ def _prepare_html_scene_dir(
     anchor_delay_sec: float = 0.15,
     clip_asset: Optional[str] = None,
     fps: int = DEFAULT_FPS,
+    pip_corner: Optional[str] = None,
 ) -> None:
     tdp.mkdir(parents=True, exist_ok=True)
     font_rel: Optional[str] = None
@@ -1157,6 +1484,7 @@ def _prepare_html_scene_dir(
     html_src = _build_broll_html_page(
         mode, title, items, duration_sec, pal, font_rel,
         anchor_delay_sec=anchor_delay_sec, frame_seq_rels=frame_seq_rels, fps=seq_fps,
+        pip_corner=pip_corner,
     )
     (tdp / "index.html").write_text(html_src, encoding="utf-8")
 
@@ -1175,6 +1503,8 @@ def render_broll_clip_html(
     register: Optional[str] = None,
     anchor_delay_sec: float = 0.15,
     clip_asset: Optional[str] = None,
+    prefer_dark: bool = False,
+    pip_corner: Optional[str] = None,
 ) -> Path:
     """使用无头 Chrome + capture_html_video.mjs 渲染确定性 HTML/Canvas/SVG 弹簧动效补镜 MP4。"""
     br = detect_browser_renderer()
@@ -1182,7 +1512,8 @@ def render_broll_clip_html(
         raise RuntimeError("HTML 浏览器渲染桥不可用（需 node + playwright-core + Chrome）")
 
     duration_sec = max(2.6, float(duration_sec))
-    pal = dict(resolve_style_palette(style_id, track=track, register=register))
+    eff_prefer_dark = bool(prefer_dark) or bool(bg_hex and (0.2126 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[2]) < 120.0)
+    pal = dict(resolve_style_palette(style_id, track=track, register=register, prefer_dark=eff_prefer_dark))
     if bg_hex:
         pal["bg_hex"] = bg_hex
     if accent_hex:
@@ -1195,6 +1526,7 @@ def render_broll_clip_html(
         _prepare_html_scene_dir(
             tdp, mode, title, items, duration_sec, pal, font_path,
             anchor_delay_sec=anchor_delay_sec, clip_asset=clip_asset, fps=fps,
+            pip_corner=pip_corner,
         )
         smoke_p = tdp / "smoke.json"
         cap_env = dict(os.environ)
@@ -1231,6 +1563,8 @@ def render_code_clip(
     anchor_delay_sec: float = 0.15,
     backend: str = "auto",
     clip_asset: Optional[str] = None,
+    prefer_dark: bool = False,
+    pip_corner: Optional[str] = None,
 ) -> Path:
     """统一代码视频渲染入口：html（确定性无头 Chrome） / pillow（纯 Python） / auto（优先 HTML，缺浏览器无缝回退）。"""
     b_norm = str(backend or "auto").lower()
@@ -1243,6 +1577,8 @@ def render_code_clip(
                     accent_hex=accent_hex, bg_hex=bg_hex,
                     style_id=style_id, track=track, register=register,
                     anchor_delay_sec=anchor_delay_sec, clip_asset=clip_asset,
+                    prefer_dark=prefer_dark,
+                    pip_corner=pip_corner,
                 )
             except Exception as exc:
                 if b_norm == "html":
@@ -1257,6 +1593,8 @@ def render_code_clip(
         accent_hex=accent_hex, bg_hex=bg_hex,
         style_id=style_id, track=track, register=register,
         anchor_delay_sec=anchor_delay_sec,
+        prefer_dark=prefer_dark,
+        pip_corner=pip_corner,
     )
 
 
@@ -1266,14 +1604,17 @@ def render_spec_scene_html(
     track: str,
     out_mp4: Path,
     backend: str = "auto",
+    prefer_dark: bool = False,
 ) -> Path:
     """按 00_code_spec.json 单幕配置渲染独立高阶动效场景 MP4（保留底部字幕洁净带）。"""
     mode = str(scene_cfg.get("mode") or "kinetic_text")
     title = str(scene_cfg.get("on_screen_text") or scene_cfg.get("title") or scene_cfg.get("name") or "核心重点")
+    fallback_sub = str(scene_cfg.get("subtitle") or scene_cfg.get("caption") or "").strip()
     items = scene_cfg.get("items") or [
-        {"label": title, "subtitle": str(scene_cfg.get("visual_state") or "程序确定性渲染")}
+        {"label": title, "subtitle": fallback_sub}
     ]
     dur = max(2.6, float(scene_cfg.get("duration_sec", 3.5)))
+    eff_dark = bool(prefer_dark or scene_cfg.get("prefer_dark"))
     return render_code_clip(
         out_mp4,
         mode=mode,
@@ -1287,6 +1628,7 @@ def render_spec_scene_html(
         bg_hex=scene_cfg.get("bg_hex"),
         backend=backend,
         clip_asset=scene_cfg.get("clip_asset"),
+        prefer_dark=eff_dark,
     )
 
 
@@ -1296,6 +1638,7 @@ def render_spec_scenes_batch(
     track: str,
     backend: str = "auto",
     fps: int = DEFAULT_FPS,
+    prefer_dark: bool = False,
 ) -> List[Path]:
     """单 Chrome 实例多幕批处理渲染：一次启动浏览器连续/并发渲染全部场景，大幅降低冷启动开销。"""
     if not scene_tasks:
@@ -1311,11 +1654,14 @@ def render_spec_scenes_batch(
                     out_mp4.parent.mkdir(parents=True, exist_ok=True)
                     mode = str(sc_cfg.get("mode") or "kinetic_text")
                     title = str(sc_cfg.get("on_screen_text") or sc_cfg.get("title") or sc_cfg.get("name") or "核心重点")
+                    fallback_sub = str(sc_cfg.get("subtitle") or sc_cfg.get("caption") or "").strip()
                     items = sc_cfg.get("items") or [
-                        {"label": title, "subtitle": str(sc_cfg.get("visual_state") or "程序确定性渲染")}
+                        {"label": title, "subtitle": fallback_sub}
                     ]
                     dur = max(2.6, float(sc_cfg.get("duration_sec", 3.5)))
-                    pal = dict(resolve_style_palette(style_id, track=track, register=sc_cfg.get("register")))
+                    bg_c = sc_cfg.get("bg_hex")
+                    eff_dark = bool(prefer_dark or sc_cfg.get("prefer_dark") or (bg_c and (0.2126 * hex_to_rgba(bg_c, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_c, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_c, (24, 24, 28, 255))[2]) < 120.0))
+                    pal = dict(resolve_style_palette(style_id, track=track, register=sc_cfg.get("register"), prefer_dark=eff_dark))
                     if sc_cfg.get("bg_hex"):
                         pal["bg_hex"] = sc_cfg["bg_hex"]
                     if sc_cfg.get("accent_hex"):
@@ -1360,7 +1706,7 @@ def render_spec_scenes_batch(
         raise RuntimeError("指定 --backend html 但未检测到可用 Chrome/playwright-core")
 
     return [
-        render_spec_scene_html(sc_cfg, style_id=style_id, track=track, out_mp4=out_mp4, backend="pillow")
+        render_spec_scene_html(sc_cfg, style_id=style_id, track=track, out_mp4=out_mp4, backend="pillow", prefer_dark=prefer_dark)
         for sc_cfg, out_mp4 in scene_tasks
     ]
 

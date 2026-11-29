@@ -105,7 +105,9 @@ def main() -> None:
     parser.add_argument("--skills-dir", type=Path, action="append")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--skip-ml", action="store_true", help="跳过语音转写/节拍扩展依赖安装")
+    parser.add_argument("--download-sensevoice", action="store_true", help="可选：按需拉取 SenseVoice 主转写模型（约 240 MB）")
     parser.add_argument("--download-whisper-model", default="", help="可选：顺手通过国内镜像预拉取 Whisper 模型（如 small）")
+    parser.add_argument("--offline", action="store_true", help="纯离线模式：跳过联网模型拉取，不阻塞无网安装")
     parser.add_argument("--workspace-root", default="", help="可选：持久化设置视频工作区根目录（Windows 强烈建议放非 C 盘）")
     parser.add_argument("--non-interactive", action="store_true", help="非交互模式（不等待终端输入）")
     args = parser.parse_args()
@@ -127,7 +129,7 @@ def main() -> None:
     cola_skills = Path.home() / ".cola" / "skills"
     raw_destinations = list(args.skills_dir or [Path.home() / ".claude" / "skills"])
     if not args.skills_dir:
-        if sys.platform != "win32" and gemini.is_dir():
+        if gemini.is_dir():
             raw_destinations.append(gemini)
         if cola_skills.is_dir():
             raw_destinations.append(cola_skills)
@@ -142,8 +144,13 @@ def main() -> None:
     install_cmd = [*doctor, "--install-deps", "--init-fonts", "--init-assets", "--init-browser"]
     if not args.skip_ml:
         install_cmd.append("--install-ml")
-    if args.download_whisper_model:
-        install_cmd.extend(["--download-whisper-model", args.download_whisper_model])
+    if args.offline:
+        install_cmd.append("--offline")
+    else:
+        if args.download_sensevoice:
+            install_cmd.append("--download-sensevoice")
+        if args.download_whisper_model:
+            install_cmd.extend(["--download-whisper-model", args.download_whisper_model])
     subprocess.run(install_cmd, check=True)
     subprocess.run([*doctor, "--check-only"], check=True)
 
@@ -152,6 +159,24 @@ def main() -> None:
         print(f"已安装 {directory / NAME}")
         if backup:
             print(f"可回滚版本 {backup}")
+
+    venv_py = (
+        r"%USERPROFILE%\.short-video-studio\venv\Scripts\python.exe"
+        if sys.platform == "win32"
+        else '"$HOME/.short-video-studio/venv/bin/python"'
+    )
+    print("\n=== 首装后续引导（可选增强，不影响开箱使用） ===")
+    print("1. 主转写模型 SenseVoice（约 240 MB：model.int8.onnx + tokens.txt，无网时自动由 Whisper 兜底）：\n"
+          f"   - 按需一键拉取：{venv_py} short-video-studio/scripts/check_and_setup.py --download-sensevoice\n"
+          f"   - 手动放置目录：~/.short-video-studio/models/，随后执行 {venv_py} short-video-studio/scripts/asr_sensevoice.py --help 自检")
+    print("2. 可选 HyperFrames 官方 CLI（用于原生预览与官方 lint 校验）：\n"
+          f"   {venv_py} short-video-studio/scripts/check_and_setup.py --install-node-tools")
+    if sys.platform != "darwin":
+        print("3. 非 macOS 平台说明：核心剪辑/字幕/调色/混音正常可用，Apple Vision 能力（OCR/人脸锚点/人像抠像）"
+              "将优雅降级为居中构图与人工确认；\n"
+              f"   可运行 {venv_py} short-video-studio/scripts/platform_probe.py 查看详情。")
+    else:
+        print(f"3. 跨平台体检命令：{venv_py} short-video-studio/scripts/platform_probe.py")
 
 
 if __name__ == "__main__":

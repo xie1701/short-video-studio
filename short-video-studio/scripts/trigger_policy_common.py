@@ -31,6 +31,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in __import__("sys").path:
     __import__("sys").path.insert(0, str(_SCRIPTS_DIR))
 
+from common import find_bin
+
 # 仓库根（short-video-studio/scripts → short-video-studio → 仓库根）
 SKILL_DIR = _SCRIPTS_DIR.parent
 REPO_ROOT = SKILL_DIR.parent
@@ -253,7 +255,7 @@ _SR = 22050
 def _decode_mono(path: Path, start: float, dur: float) -> Any:
     import numpy as np
 
-    cmd = ["ffmpeg", "-v", "quiet", "-ss", str(start), "-t", str(dur), "-i", str(path),
+    cmd = [find_bin("ffmpeg") or "ffmpeg", "-v", "quiet", "-ss", str(start), "-t", str(dur), "-i", str(path),
            "-f", "f32le", "-ac", "1", "-ar", str(_SR), "-"]
     try:
         raw = subprocess.run(cmd, capture_output=True, timeout=90).stdout

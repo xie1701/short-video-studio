@@ -263,6 +263,22 @@ def export_selection(selection: str) -> Tuple[Tuple[str, ...], bool]:
     return (selection,), True
 
 
+def _export_contract_has_generated_failure(check: Dict[str, Any]) -> bool:
+    if check.get("generated_failed"):
+        return True
+    detail = check.get("detail")
+    if isinstance(detail, dict):
+        if detail.get("generated_failed_targets"):
+            return True
+        targets = detail.get("targets")
+        if isinstance(targets, dict):
+            return any(
+                isinstance(res, dict) and res.get("status") == "FAIL" and res.get("generated")
+                for res in targets.values()
+            )
+    return False
+
+
 def review_checks(checks: List[Dict[str, Any]], export_mode: str, strict_asr: bool) -> Tuple[List[str], List[str]]:
     _, exports_required = export_selection(export_mode)
     reviewable = {"bb_ocr_av_loop", "bb_pixel_readability", "bb_meta_leak_ocr"}
@@ -271,7 +287,11 @@ def review_checks(checks: List[Dict[str, Any]], export_mode: str, strict_asr: bo
     blocking, manual = [], []
     for check in checks:
         cid, status = check["id"], check["status"]
-        if status in ("PASS", "WARN") or (cid == "bb_export_contracts" and not exports_required):
+        if status in ("PASS", "WARN") or (
+            cid == "bb_export_contracts"
+            and not exports_required
+            and not _export_contract_has_generated_failure(check)
+        ):
             continue
         if status == "SKIPPED_UNAVAILABLE" and cid in reviewable:
             manual.append(cid)
@@ -372,6 +392,67 @@ LEAK_REGEX_PATTERNS = [
     r"悬念反问钩子",
 ]
 
+# 面向用户交付物（.md 与发布文案包）专用的大白话与防露馅超集正则（不用于成片画面 OCR 门禁，避免误伤屏幕内容）
+DELIVERABLE_META_LEAK_PATTERNS = [
+    *LEAK_REGEX_PATTERNS,
+    r"(?<![A-Za-z0-9_])none(?![A-Za-z0-9_])",
+    r"开篇钩子",
+    r"人设",
+    r"(?<![A-Za-z0-9])[AB]-?roll(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])[JL]-cut(?![A-Za-z0-9])",
+    r"Spectral\s+Flux",
+    r"(?<![A-Za-z0-9])(?:LUFS|LUT|OCR|WCAG|IoU|dBTP)(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9_])(?:voice_synced|bgm_and_motion_sfx|subtitle_narration)(?![A-Za-z0-9_])",
+    r"bgm\+sfx",
+    r"SKIN_YCBCR_RANGE",
+    r"source_limited",
+    r"(?<![A-Za-z0-9_])(?:sampling_complete|hero_ratio_passed|exact_copy_matched)(?![A-Za-z0-9_])",
+    r"(?:python3?\s+|scripts/)[A-Za-z0-9_./-]*\.py",
+    r"(?:workflow_guard|content_log_review|qa_inspector|independent_verifier|step\d+_[a-z0-9_]+)\.py",
+    r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s`\"')>]+)*",
+    r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s`\"')>]+",
+]
+DELIVERABLE_META_RE = re.compile("|".join(DELIVERABLE_META_LEAK_PATTERNS), re.IGNORECASE)
+
+_CLIP_PURPOSE_PLAIN_MAP: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bflow_diagram\b", re.IGNORECASE), "步骤流程图解"),
+    (re.compile(r"\bkinetic_text\b", re.IGNORECASE), "重点大字卡片"),
+    (re.compile(r"\bdata_chart\b", re.IGNORECASE), "数据图表"),
+    (re.compile(r"\bproportion\b", re.IGNORECASE), "比例分布图解"),
+    (re.compile(r"\bday_night\b", re.IGNORECASE), "昼夜对比图解"),
+    (re.compile(r"\bcompare_cards\b", re.IGNORECASE), "双卡对比图"),
+    (re.compile(r"\bbig_number\b", re.IGNORECASE), "大数字强调卡"),
+    (re.compile(r"\bchecklist\b", re.IGNORECASE), "清单核对卡"),
+    (re.compile(r"\btimeline\b", re.IGNORECASE), "时间轴演变卡"),
+    (re.compile(r"\bversus\b", re.IGNORECASE), "方案对比卡"),
+    (re.compile(r"\bchips\b", re.IGNORECASE), "要点标签卡"),
+    (re.compile(r"\bcode_broll\b", re.IGNORECASE), "代码动效/图解卡画面"),
+    (re.compile(r"\ba_roll\b", re.IGNORECASE), "真人出镜说话"),
+    (re.compile(r"\bb_roll\b", re.IGNORECASE), "特写/补拍画面"),
+)
+
+
+def plain_cn_clip_purpose(raw_purpose: Any, track_role: Any = None) -> str:
+    """将镜头用途中的工程英文/实验代号（如 flow_diagram/exp_pause_tight_01）转为纯大白话。"""
+    role_fallback = {
+        "a_roll": "真人出镜说话",
+        "code_broll": "代码动效/图解卡画面",
+        "b_roll": "实拍特写/空镜",
+    }.get(str(track_role or "").strip(), "展示画面")
+    txt = str(raw_purpose or "").strip()
+    if not txt:
+        return role_fallback
+    for pat, repl in _CLIP_PURPOSE_PLAIN_MAP:
+        txt = pat.sub(repl, txt)
+    txt = re.sub(r"(?:STYLE|style)[_-]?\d+", "所选画面样式", txt)
+    txt = re.sub(r"(?<![A-Za-z0-9])exp_[a-z0-9_]+(?![A-Za-z0-9])", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"(?<![A-Za-z0-9])[a-z]{2,}(?:_[a-z0-9]+)+(?![A-Za-z0-9])", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"[（(]\s*[）)]", "", txt)
+    txt = re.sub(r"\s*[·/|｜]\s*$", "", txt)
+    txt = re.sub(r"^\s*[·/|｜]\s*", "", txt)
+    txt = re.sub(r"\s{2,}", " ", txt).strip(" ：:·")
+    return txt or role_fallback
+
 # 经核验的免费/OFL 可商用中文字体文件名白名单前缀（绝不包含 STHeiti/PingFang/微软雅黑）
 VERIFIED_COMMERCIAL_FONT_STEMS = (
     "alimamashuheiti",
@@ -387,6 +468,7 @@ VERIFIED_COMMERCIAL_FONT_STEMS = (
     "lxgw",
     "opposans",
     "harmonyos",
+    "plangothic",
 )
 
 _FONT_CACHE: Dict[Tuple[str, ...], Optional[str]] = {}
@@ -1103,6 +1185,28 @@ def get_cached_font(font_path: Optional[str], size: int) -> Any:
     return ImageFont.load_default()
 
 
+def _measure_text_line_width(
+    draw: Any,
+    text: str,
+    font: Any,
+    stroke_width: int = 0,
+    shadow_dx: int = 0,
+) -> float:
+    sw = max(0, int(stroke_width))
+    sdx = max(0, int(shadow_dx))
+    if (sw > 0 or sdx > 0) and hasattr(draw, "textbbox"):
+        try:
+            bb = draw.textbbox((0, 0), text, font=font, stroke_width=sw)
+            return float(max(bb[2] - bb[0], bb[2]) + sdx)
+        except TypeError:
+            bb = draw.textbbox((0, 0), text, font=font)
+            return float(max(bb[2] - bb[0], bb[2]) + sw * 2 + sdx)
+    if hasattr(draw, "textlength"):
+        return float(draw.textlength(text, font=font))
+    bb = draw.textbbox((0, 0), text, font=font)
+    return float(bb[2] - bb[0])
+
+
 def fit_text_line(
     draw: Any,
     text: str,
@@ -1110,21 +1214,23 @@ def fit_text_line(
     max_width: int,
     max_size: int,
     min_size: int = 18,
+    stroke_width: int = 0,
+    shadow_dx: int = 0,
 ) -> Tuple[Any, str]:
-    """统一下采样自适应单行文字宽度；极窄时智能加省略号，绝不溢出安全框。"""
+    """统一下采样自适应单行文字宽度；计入描边与投影偏移，极窄时智能加省略号，绝不溢出安全框。"""
     txt = str(text or "")
     eff_max_w = max(16, int(max_width))
     eff_min = max(8, int(min_size))
     eff_max = max(eff_min, int(max_size))
     for sz in range(eff_max, eff_min - 1, -2):
         fnt = get_cached_font(font_path, sz)
-        w = draw.textlength(txt, font=fnt) if hasattr(draw, "textlength") else (draw.textbbox((0, 0), txt, font=fnt)[2] - draw.textbbox((0, 0), txt, font=fnt)[0])
+        w = _measure_text_line_width(draw, txt, fnt, stroke_width=stroke_width, shadow_dx=shadow_dx)
         if w <= eff_max_w:
             return fnt, txt
     fnt = get_cached_font(font_path, eff_min)
     while len(txt) > 2:
         cand = txt[:-1] + "…"
-        w = draw.textlength(cand, font=fnt) if hasattr(draw, "textlength") else (draw.textbbox((0, 0), cand, font=fnt)[2] - draw.textbbox((0, 0), cand, font=fnt)[0])
+        w = _measure_text_line_width(draw, cand, fnt, stroke_width=stroke_width, shadow_dx=shadow_dx)
         if w <= eff_max_w:
             return fnt, cand
         txt = txt[:-1]
@@ -2185,3 +2291,62 @@ def compute_segment_cache_key(payload: Dict[str, Any]) -> str:
     """全仓共享的渲染与贴片缓存 SHA256 指纹生成器，杜绝参数变更后误复用过期缓存。"""
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def resolve_render_subtitle_template(
+    subs_data: Dict[str, Any],
+    pkg_data: Optional[Dict[str, Any]],
+    templates: Dict[str, Any],
+    style_id: str,
+    exact_dur: float,
+    base_tpl: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """统一解析渲染/导出端字幕模板（基线 template_config + 运行时 truth_subtitle_patch，含 >=12s 旧产物回退与 kinetic_stage 门控）。"""
+    tpl_id = subs_data.get("template_id") or "style_01"
+    if isinstance(base_tpl, dict):
+        resolved_base = dict(base_tpl)
+    else:
+        resolved_base = templates.get(tpl_id) or (next(iter(templates.values())) if templates else {})
+    tpl = (
+        {**resolved_base, **subs_data["template_config"]}
+        if isinstance(subs_data.get("template_config"), dict)
+        else dict(resolved_base)
+    )
+    pkg_dict = pkg_data if isinstance(pkg_data, dict) else {}
+    _ks = pkg_dict.get("kinetic_stage") or {}
+    _ks_blocks_patch = bool(_ks.get("enabled")) and not bool(
+        _ks.get("native_subtitles_active") or (_ks.get("stats") or {}).get("native_subtitles_active")
+    )
+    if not _ks_blocks_patch and not subs_data.get("kinetic_stage_suppressed"):
+        raw_patch = subs_data.get("truth_subtitle_patch")
+        _sub_patch = dict(raw_patch) if isinstance(raw_patch, dict) else {}
+        if not _sub_patch and float(exact_dur or 0.0) >= 12.0:
+            try:
+                from style_visual_truth import get_visual_truth
+                _sub_patch = dict(get_visual_truth(style_id).get("subtitle_patch") or {})
+            except Exception:
+                _sub_patch = {}
+        if _sub_patch:
+            tpl = {**tpl, **_sub_patch}
+    return tpl
+
+
+def build_subtitle_cache_payload(
+    text: Any,
+    words: Any,
+    tpl: Dict[str, Any],
+    font_path: Optional[str],
+    shadow_boost: Optional[float] = 1.0,
+    stroke_extra: Optional[int] = 0,
+    bg_pill_applied: bool = False,
+) -> Dict[str, Any]:
+    """构造 MP4 与剪映双端完全同构的 7 键字幕 PNG 缓存指纹载荷。"""
+    return {
+        "text": text,
+        "words": words,
+        "tpl": tpl,
+        "font_path": str(font_path) if font_path is not None else None,
+        "shadow_boost": float(1.0 if shadow_boost is None else shadow_boost),
+        "stroke_extra": int(0 if stroke_extra is None else stroke_extra),
+        "bg_pill_applied": bool(bg_pill_applied),
+    }
