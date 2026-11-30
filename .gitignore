@@ -72,3 +72,7 @@ short-video-studio/assets/sound_vibe/user/
 short-video-studio/assets/sound_vibe/bgm/*.mp3
 short-video-studio/assets/sound_vibe/bgm/*.m4a
 short-video-studio/assets/sound_vibe/sfx/style_*/
+
+# Mixkit 独立原始音效条款仅允许随成片使用、禁止公开二次分发，留本机复用不入库
+short-video-studio/assets/audio_editorial/sfx/craft_blueprint/soft_shutter.wav
+short-video-studio/assets/audio_editorial/sfx/editorial_swiss/card_slide.wav

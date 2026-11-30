@@ -55,7 +55,12 @@ import numpy as np
 from step3_lock_audio import SR, load_stereo_wav_np, save_stereo_wav_np
 from flower_policy import NUM_MEASURE_RE, FlowerPolicy, text_quality_issue
 from flower_policy import format_table as format_flower_table
-from sfx_policy import SfxPolicy
+from sfx_policy import (
+    EDITORIAL_ENDING_GUARD_SEC,
+    EDITORIAL_OPENING_GUARD_SEC,
+    SfxPolicy,
+    select_editorial_sfx_cues,
+)
 from sfx_policy import format_table as format_sfx_table
 
 
@@ -225,7 +230,13 @@ _FLOWER_FILLER_PREFIXES = (
     "可以", "就是", "然后", "那么", "这个", "那个", "大家看", "你看", "你们看",
     "今天", "现在", "咱们", "我们", "这里", "这边", "还有", "而且", "但是", "不过",
 )
-_FLOWER_BAN_EXACT = {"介绍", "一下", "一个", "这个", "那个", "觉得", "可以", "就是", "然后", "因为", "所以", "非常", "真的", "很"}
+_FLOWER_BAN_EXACT = {
+    "介绍", "一下", "一个", "这个", "那个", "觉得", "可以", "就是", "然后", "因为", "所以", "非常", "真的", "很",
+    "不太会", "不会", "不能", "不要", "不太", "不想", "不敢",
+    "今天上午", "今天下午", "今天", "昨天", "上午", "下午",
+    "专门", "一直", "原来", "结果", "说实话", "老实说",
+    "说实在的", "说实在", "说实", "核心亮点",
+}
 
 
 def _extract_clean_flower_phrase(
@@ -279,16 +290,16 @@ def _extract_clean_flower_phrase(
                     c = c[len(pref):].lstrip("的了呢啊呀吧")
                     changed = True
         c = _strip_flower_bad_tail(c.strip("的了呢啊呀吧"))
-        if 2 <= len(c) <= max_len and not text_quality_issue(c):
+        if 2 <= len(c) <= max_len and c not in _FLOWER_BAN_EXACT and not text_quality_issue(c):
             return c
         if len(c) > len(best_clause):
             best_clause = c
     if best_clause:
         cut_c = _strip_flower_bad_tail(_cut_at_word_boundary(best_clause, max_len))
-        if len(cut_c) >= 2 and not text_quality_issue(cut_c):
+        if len(cut_c) >= 2 and cut_c not in _FLOWER_BAN_EXACT and not text_quality_issue(cut_c):
             return cut_c
     fallback_c = _strip_flower_bad_tail(_cut_at_word_boundary(clean_txt, max_len))
-    return fallback_c if (len(fallback_c) >= 2 and not text_quality_issue(fallback_c)) else "核心亮点"
+    return fallback_c if (len(fallback_c) >= 2 and fallback_c not in _FLOWER_BAN_EXACT and not text_quality_issue(fallback_c)) else "核心亮点"
 
 
 def _cut_at_word_boundary(text: str, max_len: int) -> str:
@@ -335,6 +346,14 @@ def _strip_flower_bad_tail(text: str, min_len: int = 2) -> str:
         hit = next((tl for tl in _FLOWER_BAD_TAIL if res.endswith(tl)), None)
         if not hit or len(res) - len(hit) < min_len:
             break
+        try:
+            import jieba  # type: ignore
+
+            toks = [w for w in jieba.lcut(res) if w]
+            if toks and len(toks[-1]) > len(hit):
+                break
+        except Exception:
+            pass
         res = res[:-len(hit)].strip()
     return res
 # 场记口令：这些字本身不是内容，绝不上屏（实测曾把「三二一组」打成花字）
@@ -352,7 +371,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
     t = str(label or "").strip()
     cap = max(2, int(chars_max or 10))
     # 口令/场记不上屏（三二一、嚟啦、开始、唔知道大家这种）
-    if re.fullmatch(r"[一二三四五六七八九十0-9\s、，,。.！!？?~～]+", t or "") or t in CUE_WORDS:
+    if re.fullmatch(r"[一二三四五六七八九十0-9\s、，,。.！!？?~～]+", t or "") or t in CUE_WORDS or t in _FLOWER_BAN_EXACT:
         return ""
     m = NUM_MEASURE_RE.search(t)
     if m:
@@ -389,6 +408,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
         best = _strip_flower_bad_tail(best)
         if (
             best
+            and best not in _FLOWER_BAN_EXACT
             and not any(best.startswith(x) for x in _FLOWER_LEAD_STOP)
             and not (any(best.endswith(x) for x in _FLOWER_BAD_TAIL) and not best.endswith("实事求是"))
             and len(best) >= 2
@@ -574,7 +594,7 @@ def _measure_sfx_peak_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
     return round(peak_idx / float(sr), 4)
 
 
-def _trim_sfx_leading_ramp(arr: np.ndarray, sr: int = SR) -> Tuple[np.ndarray, int]:
+def _trim_sfx_leading_ramp(arr: np.ndarray, sr: int = SR, lo_hz: float = 2000.0) -> Tuple[np.ndarray, int]:
     """裁去音效开头无效静音/亚阈值缓爬坡，仅保留 2ms 防爆音淡入，确保物理起音锚定于前 0–6ms。"""
     if len(arr) < 16:
         return arr, 0
@@ -588,8 +608,8 @@ def _trim_sfx_leading_ramp(arr: np.ndarray, sr: int = SR) -> Tuple[np.ndarray, i
     try:
         from scipy import signal as sp_sig
         hi_hz = min(8000.0, float(sr) * 0.48)
-        lo_hz = min(2000.0, hi_hz * 0.5)
-        sos = sp_sig.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+        eff_lo_hz = min(float(lo_hz), hi_hz * 0.5)
+        sos = sp_sig.butter(4, [eff_lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
         pad_n = int(round(0.1 * sr))
         padded = np.pad(mono, (pad_n, pad_n))
         band = np.abs(sp_sig.sosfiltfilt(sos, padded)[pad_n:-pad_n])
@@ -605,8 +625,13 @@ def _trim_sfx_leading_ramp(arr: np.ndarray, sr: int = SR) -> Tuple[np.ndarray, i
     return trimmed, cut_idx
 
 
-def _measure_sfx_onset_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
-    """用与黑盒裁判完全同口径的 2–8kHz 带通 + 1ms 偏因果通量定位首显著瞬态起音偏移（秒）。"""
+def _measure_sfx_onset_offset_sec(
+    arr: np.ndarray,
+    sr: int = SR,
+    lo_hz: float = 2000.0,
+    thr: float = 0.18,
+) -> float:
+    """用与黑盒裁判同口径的带通 + 1ms 偏因果通量定位首显著瞬态起音偏移（秒）。"""
     if len(arr) < 16:
         return 0.0
     mono = (arr if arr.ndim == 1 else arr.mean(axis=1)).astype(np.float64)
@@ -619,8 +644,8 @@ def _measure_sfx_onset_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
     try:
         from scipy import signal as sp_sig
         hi_hz = min(8000.0, float(sr) * 0.48)
-        lo_hz = min(2000.0, hi_hz * 0.5)
-        sos = sp_sig.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+        eff_lo_hz = min(float(lo_hz), hi_hz * 0.5)
+        sos = sp_sig.butter(4, [eff_lo_hz, hi_hz], btype="bandpass", fs=float(sr), output="sos")
         bp = sp_sig.sosfiltfilt(sos, padded)
         if float(np.max(np.abs(bp))) > 1e-6:
             band = bp
@@ -633,7 +658,6 @@ def _measure_sfx_onset_offset_sec(arr: np.ndarray, sr: int = SR) -> float:
         return 0.0
     if len(times) < 3:
         return 0.0
-    thr = 0.18
     peaks = [
         int(k) for k in range(1, len(strength) - 1)
         if strength[k] >= strength[k - 1]
@@ -973,6 +997,747 @@ def giant_count_from_source(style_id: str, total_dur: float, pkg_tech: Dict[str,
     return max(0, min(n, int(math.ceil(max(1.0, float(total_dur)) / 4.0))))
 
 
+def _extract_timeline_cuts_and_spans(
+    edl: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    fps: int,
+) -> Dict[str, Any]:
+    """提取 EDL 镜头角色边界、切点与语音频点锚点，供常规包装与 --sfx-only 共用。"""
+    def _visual_shot_role(clip_obj: Dict[str, Any]) -> str:
+        r = str(clip_obj.get("track_role") or "a_roll")
+        if r in ("b_roll", "code_broll") or bool(clip_obj.get("b_roll_overlay")):
+            return "b_roll"
+        lay = clip_obj.get("pip_layout")
+        if isinstance(lay, dict) and lay.get("secondary_media_path") and float(lay.get("fg_scale") or 1.0) < 0.98:
+            return "b_roll"
+        return r
+
+    clip_bounds: List[Tuple[int, int, str, float]] = []
+    for c in edl.get("clips", []):
+        role_c = _visual_shot_role(c)
+        clip_bounds.append((
+            int(c["timeline_in_frame"]),
+            int(c["timeline_out_frame"]),
+            role_c,
+            float(c.get("duration_sec") or 0.0),
+        ))
+
+    def _shot_at(t: float) -> Tuple[str, float]:
+        f_t = float(t) * fps
+        for a_f, b_f, role_c, dur_c in clip_bounds:
+            if a_f <= f_t < b_f:
+                return role_c, dur_c
+        return "a_roll", 0.0
+
+    _shot_lens = sorted(d for _a, _b, _r, d in clip_bounds if d > 0)
+    shot_median_sec = _shot_lens[len(_shot_lens) // 2] if _shot_lens else 0.0
+
+    cut_events: List[Dict[str, Any]] = []
+    clips_list = edl.get("clips") or []
+    for idx_c in range(1, len(clips_list)):
+        prev_c = clips_list[idx_c - 1]
+        c = clips_list[idx_c]
+        prev_role = _visual_shot_role(prev_c)
+        role_c = _visual_shot_role(c)
+        t_cut = round(int(c["cut_event_frame"]) / float(fps), 4)
+        ev_t = str(c.get("cut_event_type") or "")
+        if prev_role != role_c or (t_cut <= 3.15 and ev_t in ("bgm_beat", "stress", "")):
+            ev_t = "shot_change"
+        cut_events.append({
+            "time_sec": t_cut,
+            "type": ev_t,
+            "shot_type": role_c,
+            "event_id": c.get("cut_event_id"),
+            "role_switch": prev_role != role_c,
+        })
+    sentences_all = audio_events.get("sentences") or []
+    cut_times_list = [e["time_sec"] for e in cut_events]
+    line_starts = [round(float(s.get("start_sec", 0.0)), 4) for s in sentences_all]
+    beat_times = [float(b) for b in ((audio_events.get("bgm") or {}).get("beat_times_sec") or [])]
+    sent_spans = [
+        {
+            "start_sec": float(s.get("start_sec", 0.0)),
+            "end_sec": float(s.get("end_sec", 0.0)),
+            "text": str(s.get("text") or ""),
+        }
+        for s in sentences_all
+    ]
+    return {
+        "clip_bounds": clip_bounds,
+        "shot_at": _shot_at,
+        "shot_median_sec": shot_median_sec,
+        "cut_events": cut_events,
+        "cut_times_list": cut_times_list,
+        "line_starts": line_starts,
+        "beat_times": beat_times,
+        "sent_spans": sent_spans,
+    }
+
+
+def _extract_editorial_sfx_candidates(
+    pipeline_dir: Path,
+    edl: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    visual_elements: Sequence[Dict[str, Any]],
+    kinetic_stage_plan: Optional[Dict[str, Any]],
+    fps: int,
+) -> List[Dict[str, Any]]:
+    """从卡片、图解窗口、动态舞台、显式章节转折提取 editorial 候选锚点，彻底过滤字幕行与普通空镜切点。"""
+    cands: List[Dict[str, Any]] = []
+    sentences_map = {s.get("id"): s for s in (audio_events.get("sentences") or []) if isinstance(s, dict)}
+
+    # 1. visual_elements（跳过 persistent_top_bar / indicator_sticker / 所有 *_exit）
+    for v in visual_elements or []:
+        if not isinstance(v, dict):
+            continue
+        vk = str(v.get("kind") or "").strip().lower()
+        drole = str(v.get("display_role") or "").strip().lower()
+        if vk in {"persistent_top_bar", "indicator_sticker", "caption", "subtitle"} or vk.endswith("_exit") or "exit" in drole:
+            continue
+        sf = int(v.get("start_frame") or 0)
+        ef = int(v.get("end_frame") or 0)
+        if ef <= sf:
+            continue
+        t_v = round(sf / float(fps), 4)
+        cand_kind = "end_card_cta" if vk == "end_card_cta" else vk
+        cands.append({
+            "kind": cand_kind,
+            "origin": cand_kind,
+            "time_sec": t_v,
+            "opus_style": v.get("opus_style"),
+            "event_id": v.get("id"),
+            "allow_opening_shift": vk != "end_card_cta",
+        })
+
+    # 2. 04_edl.json["clips"] 中的 pip_layout / opus_style 卡片与 brand_logo_card 等特殊非空镜卡
+    seen_panel_groups: set = set()
+    prev_pip_sig: Optional[Tuple[Any, ...]] = None
+    prev_special_media: str = ""
+    for c in edl.get("clips") or []:
+        if not isinstance(c, dict):
+            continue
+        t_c = round(int(c.get("timeline_in_frame") or 0) / float(fps), 4)
+        lay = c.get("pip_layout")
+        if (isinstance(lay, dict) and lay) or c.get("opus_style"):
+            lay_d = lay if isinstance(lay, dict) else {}
+            grp_id = lay_d.get("v11_panel_group_id")
+            opus_st = lay_d.get("opus_style") or lay_d.get("style") or lay_d.get("card_style") or c.get("opus_style")
+            sig = (lay_d.get("mode"), opus_st, lay_d.get("secondary_media_path"))
+            is_dup_grp = bool(grp_id and grp_id in seen_panel_groups)
+            is_dup_adj = (grp_id is None and prev_pip_sig == sig)
+            if grp_id:
+                seen_panel_groups.add(grp_id)
+            prev_pip_sig = sig
+            if not (is_dup_grp or is_dup_adj):
+                cands.append({
+                    "kind": "pip_card",
+                    "origin": "pip_layout",
+                    "time_sec": t_c,
+                    "opus_style": opus_st,
+                    "sfx_role": "primary_card",
+                    "event_id": grp_id or c.get("clip_id"),
+                    "allow_opening_shift": True,
+                })
+        else:
+            prev_pip_sig = None
+
+        mp_raw = str(c.get("media_path") or c.get("source_path") or "")
+        mp_name = Path(mp_raw).name.lower() if mp_raw else ""
+        cut_t = str(c.get("cut_event_type") or "").strip().lower()
+        is_brand = ("brand_logo" in mp_name) or (cut_t == "brand_logo_card")
+        is_special = (
+            is_brand
+            or c.get("track_role") == "code_broll"
+            or bool(c.get("source_is_code_scene"))
+            or any(tok in mp_name for tok in ("cert_", "showroom_cert", "outro_card", "intro_card"))
+            or ("card" in mp_name and "broll" not in mp_name)
+            or cut_t in {"card_entry", "chapter_turn", "pip_entry", "diagram_card"}
+        )
+        if is_special:
+            if not (mp_name and mp_name == prev_special_media):
+                cands.append({
+                    "kind": "brand_logo_card" if is_brand else "special_card",
+                    "origin": mp_name or cut_t or "special_card",
+                    "time_sec": t_c,
+                    "opus_style": c.get("opus_style"),
+                    "sfx_role": "primary_card",
+                    "event_id": c.get("clip_id"),
+                    "allow_opening_shift": True,
+                })
+            prev_special_media = mp_name
+        else:
+            prev_special_media = ""
+
+    # 3. explainer_broll_windows
+    for w in edl.get("explainer_broll_windows") or []:
+        if not isinstance(w, dict):
+            continue
+        t_w = float(w.get("start_sec") if w.get("start_sec") is not None else (float(w.get("start_frame") or 0) / float(fps)))
+        if w.get("end_sec") is not None:
+            dur_w = float(w.get("end_sec") or t_w) - t_w
+        elif w.get("duration_sec") is not None:
+            dur_w = float(w.get("duration_sec") or 0.0)
+        else:
+            dur_w = 1.5
+        if dur_w < 0.75:
+            continue
+        cands.append({
+            "kind": "explainer_broll",
+            "origin": "explainer_broll_windows",
+            "time_sec": round(t_w, 4),
+            "opus_style": w.get("opus_style") or w.get("variant"),
+            "sfx_role": "brush_page",
+            "event_id": w.get("id") or w.get("group_id"),
+            "allow_opening_shift": True,
+        })
+
+    # 4. kinetic_stage.items
+    if isinstance(kinetic_stage_plan, dict):
+        plan_opus = kinetic_stage_plan.get("opus_style")
+        for it in kinetic_stage_plan.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            rk = str(it.get("sfx_role") or "").strip().lower()
+            var_k = str(it.get("variant") or "").strip().lower()
+            if (not rk) or rk in {"ding", "chime"} or var_k in {"plain_bridge", "clean_breath", "bridge_bar"}:
+                continue
+            t_it = float(it.get("start_sec") if it.get("start_sec") is not None else (float(it.get("start_frame") or 0) / float(fps)))
+            cands.append({
+                "kind": "kinetic_stage_item",
+                "origin": str(it.get("variant") or rk),
+                "time_sec": round(t_it, 4),
+                "opus_style": it.get("opus_style") or plan_opus,
+                "event_id": it.get("id"),
+                "allow_opening_shift": True,
+            })
+
+    # 5. 03b_director_plan.json["acts"] 显式章节大转折
+    dp_path = pipeline_dir / "03b_director_plan.json"
+    if dp_path.is_file():
+        try:
+            dp_doc = read_json(dp_path)
+        except Exception:
+            dp_doc = {}
+        acts = dp_doc.get("acts") if isinstance(dp_doc, dict) else None
+        prev_drole: Optional[str] = None
+        for act in acts or []:
+            if not isinstance(act, dict):
+                continue
+            prim = str(act.get("primitive") or "").strip().lower()
+            drole = str(act.get("dramatic_role") or "").strip().lower()
+            sid = act.get("sentence_id")
+            if act.get("start_sec") is not None:
+                t_a = float(act.get("start_sec"))
+            else:
+                t_a = float((sentences_map.get(sid) or {}).get("start_sec") or 0.0)
+            explicit_turn = (
+                int(act.get("sfx_budget") or 0) > 0
+                or bool(act.get("is_chapter_turn") or act.get("chapter_break") or act.get("section_break"))
+                or (prim not in {"", "plain_bridge", "clean_breath", "subtitle_only", "none"})
+                or (drole in {"hook", "twist", "climax", "turn", "reveal", "turning_point", "summary", "cta"} and drole != prev_drole)
+            )
+            if explicit_turn:
+                cands.append({
+                    "kind": "act_chapter_turn",
+                    "origin": prim or drole or "act_turn",
+                    "time_sec": round(t_a, 4),
+                    "opus_style": act.get("opus_style"),
+                    "sfx_role": "air_transition",
+                    "event_id": sid or act.get("id"),
+                    "allow_opening_shift": False,
+                })
+            elif prev_drole is not None and drole and drole != prev_drole:
+                cands.append({
+                    "kind": "act_role_shift",
+                    "origin": f"{prev_drole}->{drole}",
+                    "time_sec": round(t_a, 4),
+                    "opus_style": act.get("opus_style"),
+                    "sfx_role": "air_transition",
+                    "event_id": sid or act.get("id"),
+                    "allow_opening_shift": False,
+                })
+            if drole:
+                prev_drole = drole
+
+    return cands
+
+
+def _render_editorial_sfx_track(
+    sfx_cues: List[Dict[str, Any]],
+    total_dur: float,
+    total_samples: int,
+    fps: int,
+) -> np.ndarray:
+    """Editorial 克制渲染 06_sfx_track.wav：保留自然动态与尾音，禁用 RMS 强拉与高频刺耳提亮，严守首尾静音区。"""
+    sfx_track = np.zeros((total_samples, 2), dtype=np.float32)
+    cache: Dict[str, Tuple[np.ndarray, int, float, float]] = {}
+    tail_cutoff_sec = max(0.0, total_dur - EDITORIAL_ENDING_GUARD_SEC)
+    tail_cutoff_idx = int(round(tail_cutoff_sec * SR))
+    head_guard_idx = int(round(EDITORIAL_OPENING_GUARD_SEC * SR))
+
+    for cue in sfx_cues:
+        fp = cue["file"]
+        if fp not in cache:
+            arr, _ = load_stereo_wav_np(Path(fp))
+            raw_pk = float(np.max(np.abs(arr))) if len(arr) > 0 else 0.0
+            if raw_pk > 0.70:
+                arr = (arr * (0.70 / raw_pk)).astype(np.float32)
+            arr, cut_idx = _trim_sfx_leading_ramp(arr, SR, lo_hz=300.0)
+            onset_off = _measure_sfx_onset_offset_sec(arr, SR, lo_hz=300.0, thr=0.14)
+            peak_off = _measure_sfx_peak_offset_sec(arr, SR)
+            cache[fp] = (arr, cut_idx, onset_off, peak_off)
+
+        arr, cut_idx, onset_off, peak_off = cache[fp]
+        anchor_t = float(cue["time_sec"])
+        file_start_sec = max(EDITORIAL_OPENING_GUARD_SEC, anchor_t - onset_off)
+        cue["onset_time_sec"] = round(file_start_sec + onset_off, 4)
+        cue["peak_time_sec"] = round(file_start_sec + peak_off, 4)
+        cue["file_start_sec"] = round(file_start_sec, 4)
+        cue["trim_head_sec"] = round(cut_idx / float(SR), 4)
+        eff_gain_db = float(cue.get("gain_db", 0.0))
+        gain = 10.0 ** (min(0.0, eff_gain_db) / 20.0)
+
+        start_idx = max(head_guard_idx, int(round(file_start_sec * SR)))
+        max_end = tail_cutoff_idx if tail_cutoff_idx > head_guard_idx else total_samples
+        end_idx = min(max_end, start_idx + len(arr))
+        if end_idx > start_idx:
+            piece = arr[: end_idx - start_idx]
+            if end_idx - start_idx < len(arr):
+                piece = _fade_sfx_edges(piece, SR, fade_in_sec=0.0, fade_out_sec=0.040)
+            sfx_track[start_idx:end_idx] += piece * gain
+
+    if total_dur > 0.30 and head_guard_idx > 0:
+        sfx_track[:min(head_guard_idx, total_samples)] = 0.0
+    if total_dur > 0.85 and tail_cutoff_idx < total_samples:
+        sfx_track[max(0, tail_cutoff_idx):] = 0.0
+    return sfx_track
+
+
+def _render_legacy_sfx_track(
+    sfx_cues: List[Dict[str, Any]],
+    total_samples: int,
+    sfx_per_min_tgt: float,
+) -> np.ndarray:
+    """Legacy 模式按既有 849 单测基线口径渲染 06_sfx_track.wav。"""
+    sfx_track = np.zeros((total_samples, 2), dtype=np.float32)
+    sfx_cache: Dict[str, Tuple[np.ndarray, int, float, float]] = {}
+    for cue in sfx_cues:
+        fp = cue["file"]
+        if fp not in sfx_cache:
+            arr, _ = load_stereo_wav_np(Path(fp))
+            m_abs = np.abs(arr.mean(axis=1))
+            active_m = m_abs[m_abs >= max(1e-4, float(np.max(m_abs)) * 0.15)]
+            core_rms = float(np.sqrt(np.mean(active_m ** 2) + 1e-10)) if len(active_m) > 0 else 0.01
+            norm_gain = min(10.0, 0.25 / max(1e-4, core_rms))
+            peak_cap = 0.85 / max(1e-4, float(np.max(np.abs(arr))))
+            arr = (arr * min(norm_gain, peak_cap)).astype(np.float32)
+            arr = _enhance_sfx_presence(arr, SR)
+            arr, cut_idx = _trim_sfx_leading_ramp(arr, SR)
+            if sfx_per_min_tgt >= 25.0 and len(arr) > int(1.0 * SR):
+                pk_sec = _measure_sfx_peak_offset_sec(arr, SR)
+                max_len = min(len(arr), int((pk_sec + 0.85) * SR))
+                if max_len >= int(0.45 * SR) and max_len < len(arr):
+                    arr = _fade_sfx_edges(arr[:max_len], SR, fade_in_sec=0.0, fade_out_sec=0.08)
+            onset_off = _measure_sfx_onset_offset_sec(arr, SR)
+            peak_off = _measure_sfx_peak_offset_sec(arr, SR)
+            sfx_cache[fp] = (arr, cut_idx, onset_off, peak_off)
+        arr, cut_idx, onset_off, peak_off = sfx_cache[fp]
+        anchor_t = float(cue["time_sec"])
+        file_start_sec = max(0.0, anchor_t - onset_off)
+        cue["onset_time_sec"] = round(file_start_sec + onset_off, 4)
+        cue["peak_time_sec"] = round(file_start_sec + peak_off, 4)
+        cue["file_start_sec"] = round(file_start_sec, 4)
+        cue["trim_head_sec"] = round(cut_idx / float(SR), 4)
+        eff_gain_db = float(cue["gain_db"])
+        if len(sfx_cues) <= 3:
+            # 极稀疏点睛音效（如 style_01 全片仅 1 处敲锣）给足 2–8kHz 存在感，避免被浓密口播彻底淹没
+            eff_gain_db = min(0.0, eff_gain_db + 6.5)
+            cue["gain_db"] = round(eff_gain_db, 1)
+        gain = 10.0 ** (min(0.0, eff_gain_db) / 20.0)
+        start_idx = max(0, int(round(file_start_sec * SR)))
+        end_idx = min(total_samples, start_idx + len(arr))
+        if end_idx > start_idx:
+            piece = arr[: end_idx - start_idx]
+            if end_idx - start_idx < len(arr):
+                piece = _fade_sfx_edges(piece, SR, fade_in_sec=0.0)
+            sfx_track[start_idx:end_idx] += piece * gain
+    return sfx_track
+
+
+def _pick_editorial_sfx_cues(
+    pipeline_dir: Path,
+    style_id: str,
+    fps: int,
+    total_dur: float,
+    edl: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    visual_elements: Sequence[Dict[str, Any]],
+    kinetic_stage_plan: Optional[Dict[str, Any]],
+    eff_palette: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Optional[str], int]:
+    """执行 editorial 拟音选点与物理家族轮换派音（同音色不连击）。"""
+    from editorial_audio_catalog import resolve_palette_sfx
+
+    cands = _extract_editorial_sfx_candidates(
+        pipeline_dir, edl, audio_events, visual_elements, kinetic_stage_plan, fps,
+    )
+    sfx_res = select_editorial_sfx_cues(
+        cands,
+        {
+            "style_id": style_id,
+            "sentences": audio_events.get("sentences") or [],
+            "duration_sec": total_dur,
+        },
+        palette_id=eff_palette,
+    )
+    sfx_cues: List[Dict[str, Any]] = []
+    last_sfx_name: Optional[str] = None
+    usage_counts: Dict[str, int] = {}
+    no_files_families: List[str] = []
+
+    for acc in sfx_res["accepted"]:
+        fam_res = resolve_palette_sfx(palette_id=eff_palette, opus_style=acc.get("opus_style"))
+        role_k = str(acc.get("sfx_role") or "brush_page")
+        role_pool = list((fam_res.get("by_role") or {}).get(role_k) or [])
+        all_pool = list(fam_res.get("files") or [])
+        if not role_pool:
+            role_pool = all_pool
+        if not all_pool and not role_pool:
+            no_files_families.append(str(fam_res.get("family_id") or acc.get("foley_family") or eff_palette))
+            continue
+
+        non_repeat_role = [p for p in role_pool if p.name != last_sfx_name]
+        if non_repeat_role:
+            non_repeat_role.sort(key=lambda p: (usage_counts.get(p.name, 0), p.name))
+            picked_p = non_repeat_role[0]
+        else:
+            non_repeat_any = [p for p in all_pool if p.name != last_sfx_name]
+            if non_repeat_any:
+                non_repeat_any.sort(key=lambda p: (usage_counts.get(p.name, 0), p.name))
+                picked_p = non_repeat_any[0]
+            else:
+                picked_p = role_pool[0] if role_pool else all_pool[0]
+
+        usage_counts[picked_p.name] = usage_counts.get(picked_p.name, 0) + 1
+        last_sfx_name = picked_p.name
+        t_cue = round(float(acc["time_sec"]), 4)
+        frame_c = int(round(t_cue * fps))
+        sfx_cues.append({
+            "id": "",
+            "file": str(picked_p.resolve()),
+            "sfx_name": picked_p.name,
+            "sfx_role": role_k,
+            "foley_family": str(fam_res.get("family_id") or acc.get("foley_family") or ""),
+            "opus_style": acc.get("opus_style"),
+            "palette_id": eff_palette,
+            "time_sec": round(frame_c / float(fps), 4),
+            "frame": frame_c,
+            "gain_db": float(acc.get("gain_db", -3.5)),
+            "event_id": acc.get("event_id"),
+            "role": role_k,
+            "reason": acc.get("reason"),
+            "anchor": {
+                "kind": acc.get("reason"),
+                "time_sec": acc.get("anchor_time"),
+                "offset_sec": acc.get("offset_sec"),
+                "origin": acc.get("origin"),
+            },
+            "anchor_time": acc.get("anchor_time"),
+            "policy": acc.get("policy"),
+        })
+
+    sfx_cues.sort(key=lambda x: x["frame"])
+    for idx_cue, cue in enumerate(sfx_cues, start=1):
+        cue["id"] = f"sfx_{idx_cue:03d}"
+
+    disabled_reason: Optional[str] = None
+    if not sfx_cues:
+        if no_files_families:
+            fams_txt = ", ".join(sorted(set(no_files_families)))
+            disabled_reason = f"editorial 拟音目录暂无实音文件（家族 {fams_txt}）"
+        elif not sfx_res["accepted"]:
+            disabled_reason = f"editorial 模式下无可触发的非字幕有效结构锚点（套系 {eff_palette}）"
+
+    max_budget = int((sfx_res.get("target_range") or [3, 6])[1])
+    return sfx_cues, sfx_res, disabled_reason, max_budget
+
+
+def _select_legacy_sfx_cues(
+    pipeline_dir: Path,
+    style_id: str,
+    fps: int,
+    total_dur: float,
+    visual_elements: Sequence[Dict[str, Any]],
+    cut_events: Sequence[Dict[str, Any]],
+    cut_times_list: Sequence[float],
+    line_starts: Sequence[float],
+    beat_times: Sequence[float],
+    sent_spans: Sequence[Dict[str, Any]],
+    sfx_pool: Dict[str, List[Path]],
+    sfx_files: Dict[str, List[Path]],
+    sfx_truth: Optional[Dict[str, Any]],
+    truth_count: Optional[int],
+    max_sfx_budget: int,
+    base_gain_db: float,
+    kinetic_stage_mode: bool,
+    kinetic_stage_plan: Optional[Dict[str, Any]],
+    director_stage: bool,
+    kinetic_choreographer: Any,
+    sfx_disabled_reason: Optional[str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], Optional[str]]:
+    """Legacy 模式音效选点（保持与既有 849 单测完全一致）。"""
+    _vis_anchor_kinds = {"flower_text", "stamp_tag", "quote_citation_card", "center_burst_title", "end_card_cta"}
+    vis_anchor_specs: List[Dict[str, Any]] = [
+        {
+            "start_sec": round(int(v.get("start_frame") or 0) / float(fps), 4),
+            "end_sec": round(int(v.get("end_frame") or 0) / float(fps), 4),
+            "origin_role": str(v.get("display_role") or v.get("kind") or "flower"),
+            "trigger": str(v.get("trigger") or ""),
+        }
+        for v in visual_elements
+        if str(v.get("kind") or "") in _vis_anchor_kinds
+        and int(v.get("end_frame") or 0) > int(v.get("start_frame") or 0)
+        and float(int(v.get("start_frame") or 0) / float(fps)) <= total_dur - 0.5
+    ]
+
+    sfx_cands: List[Dict[str, Any]] = []
+    _seen_t: set = set()
+
+    def _add_cand(t: float, **kw: Any) -> None:
+        try:
+            key = round(float(t), 2)
+        except (TypeError, ValueError):
+            return
+        if key in _seen_t:
+            return
+        _seen_t.add(key)
+        sfx_cands.append({"time_sec": round(float(t), 4), **kw})
+
+    sfx_pol = SfxPolicy(style_id)
+    _cut_role_cycle: List[str] = []
+    _roles_tbl = (sfx_pol.rules or {}).get("roles") or {}
+    for _r_name, _r_meta in sorted(
+        _roles_tbl.items(),
+        key=lambda kv: -float(((kv[1] or {}).get("triggers") or {}).get("cut") or 0.0),
+    ):
+        _cut_cnt = int(((_r_meta or {}).get("triggers") or {}).get("cut") or 0)
+        if _cut_cnt > 0 and _r_name in sfx_files and sfx_files[_r_name]:
+            _cut_role_cycle.extend([_r_name] * min(4, _cut_cnt))
+
+    cut_role_idx = 0
+    for ev in cut_events:
+        cand_kw: Dict[str, Any] = {
+            "origin": "cut",
+            "event_type": ev["type"],
+            "shot_type": ev["shot_type"],
+            "event_id": ev["event_id"],
+        }
+        if _cut_role_cycle:
+            cand_kw["role"] = _cut_role_cycle[cut_role_idx % len(_cut_role_cycle)]
+            cut_role_idx += 1
+        _add_cand(ev["time_sec"], **cand_kw)
+    for fl in vis_anchor_specs:
+        _orole = "number" if fl["trigger"] == "number" else fl["origin_role"]
+        _add_cand(fl["start_sec"], origin=_orole, event_type="sentence_start")
+        if fl.get("end_sec"):
+            _erole = "end_card_cta" if fl["origin_role"] == "end_card_cta" else "flower_exit"
+            _add_cand(fl["end_sec"], origin=_erole, event_type="sentence_start")
+    if "line" in sfx_pol.allowed_triggers:
+        for t_line in line_starts:
+            _add_cand(t_line, origin="line", event_type="sentence_start")
+    if "beat" in sfx_pol.allowed_triggers:
+        for t_beat in beat_times:
+            _add_cand(t_beat, origin="beat", event_type="bgm_beat")
+
+    sfx_res = sfx_pol.evaluate(sfx_cands, {
+        "cut_events": cut_events,
+        "cut_times": cut_times_list,
+        "flower_starts": [f["start_sec"] for f in vis_anchor_specs],
+        "flower_ends": [f["end_sec"] for f in vis_anchor_specs if f.get("end_sec")],
+        "line_starts": line_starts,
+        "beats": beat_times,
+        "sentences": sent_spans,
+        "duration_sec": total_dur,
+    })
+    if not sfx_pool:
+        sfx_res["accepted"] = []
+        sfx_res["n_accepted"] = 0
+    if len(sfx_res["accepted"]) > max_sfx_budget:
+        for extra in sfx_res["accepted"][max_sfx_budget:]:
+            sfx_res["dropped"].append({
+                "time_sec": extra.get("time_sec"), "reason": extra.get("reason"),
+                "anchor_time": extra.get("anchor_time"), "dropped_because": "budget_cap",
+                "detail": f"超过该风格每分密度换算的预算 {max_sfx_budget} 条",
+            })
+            sfx_res["rows"].append({
+                "time_sec": extra.get("time_sec"), "decision": "drop",
+                "trigger": extra.get("reason"), "anchor_time": extra.get("anchor_time"),
+                "offset_sec": extra.get("offset_sec"), "why": "budget_cap",
+            })
+        sfx_res["accepted"] = sfx_res["accepted"][:max_sfx_budget]
+        sfx_res["n_accepted"] = len(sfx_res["accepted"])
+
+    sfx_cues: List[Dict[str, Any]] = []
+    sfx_truth_muted = (sfx_truth is not None and truth_count == 0)
+    has_style_sfx_truth = (not sfx_truth_muted) and (
+        bool(sfx_pool) or (ASSETS_DIR / "sound_vibe" / "sfx" / f"{style_id}_accent.wav").is_file()
+    )
+    if (
+        (not sfx_truth_muted)
+        and kinetic_stage_mode
+        and kinetic_stage_plan is not None
+        and (has_style_sfx_truth or director_stage)
+    ):
+        k_sfx_assets = kinetic_choreographer.ensure_kinetic_sfx_assets(
+            pipeline_dir / "06_kinetic_sfx", style_id=style_id, assets_dir=ASSETS_DIR,
+        )
+        k_items_sorted = sorted(
+            [it for it in (kinetic_stage_plan.get("items") or []) if it.get("sfx_role")],
+            key=lambda it: (float(it.get("start_sec") or 0.0), int(it.get("track_lane") or 0)),
+        )
+        min_gap = kinetic_choreographer._DIRECTOR_SFX_GAP_SEC if director_stage else 0.58
+        last_k_sfx_t = -9.9
+        last_frame = -10 * fps
+        k_rows: List[Dict[str, Any]] = []
+        k_dropped: List[Dict[str, Any]] = []
+        for it in k_items_sorted:
+            t_it = round(float(it.get("start_sec") or 0.0), 4)
+            role_k = str(it.get("sfx_role") or "swish")
+            if role_k in {"ding", "chime"}:
+                continue
+            wav_p = k_sfx_assets.get(role_k) or next(iter(k_sfx_assets.values()), None)
+            if wav_p is None or not Path(wav_p).is_file():
+                continue
+            frame_c = int(round(t_it * fps))
+            too_close = (frame_c - last_frame < math.ceil(min_gap * fps)
+                         if director_stage else t_it - last_k_sfx_t < min_gap)
+            if too_close:
+                k_dropped.append({"time_sec": t_it, "reason": "kinetic_min_gap", "dropped_because": f"min_gap_{min_gap:g}s", "detail": f"与前音间距<{min_gap:.2f}s"})
+                k_rows.append({"time_sec": t_it, "decision": "drop", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": 0.0, "why": f"{role_k}｜间距<{min_gap:g}s跳过"})
+                continue
+            if len(sfx_cues) >= max_sfx_budget:
+                k_dropped.append({"time_sec": t_it, "reason": "budget_cap", "dropped_because": "budget_cap", "detail": f"达风格音效预算上限 {max_sfx_budget}"})
+                k_rows.append({"time_sec": t_it, "decision": "drop", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": 0.0, "why": f"{role_k}｜预算上限跳过"})
+                continue
+            cue_t = t_it
+            gain_k = -4.2 if role_k in ("boom_heavy", "punch", "boom_hollow", "cash_register") else -4.8
+            sfx_cues.append({
+                "id": "",
+                "file": str(Path(wav_p).resolve()),
+                "sfx_name": Path(wav_p).name,
+                "sfx_role": role_k,
+                "time_sec": cue_t,
+                "frame": frame_c,
+                "gain_db": gain_k,
+                "event_id": it.get("id"),
+                "role": role_k,
+                "reason": "kinetic_stage_item",
+                "anchor": {"kind": "kinetic_stage_item", "time_sec": t_it, "offset_sec": round(cue_t - t_it, 4), "origin": str(it.get("jianying_anim_name") or it.get("variant") or "kinetic")},
+                "anchor_time": t_it,
+                "policy": f"{style_id} 花字动效↔音效 0ms 咬合 ({it.get('jianying_anim_name') or role_k} ↔ {role_k})",
+            })
+            k_rows.append({"time_sec": cue_t, "decision": "keep", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": round(cue_t - t_it, 4), "why": f"{role_k}｜{it.get('jianying_anim_name') or '动效'}咬合"})
+            last_k_sfx_t, last_frame = t_it, frame_c
+        sfx_res = {
+            "style_id": style_id,
+            "rules_used": f"kinetic_stage:{style_id}",
+            "n_candidates": len(k_items_sorted),
+            "n_accepted": len(sfx_cues),
+            "n_dropped": len(k_dropped),
+            "accepted": sfx_cues,
+            "dropped": k_dropped,
+            "rows": k_rows,
+        }
+        sfx_disabled_reason = None
+    else:
+        if not sfx_pool:
+            sfx_res["accepted"] = []
+        last_sfx_name: Optional[str] = None
+        recent_sfx_usage: Dict[str, List[float]] = {}
+        _unique_sfx_paths = {str(p.resolve()) for v in sfx_files.values() for p in (v or [])}
+        _total_pool_files = max(1, len(_unique_sfx_paths))
+        _budget_per_file = int(math.ceil(max(1, max_sfx_budget) / float(_total_pool_files)))
+        _interval_per_file = max(2, int(math.ceil(max(1.0, total_dur) / 11.5)))
+        max_per_file_60s = max(2, min(8, min(_budget_per_file, _interval_per_file)))
+        _REASON_TRIM = {"cut": 0.5, "flower": 1.0, "line": -1.2, "beat": -1.6, "free": -1.6}
+        for acc in sfx_res["accepted"]:
+            t_cue = round(float(acc["time_sec"]), 4)
+            reason_s = str(acc.get("reason") or "")
+            origin_s = str(acc.get("origin") or "")
+            role_pick = str(acc.get("role") or "misc")
+            if origin_s in ("giant_text", "flower", "number", "center_burst_title") or reason_s == "flower":
+                role_order = ["accent", "hook", "info", "cut"]
+            elif origin_s in ("flower_exit", "end_card", "end_card_cta"):
+                role_order = ["info", "hook", "accent", "cut"]
+            elif reason_s == "cut":
+                role_order = ["cut", "accent", "info", "hook"]
+            elif reason_s == "line":
+                role_order = ["info", "accent", "hook", "cut"]
+            else:
+                role_order = [role_pick, "cut", "accent", "info", "hook"]
+            if role_pick in sfx_files and role_pick not in role_order:
+                role_order = [role_pick] + role_order
+            elif role_pick in sfx_files and role_order[0] != role_pick and reason_s not in ("flower", "cut"):
+                role_order = [role_pick] + [r for r in role_order if r != role_pick]
+            elif reason_s == "cut" and role_pick in sfx_files and sfx_files.get(role_pick):
+                role_order = [role_pick] + [r for r in role_order if r != role_pick]
+
+            sf: Optional[Path] = None
+            picked_role = role_pick
+            tried_paths: set = set()
+            for cand_role in role_order:
+                c_list = [p for p in (sfx_files.get(cand_role) or []) if str(p) not in tried_paths]
+                if not c_list:
+                    continue
+                sf_try = rotate_sfx(
+                    c_list, last_sfx_name,
+                    recent_usage=recent_sfx_usage, cur_time_sec=t_cue, max_same_per_60s=max_per_file_60s,
+                )
+                if sf_try is not None:
+                    sf = sf_try
+                    picked_role = cand_role
+                    break
+                tried_paths.update(str(p) for p in c_list)
+            if sf is None:
+                fallback_cands = [p for _r in _SFX_ROLES for p in sfx_pool.get(_r, []) if str(p) not in tried_paths]
+                sf = rotate_sfx(
+                    fallback_cands, last_sfx_name,
+                    recent_usage=recent_sfx_usage, cur_time_sec=t_cue, max_same_per_60s=max_per_file_60s,
+                )
+            if sf is None:
+                sfx_res["dropped"].append({
+                    "time_sec": t_cue, "reason": acc.get("reason"),
+                    "anchor_time": acc.get("anchor_time"), "dropped_because": "same_sfx_60s_cap",
+                    "detail": f"60s 滑窗内本风格可用音效均已达到单文件上限 {max_per_file_60s} 次",
+                })
+                sfx_res["n_dropped"] = len(sfx_res["dropped"])
+                continue
+            recent_sfx_usage.setdefault(sf.name, []).append(t_cue)
+            last_sfx_name = sf.name
+            frame_c = int(round(t_cue * fps))
+            cue_gain = round(max(-14.0, min(-3.5, base_gain_db + _REASON_TRIM.get(reason_s, 0.0))), 1)
+            sfx_cues.append({
+                "id": "",
+                "file": str(sf.resolve()),
+                "sfx_name": sf.name,
+                "time_sec": round(frame_c / float(fps), 4),
+                "frame": frame_c,
+                "gain_db": cue_gain,
+                "event_id": acc.get("event_id"),
+                "role": picked_role if role_pick == "misc" else role_pick,
+                "reason": acc.get("reason"),
+                "anchor": {"kind": acc.get("reason"), "time_sec": acc.get("anchor_time"),
+                           "offset_sec": acc.get("offset_sec"), "origin": acc.get("origin")},
+                "anchor_time": acc.get("anchor_time"),
+                "policy": acc.get("policy"),
+            })
+
+    sfx_cues.sort(key=lambda x: x["frame"])
+    for idx_cue, cue in enumerate(sfx_cues, start=1):
+        cue["id"] = f"sfx_{idx_cue:03d}"
+    return sfx_cues, sfx_res, sfx_disabled_reason
+
+
 def run_step6(
     pipeline_dir: Path,
     fps: int = DEFAULT_FPS,
@@ -981,13 +1746,22 @@ def run_step6(
     keep_manual_texts: bool = False,
     no_v6_director: bool = False,
     enable_v6_director: bool = False,
+    sfx_mode: Optional[str] = None,
+    audio_palette: Optional[str] = None,
+    sfx_only: bool = False,
 ) -> Dict[str, Any]:
     audio_events = read_json(pipeline_dir / "03_audio_events.json")
     edl = read_json(pipeline_dir / "04_edl.json")
     man_p = pipeline_dir / "01_manifest.json"
     manifest = read_json(man_p) if man_p.exists() else {"items": []}
     prev_pkg_p = pipeline_dir / "06_packaging.json"
-    prev_visuals = (read_json(prev_pkg_p).get("visual_elements") or []) if (keep_manual_texts and prev_pkg_p.is_file()) else []
+    prev_pkg = read_json(prev_pkg_p) if prev_pkg_p.is_file() else {}
+    prev_visuals = (prev_pkg.get("visual_elements") or []) if (keep_manual_texts and prev_pkg) else []
+    eff_sfx_mode = str(
+        sfx_mode if sfx_mode is not None else (prev_pkg.get("sfx_mode") if (sfx_only and prev_pkg) else "legacy")
+    ).strip().lower()
+    if eff_sfx_mode not in {"legacy", "editorial"}:
+        raise ValueError(f"不支持的 sfx_mode={eff_sfx_mode!r}，仅允许 legacy | editorial")
 
     faces_by_mp4: Dict[str, List[Dict[str, int]]] = {}
     for it in manifest.get("items", []):
@@ -997,8 +1771,16 @@ def run_step6(
             faces_by_mp4[mp] = fl
 
     if not style_id:
-        style_id = edl.get("style_id") or load_style_applied(pipeline_dir)
+        style_id = (prev_pkg.get("style_id") if sfx_only else None) or edl.get("style_id") or load_style_applied(pipeline_dir)
     style_id = str(style_id or "style_01")
+
+    from editorial_audio_catalog import default_palette_for_style
+    eff_palette = str(
+        audio_palette
+        or ((audio_events.get("bgm") or {}).get("audio_palette"))
+        or (prev_pkg.get("audio_palette") if prev_pkg else None)
+        or default_palette_for_style(style_id)
+    ).strip() or default_palette_for_style(style_id)
 
     vibe_prof = None
     try:
@@ -1145,56 +1927,15 @@ def run_step6(
     raw_pain_kws = [str(k) for k in ((read_json(raw_intel_p).get("pain_keywords") or [])
                                     if raw_intel_p.is_file() else []) if str(k).strip()]
 
-    def _visual_shot_role(clip_obj: Dict[str, Any]) -> str:
-        r = str(clip_obj.get("track_role") or "a_roll")
-        if r in ("b_roll", "code_broll") or bool(clip_obj.get("b_roll_overlay")):
-            return "b_roll"
-        lay = clip_obj.get("pip_layout")
-        if isinstance(lay, dict) and lay.get("secondary_media_path") and float(lay.get("fg_scale") or 1.0) < 0.98:
-            return "b_roll"
-        return r
-
-    clip_bounds: List[Tuple[int, int, str, float]] = []
-    for c in edl.get("clips", []):
-        role_c = _visual_shot_role(c)
-        clip_bounds.append((int(c["timeline_in_frame"]), int(c["timeline_out_frame"]),
-                            role_c, float(c.get("duration_sec") or 0.0)))
-
-    def _shot_at(t: float) -> Tuple[str, float]:
-        f_t = float(t) * fps
-        for a_f, b_f, role_c, dur_c in clip_bounds:
-            if a_f <= f_t < b_f:
-                return role_c, dur_c
-        return "a_roll", 0.0
-
-    _shot_lens = sorted(d for _a, _b, _r, d in clip_bounds if d > 0)
-    shot_median_sec = _shot_lens[len(_shot_lens) // 2] if _shot_lens else 0.0
-
-    cut_events: List[Dict[str, Any]] = []
-    clips_list = edl["clips"]
-    for idx_c in range(1, len(clips_list)):
-        prev_c = clips_list[idx_c - 1]
-        c = clips_list[idx_c]
-        prev_role = _visual_shot_role(prev_c)
-        role_c = _visual_shot_role(c)
-        t_cut = round(int(c["cut_event_frame"]) / float(fps), 4)
-        ev_t = str(c.get("cut_event_type") or "")
-        # A/B-roll 跨轨画面切换、或前 3s 开场黄金切镜均属结构性场景转折（shot_change），不应被误判为无故口播微切
-        if prev_role != role_c or (t_cut <= 3.15 and ev_t in ("bgm_beat", "stress", "")):
-            ev_t = "shot_change"
-        cut_events.append({
-            "time_sec": t_cut,
-            "type": ev_t,
-            "shot_type": role_c,
-            "event_id": c.get("cut_event_id"),
-            "role_switch": prev_role != role_c,
-        })
-    cut_times_list = [e["time_sec"] for e in cut_events]
-    line_starts = [round(float(s.get("start_sec", 0.0)), 4) for s in sentences_all]
-    beat_times = [float(b) for b in ((audio_events.get("bgm") or {}).get("beat_times_sec") or [])]
-    sent_spans = [{"start_sec": float(s.get("start_sec", 0.0)),
-                   "end_sec": float(s.get("end_sec", 0.0)),
-                   "text": str(s.get("text") or "")} for s in sentences_all]
+    _tl_ctx = _extract_timeline_cuts_and_spans(edl, audio_events, fps)
+    clip_bounds = _tl_ctx["clip_bounds"]
+    _shot_at = _tl_ctx["shot_at"]
+    shot_median_sec = _tl_ctx["shot_median_sec"]
+    cut_events = _tl_ctx["cut_events"]
+    cut_times_list = _tl_ctx["cut_times_list"]
+    line_starts = _tl_ctx["line_starts"]
+    beat_times = _tl_ctx["beat_times"]
+    sent_spans = _tl_ctx["sent_spans"]
 
     import element_rules
     import kinetic_choreographer
@@ -1203,6 +1944,92 @@ def run_step6(
     kinetic_stage_mode = kinetic_choreographer.is_kinetic_stage_style(
         style_id, enable_v6_director=v6_enabled,
     )
+
+    if sfx_only and prev_pkg:
+        visual_elements = list(prev_pkg.get("visual_elements") or [])
+        kinetic_stage_plan = prev_pkg.get("kinetic_stage")
+        ending = prev_pkg.get("ending_plan")
+        director_stage_kept = bool(
+            prev_pkg.get("director_plan_applied")
+            or (isinstance(kinetic_stage_plan, dict) and kinetic_stage_plan.get("director_source"))
+        )
+        if director_stage_kept and isinstance(kinetic_stage_plan, dict) and kinetic_stage_plan.get("sfx_budget") is not None:
+            max_sfx_budget = int(kinetic_stage_plan["sfx_budget"])
+        if eff_sfx_mode == "editorial":
+            sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
+                pipeline_dir=pipeline_dir,
+                style_id=style_id,
+                fps=fps,
+                total_dur=total_dur,
+                edl=edl,
+                audio_events=audio_events,
+                visual_elements=visual_elements,
+                kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
+                eff_palette=eff_palette,
+            )
+            sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
+        else:
+            sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+                pipeline_dir=pipeline_dir,
+                style_id=style_id,
+                fps=fps,
+                total_dur=total_dur,
+                visual_elements=visual_elements,
+                cut_events=cut_events,
+                cut_times_list=cut_times_list,
+                line_starts=line_starts,
+                beat_times=beat_times,
+                sent_spans=sent_spans,
+                sfx_pool=sfx_pool,
+                sfx_files=sfx_files,
+                sfx_truth=sfx_truth,
+                truth_count=truth_count,
+                max_sfx_budget=max_sfx_budget,
+                base_gain_db=base_gain_db,
+                kinetic_stage_mode=kinetic_stage_mode,
+                kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
+                director_stage=director_stage_kept,
+                kinetic_choreographer=kinetic_choreographer,
+                sfx_disabled_reason=sfx_disabled_reason,
+            )
+            sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
+
+        sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
+        save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
+        prev_budget = dict(prev_pkg.get("budget") or {})
+        prev_budget["max_sfx_cues"] = max_sfx_budget
+        prev_budget["used_sfx_cues"] = len(sfx_cues)
+        packaging = dict(prev_pkg)
+        packaging.update({
+            "step": "06_packaging",
+            "style_id": style_id,
+            "sfx_mode": eff_sfx_mode,
+            "sfx_track_wav": str(sfx_wav_path.resolve()),
+            "sfx_disabled_reason": sfx_disabled_reason,
+            "sfx_per_min_target": round(float(sfx_per_min_tgt), 1),
+            "sfx_source_dir": "audio_editorial/sfx" if eff_sfx_mode == "editorial" else f"sound_vibe/sfx/{style_id}",
+            "budget": prev_budget,
+            "sfx_cues": sfx_cues,
+            "sfx_dropped": sfx_res.get("dropped") or [],
+            "sfx_justification": {
+                "rules_used": sfx_res.get("rules_used"),
+                "n_candidates": sfx_res.get("n_candidates"),
+                "n_accepted": sfx_res.get("n_accepted"),
+                "rows": sfx_res.get("rows"),
+            },
+        })
+        if eff_sfx_mode == "editorial" or audio_palette:
+            packaging["audio_palette"] = eff_palette
+        write_json(pipeline_dir / "06_packaging.json", packaging)
+        if not sfx_cues:
+            print(f"[step6] --sfx-only 音效关闭：{sfx_disabled_reason}")
+        else:
+            print(format_sfx_table(sfx_res, limit=400))
+        print(
+            f"[step6] --sfx-only ({eff_sfx_mode}) 重编完成：音效 {len(sfx_cues)}/{max_sfx_budget} 个，"
+            f"100% 保留既有视觉包装 {len(visual_elements)} 个 -> 06_packaging.json"
+        )
+        return packaging
     kinetic_stage_plan: Optional[Dict[str, Any]] = (
         kinetic_choreographer.plan_kinetic_stage(
             audio_events, style_id=style_id, pipeline_dir=pipeline_dir, fps=fps,
@@ -1502,8 +2329,14 @@ def run_step6(
         # 动态花字舞台已接管全片胸口/中区花字表现（非原生风格模式），关闭旧版顶部瞎贴与双行静态贴片
         visual_elements = []
     elif keep_manual_texts and prev_visuals:
-        # --keep-edl 换风格时：完整保留已有花字文案与起止帧，只按新风格更新配色与视觉参数（代码正文区间仍隔离）
+        # --keep-edl 换风格时：完整保留已有人工花字文案与起止帧，跳过系统自动补位生成的片尾卡（由最新 ending_plan 重新判定）
         for idx_p, pe in enumerate(prev_visuals, start=1):
+            if (
+                str(pe.get("kind") or "") == "end_card_cta"
+                and str(pe.get("trigger") or "") == "ending"
+                and pe.get("deviation_from_style_source")
+            ):
+                continue
             if overlaps_code(int(pe.get("start_frame") or 0), int(pe.get("end_frame") or 0)):
                 continue
             ne = dict(pe)
@@ -1720,7 +2553,17 @@ def run_step6(
                 hook_bbox["y"] = max(top_safe_y, 1120 - hook_bbox["h"])
             safe_ok, _ = check_bbox_in_safe_zone(hook_bbox)
             _fkw = _display_keywords(open_sents[-1]) or _display_keywords(first_sent)
-            sec_kw = next((k for k in _fkw if k and k not in hook_label and hook_label not in k), "")
+            sec_kw = next(
+                (
+                    k for k in _fkw
+                    if k
+                    and k not in hook_label
+                    and hook_label not in k
+                    and k not in _FLOWER_BAN_EXACT
+                    and not any(k.startswith(p) for p in _FLOWER_FILLER_PREFIXES)
+                ),
+                "",
+            )
             _dyn_tag_pool = [
                 str(k).strip()
                 for k in (list(raw_pain_kws or []) + list(_fkw or []))
@@ -2426,304 +3269,44 @@ def run_step6(
             if not overlaps_code(int(ve.get("start_frame") or 0), max(int(ve.get("start_frame") or 0) + 1, int(ve.get("end_frame") or 0)))
         ]
 
-    # 从最终真正上屏的 visual_elements 提取展示字锚点给音效策略（花字/大字/尾卡均有依据）
-    _vis_anchor_kinds = {"flower_text", "stamp_tag", "quote_citation_card", "center_burst_title", "end_card_cta"}
-    vis_anchor_specs: List[Dict[str, Any]] = [
-        {
-            "start_sec": round(int(v.get("start_frame") or 0) / float(fps), 4),
-            "end_sec": round(int(v.get("end_frame") or 0) / float(fps), 4),
-            "origin_role": str(v.get("display_role") or v.get("kind") or "flower"),
-            "trigger": str(v.get("trigger") or ""),
-        }
-        for v in visual_elements
-        if str(v.get("kind") or "") in _vis_anchor_kinds
-        and int(v.get("end_frame") or 0) > int(v.get("start_frame") or 0)
-        and float(int(v.get("start_frame") or 0) / float(fps)) <= total_dur - 0.5
-    ]
-
-    # ② 音效候选：结构性切点 + 已落盘上屏的展示字出现/退出 + 字幕换行 + BGM 拍点（去重后交给策略判定）
-    sfx_cands: List[Dict[str, Any]] = []
-    _seen_t: set = set()
-
-    def _add_cand(t: float, **kw: Any) -> None:
-        try:
-            key = round(float(t), 2)
-        except (TypeError, ValueError):
-            return
-        if key in _seen_t:
-            return
-        _seen_t.add(key)
-        sfx_cands.append({"time_sec": round(float(t), 4), **kw})
-
-    sfx_pol = SfxPolicy(style_id)
-    # 若该风格在「切点 cut」下混用多种角色（如 style_21 真值同时用 info/accent/cut），按实测权重轮流派角，避免全挤进单一角色撞 role_min_gap
-    _cut_role_cycle: List[str] = []
-    _roles_tbl = (sfx_pol.rules or {}).get("roles") or {}
-    for _r_name, _r_meta in sorted(
-        _roles_tbl.items(),
-        key=lambda kv: -float(((kv[1] or {}).get("triggers") or {}).get("cut") or 0.0),
-    ):
-        _cut_cnt = int((( _r_meta or {}).get("triggers") or {}).get("cut") or 0)
-        if _cut_cnt > 0 and _r_name in sfx_files and sfx_files[_r_name]:
-            _cut_role_cycle.extend([_r_name] * min(4, _cut_cnt))
-
-    cut_role_idx = 0
-    for ev in cut_events:
-        cand_kw: Dict[str, Any] = {
-            "origin": "cut",
-            "event_type": ev["type"],
-            "shot_type": ev["shot_type"],
-            "event_id": ev["event_id"],
-        }
-        if _cut_role_cycle:
-            cand_kw["role"] = _cut_role_cycle[cut_role_idx % len(_cut_role_cycle)]
-            cut_role_idx += 1
-        _add_cand(ev["time_sec"], **cand_kw)
-    for fl in vis_anchor_specs:
-        _orole = "number" if fl["trigger"] == "number" else fl["origin_role"]
-        _add_cand(fl["start_sec"], origin=_orole, event_type="sentence_start")
-        if fl.get("end_sec"):
-            _erole = "end_card_cta" if fl["origin_role"] == "end_card_cta" else "flower_exit"
-            _add_cand(fl["end_sec"], origin=_erole, event_type="sentence_start")
-    if "line" in sfx_pol.allowed_triggers:
-        for t_line in line_starts:
-            _add_cand(t_line, origin="line", event_type="sentence_start")
-    if "beat" in sfx_pol.allowed_triggers:
-        for t_beat in beat_times:
-            _add_cand(t_beat, origin="beat", event_type="bgm_beat")
-
-    sfx_res = sfx_pol.evaluate(sfx_cands, {
-        "cut_events": cut_events,
-        "cut_times": cut_times_list,
-        "flower_starts": [f["start_sec"] for f in vis_anchor_specs],
-        "flower_ends": [f["end_sec"] for f in vis_anchor_specs if f.get("end_sec")],
-        "line_starts": line_starts,
-        "beats": beat_times,
-        "sentences": sent_spans,
-        "duration_sec": total_dur,
-    })
-    if not sfx_pool:
-        sfx_res["accepted"] = []
-        sfx_res["n_accepted"] = 0
-    if len(sfx_res["accepted"]) > max_sfx_budget:
-        for extra in sfx_res["accepted"][max_sfx_budget:]:
-            sfx_res["dropped"].append({
-                "time_sec": extra.get("time_sec"), "reason": extra.get("reason"),
-                "anchor_time": extra.get("anchor_time"), "dropped_because": "budget_cap",
-                "detail": f"超过该风格每分密度换算的预算 {max_sfx_budget} 条",
-            })
-            sfx_res["rows"].append({"time_sec": extra.get("time_sec"), "decision": "drop",
-                                    "trigger": extra.get("reason"), "anchor_time": extra.get("anchor_time"),
-                                    "offset_sec": extra.get("offset_sec"), "why": "budget_cap"})
-        sfx_res["accepted"] = sfx_res["accepted"][:max_sfx_budget]
-        sfx_res["n_accepted"] = len(sfx_res["accepted"])
-
-    sfx_cues: List[Dict[str, Any]] = []
-    sfx_truth_muted = (sfx_truth is not None and truth_count == 0)
-    has_style_sfx_truth = (not sfx_truth_muted) and (
-        bool(sfx_pool) or (ASSETS_DIR / "sound_vibe" / "sfx" / f"{style_id}_accent.wav").is_file()
-    )
-    if (
-        (not sfx_truth_muted)
-        and kinetic_stage_mode
-        and kinetic_stage_plan is not None
-        and (has_style_sfx_truth or director_stage)
-    ):
-        # ── 动态花字舞台 0ms 音效咬合通道：每个花字动效按角色直配真实专属音色，呼吸过渡句严格 0 音效 ──
-        k_sfx_assets = kinetic_choreographer.ensure_kinetic_sfx_assets(
-            pipeline_dir / "06_kinetic_sfx", style_id=style_id, assets_dir=ASSETS_DIR,
+    if eff_sfx_mode == "editorial":
+        sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
+            pipeline_dir=pipeline_dir,
+            style_id=style_id,
+            fps=fps,
+            total_dur=total_dur,
+            edl=edl,
+            audio_events=audio_events,
+            visual_elements=visual_elements,
+            kinetic_stage_plan=kinetic_stage_plan,
+            eff_palette=eff_palette,
         )
-        k_items_sorted = sorted(
-            [it for it in (kinetic_stage_plan.get("items") or []) if it.get("sfx_role")],
-            key=lambda it: (float(it.get("start_sec") or 0.0), int(it.get("track_lane") or 0)),
-        )
-        # 遵守 style_02 因果规则：min_gap_sec >= 0.60s，总数 <= max_sfx_budget
-        min_gap = kinetic_choreographer._DIRECTOR_SFX_GAP_SEC if director_stage else 0.58
-        last_k_sfx_t = -9.9
-        last_frame = -10 * fps
-        k_rows: List[Dict[str, Any]] = []
-        k_dropped: List[Dict[str, Any]] = []
-        for it in k_items_sorted:
-            t_it = round(float(it.get("start_sec") or 0.0), 4)
-            role_k = str(it.get("sfx_role") or "swish")
-            if role_k in {"ding", "chime"}:
-                continue
-            wav_p = k_sfx_assets.get(role_k) or next(iter(k_sfx_assets.values()), None)
-            if wav_p is None or not Path(wav_p).is_file():
-                continue
-            frame_c = int(round(t_it * fps))
-            too_close = (frame_c - last_frame < math.ceil(min_gap * fps)
-                         if director_stage else t_it - last_k_sfx_t < min_gap)
-            if too_close:
-                k_dropped.append({"time_sec": t_it, "reason": "kinetic_min_gap", "dropped_because": f"min_gap_{min_gap:g}s", "detail": f"与前音间距<{min_gap:.2f}s"})
-                k_rows.append({"time_sec": t_it, "decision": "drop", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": 0.0, "why": f"{role_k}｜间距<{min_gap:g}s跳过"})
-                continue
-            if len(sfx_cues) >= max_sfx_budget:
-                k_dropped.append({"time_sec": t_it, "reason": "budget_cap", "dropped_because": "budget_cap", "detail": f"达风格音效预算上限 {max_sfx_budget}"})
-                k_rows.append({"time_sec": t_it, "decision": "drop", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": 0.0, "why": f"{role_k}｜预算上限跳过"})
-                continue
-            cue_t = t_it
-            gain_k = -4.2 if role_k in ("boom_heavy", "punch", "boom_hollow", "cash_register") else -4.8
-            sfx_cues.append({
-                "id": "",
-                "file": str(Path(wav_p).resolve()),
-                "sfx_name": Path(wav_p).name,
-                "sfx_role": role_k,
-                "time_sec": cue_t,
-                "frame": frame_c,
-                "gain_db": gain_k,
-                "event_id": it.get("id"),
-                "role": role_k,
-                "reason": "kinetic_stage_item",
-                "anchor": {"kind": "kinetic_stage_item", "time_sec": t_it, "offset_sec": round(cue_t - t_it, 4), "origin": str(it.get("jianying_anim_name") or it.get("variant") or "kinetic")},
-                "anchor_time": t_it,
-                "policy": f"{style_id} 花字动效↔音效 0ms 咬合 ({it.get('jianying_anim_name') or role_k} ↔ {role_k})",
-            })
-            k_rows.append({"time_sec": cue_t, "decision": "keep", "trigger": "kinetic_stage_item", "anchor_time": t_it, "offset_sec": round(cue_t - t_it, 4), "why": f"{role_k}｜{it.get('jianying_anim_name') or '动效'}咬合"})
-            last_k_sfx_t, last_frame = t_it, frame_c
-        sfx_res = {
-            "style_id": style_id,
-            "rules_used": f"kinetic_stage:{style_id}",
-            "n_candidates": len(k_items_sorted),
-            "n_accepted": len(sfx_cues),
-            "n_dropped": len(k_dropped),
-            "accepted": sfx_cues,
-            "dropped": k_dropped,
-            "rows": k_rows,
-        }
-        sfx_disabled_reason = None
+        sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
     else:
-        if not sfx_pool:
-            sfx_res["accepted"] = []
-        last_sfx_name: Optional[str] = None
-        recent_sfx_usage: Dict[str, List[float]] = {}
-        # 多个情绪/角色别名（twist=accent, detail=info, persona=cut）指向相同底层音效文件，
-        # 按真实唯一文件路径去重统计池规模，避免 60s 滑窗额度被虚高分母折半而在片尾 48-61s 误杀整段音效；
-        # 同时结合片段时长限制单文件最低约 11.5s 才允许重复一次（短片 <=16s 仍严控 <=2 次）。
-        _unique_sfx_paths = {str(p.resolve()) for v in sfx_files.values() for p in (v or [])}
-        _total_pool_files = max(1, len(_unique_sfx_paths))
-        _budget_per_file = int(math.ceil(max(1, max_sfx_budget) / float(_total_pool_files)))
-        _interval_per_file = max(2, int(math.ceil(max(1.0, total_dur) / 11.5)))
-        max_per_file_60s = max(2, min(8, min(_budget_per_file, _interval_per_file)))
-        _REASON_TRIM = {"cut": 0.5, "flower": 1.0, "line": -1.2, "beat": -1.6, "free": -1.6}
-        for acc in sfx_res["accepted"]:
-            t_cue = round(float(acc["time_sec"]), 4)
-            reason_s = str(acc.get("reason") or "")
-            origin_s = str(acc.get("origin") or "")
-            role_pick = str(acc.get("role") or "misc")
-            if origin_s in ("giant_text", "flower", "number", "center_burst_title") or reason_s == "flower":
-                role_order = ["accent", "hook", "info", "cut"]
-            elif origin_s in ("flower_exit", "end_card", "end_card_cta"):
-                role_order = ["info", "hook", "accent", "cut"]
-            elif reason_s == "cut":
-                role_order = ["cut", "accent", "info", "hook"]
-            elif reason_s == "line":
-                role_order = ["info", "accent", "hook", "cut"]
-            else:
-                role_order = [role_pick, "cut", "accent", "info", "hook"]
-            if role_pick in sfx_files and role_pick not in role_order:
-                role_order = [role_pick] + role_order
-            elif role_pick in sfx_files and role_order[0] != role_pick and reason_s not in ("flower", "cut"):
-                role_order = [role_pick] + [r for r in role_order if r != role_pick]
-            elif reason_s == "cut" and role_pick in sfx_files and sfx_files.get(role_pick):
-                role_order = [role_pick] + [r for r in role_order if r != role_pick]
-
-            sf: Optional[Path] = None
-            picked_role = role_pick
-            tried_paths: set = set()
-            for cand_role in role_order:
-                c_list = [p for p in (sfx_files.get(cand_role) or []) if str(p) not in tried_paths]
-                if not c_list:
-                    continue
-                sf_try = rotate_sfx(
-                    c_list, last_sfx_name,
-                    recent_usage=recent_sfx_usage, cur_time_sec=t_cue, max_same_per_60s=max_per_file_60s,
-                )
-                if sf_try is not None:
-                    sf = sf_try
-                    picked_role = cand_role
-                    break
-                tried_paths.update(str(p) for p in c_list)
-            if sf is None:
-                fallback_cands = [p for _r in _SFX_ROLES for p in sfx_pool.get(_r, []) if str(p) not in tried_paths]
-                sf = rotate_sfx(
-                    fallback_cands, last_sfx_name,
-                    recent_usage=recent_sfx_usage, cur_time_sec=t_cue, max_same_per_60s=max_per_file_60s,
-                )
-            if sf is None:
-                sfx_res["dropped"].append({
-                    "time_sec": t_cue, "reason": acc.get("reason"),
-                    "anchor_time": acc.get("anchor_time"), "dropped_because": "same_sfx_60s_cap",
-                    "detail": f"60s 滑窗内本风格可用音效均已达到单文件上限 {max_per_file_60s} 次",
-                })
-                sfx_res["n_dropped"] = len(sfx_res["dropped"])
-                continue
-            recent_sfx_usage.setdefault(sf.name, []).append(t_cue)
-            last_sfx_name = sf.name
-            frame_c = int(round(t_cue * fps))
-            cue_gain = round(max(-14.0, min(-3.5, base_gain_db + _REASON_TRIM.get(reason_s, 0.0))), 1)
-            sfx_cues.append({
-                "id": "",
-                "file": str(sf.resolve()),
-                "sfx_name": sf.name,
-                "time_sec": round(frame_c / float(fps), 4),
-                "frame": frame_c,
-                "gain_db": cue_gain,
-                "event_id": acc.get("event_id"),
-                "role": picked_role if role_pick == "misc" else role_pick,
-                "reason": acc.get("reason"),
-                "anchor": {"kind": acc.get("reason"), "time_sec": acc.get("anchor_time"),
-                           "offset_sec": acc.get("offset_sec"), "origin": acc.get("origin")},
-                "anchor_time": acc.get("anchor_time"),
-                "policy": acc.get("policy"),
-            })
-
-    sfx_cues.sort(key=lambda x: x["frame"])
-    for idx_cue, cue in enumerate(sfx_cues, start=1):
-        cue["id"] = f"sfx_{idx_cue:03d}"
-
-    sfx_track = np.zeros((total_samples, 2), dtype=np.float32)
-    sfx_cache: Dict[str, Tuple[np.ndarray, int, float, float]] = {}
-    for cue in sfx_cues:
-        fp = cue["file"]
-        if fp not in sfx_cache:
-            arr, _ = load_stereo_wav_np(Path(fp))
-            m_abs = np.abs(arr.mean(axis=1))
-            active_m = m_abs[m_abs >= max(1e-4, float(np.max(m_abs)) * 0.15)]
-            core_rms = float(np.sqrt(np.mean(active_m ** 2) + 1e-10)) if len(active_m) > 0 else 0.01
-            norm_gain = min(10.0, 0.25 / max(1e-4, core_rms))
-            peak_cap = 0.85 / max(1e-4, float(np.max(np.abs(arr))))
-            arr = (arr * min(norm_gain, peak_cap)).astype(np.float32)
-            arr = _enhance_sfx_presence(arr, SR)
-            arr, cut_idx = _trim_sfx_leading_ramp(arr, SR)
-            if sfx_per_min_tgt >= 25.0 and len(arr) > int(1.0 * SR):
-                pk_sec = _measure_sfx_peak_offset_sec(arr, SR)
-                max_len = min(len(arr), int((pk_sec + 0.85) * SR))
-                if max_len >= int(0.45 * SR) and max_len < len(arr):
-                    arr = _fade_sfx_edges(arr[:max_len], SR, fade_in_sec=0.0, fade_out_sec=0.08)
-            onset_off = _measure_sfx_onset_offset_sec(arr, SR)
-            peak_off = _measure_sfx_peak_offset_sec(arr, SR)
-            sfx_cache[fp] = (arr, cut_idx, onset_off, peak_off)
-        arr, cut_idx, onset_off, peak_off = sfx_cache[fp]
-        anchor_t = float(cue["time_sec"])
-        file_start_sec = max(0.0, anchor_t - onset_off)
-        cue["onset_time_sec"] = round(file_start_sec + onset_off, 4)
-        cue["peak_time_sec"] = round(file_start_sec + peak_off, 4)
-        cue["file_start_sec"] = round(file_start_sec, 4)
-        cue["trim_head_sec"] = round(cut_idx / float(SR), 4)
-        eff_gain_db = float(cue["gain_db"])
-        if len(sfx_cues) <= 3:
-            # 极稀疏点睛音效（如 style_01 全片仅 1 处敲锣）给足 2–8kHz 存在感，避免被浓密口播彻底淹没
-            eff_gain_db = min(0.0, eff_gain_db + 6.5)
-            cue["gain_db"] = round(eff_gain_db, 1)
-        gain = 10.0 ** (min(0.0, eff_gain_db) / 20.0)
-        start_idx = max(0, int(round(file_start_sec * SR)))
-        end_idx = min(total_samples, start_idx + len(arr))
-        if end_idx > start_idx:
-            piece = arr[: end_idx - start_idx]
-            if end_idx - start_idx < len(arr):
-                piece = _fade_sfx_edges(piece, SR, fade_in_sec=0.0)
-            sfx_track[start_idx:end_idx] += piece * gain
+        sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+            pipeline_dir=pipeline_dir,
+            style_id=style_id,
+            fps=fps,
+            total_dur=total_dur,
+            visual_elements=visual_elements,
+            cut_events=cut_events,
+            cut_times_list=cut_times_list,
+            line_starts=line_starts,
+            beat_times=beat_times,
+            sent_spans=sent_spans,
+            sfx_pool=sfx_pool,
+            sfx_files=sfx_files,
+            sfx_truth=sfx_truth,
+            truth_count=truth_count,
+            max_sfx_budget=max_sfx_budget,
+            base_gain_db=base_gain_db,
+            kinetic_stage_mode=kinetic_stage_mode,
+            kinetic_stage_plan=kinetic_stage_plan,
+            director_stage=director_stage,
+            kinetic_choreographer=kinetic_choreographer,
+            sfx_disabled_reason=sfx_disabled_reason,
+        )
+        sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
 
     sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
     save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
@@ -2731,11 +3314,12 @@ def run_step6(
     packaging = {
         "step": "06_packaging",
         "style_id": style_id,
+        "sfx_mode": eff_sfx_mode,
         "no_flower_text": bool(no_flower_text),
         "sfx_track_wav": str(sfx_wav_path.resolve()),
         "sfx_disabled_reason": sfx_disabled_reason,
         "sfx_per_min_target": round(float(sfx_per_min_tgt), 1),
-        "sfx_source_dir": f"sound_vibe/sfx/{style_id}",
+        "sfx_source_dir": "audio_editorial/sfx" if eff_sfx_mode == "editorial" else f"sound_vibe/sfx/{style_id}",
         "bgm": bgm_info,
         "bgm_disabled_reason": bgm_info.get("disabled_reason"),
         "budget": {
@@ -2763,6 +3347,8 @@ def run_step6(
         "kinetic_stage": kinetic_stage_plan,
         "ending_plan": ending,
     }
+    if eff_sfx_mode == "editorial" or audio_palette:
+        packaging["audio_palette"] = eff_palette
     if director_stage:
         packaging["director_plan_applied"] = {
             "source": kinetic_stage_plan["director_source"],
@@ -2773,7 +3359,7 @@ def run_step6(
         }
     write_json(pipeline_dir / "06_packaging.json", packaging)
     # 依据清单：每条音效/花字出或不出、凭什么、参照哪个锚点，全部打印出来备查
-    if (not sfx_pool) and (not sfx_cues):
+    if (eff_sfx_mode == "editorial" or not sfx_pool) and (not sfx_cues):
         print(f"[step6] 音效关闭：{sfx_disabled_reason}")
     elif sfx_cues:
         print(format_sfx_table(sfx_res, limit=400))
@@ -2793,12 +3379,18 @@ def main() -> None:
     parser.add_argument("--style-id", help="绑定风格谱 ID")
     parser.add_argument("--no-flower-text", action="store_true", help="关闭全部自动花字/巨字，仅保留字幕与音效")
     parser.add_argument("--keep-manual-texts", action="store_true", help="换风格时保留已有人工编辑的花字文案")
+    parser.add_argument("--sfx-mode", choices=["legacy", "editorial"], default=None, help="音效模式：legacy（默认）| editorial（克制物理拟音）")
+    parser.add_argument("--audio-palette", help="指定 editorial 声学套系 palette_id")
+    parser.add_argument("--sfx-only", action="store_true", help="100% 保留既有 visual_elements / kinetic_stage / ending_plan，仅重编音效")
     args = parser.parse_args()
     run_step6(
         Path(args.pipeline_dir),
         style_id=args.style_id,
         no_flower_text=args.no_flower_text,
         keep_manual_texts=args.keep_manual_texts,
+        sfx_mode=args.sfx_mode,
+        audio_palette=args.audio_palette,
+        sfx_only=args.sfx_only,
     )
 
 

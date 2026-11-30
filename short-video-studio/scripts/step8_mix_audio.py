@@ -378,6 +378,39 @@ def _planned_music_cues(
     return cues if isinstance(cues, list) else []
 
 
+def _resolve_mix_profile(mix_profile: Optional[str], packaging: Dict[str, Any]) -> str:
+    raw = str(mix_profile or "auto").strip().lower()
+    if raw == "editorial":
+        return "editorial"
+    if raw == "legacy":
+        return "legacy"
+    return "editorial" if str(packaging.get("sfx_mode") or "").strip().lower() == "editorial" else "legacy"
+
+
+def _apply_editorial_bgm_fades(
+    bgm: np.ndarray,
+    sr: int = SR,
+    fade_in_sec: float = 0.80,
+    fade_out_sec: float = 1.50,
+) -> tuple[np.ndarray, float, float]:
+    """editorial 模式对 BGM 施加片头 0.8s 渐入 + 片尾 1.5s 余弦优雅渐弱。"""
+    n = len(bgm)
+    if n < 64:
+        return bgm, 0.0, 0.0
+    out = bgm.astype(np.float32, copy=True)
+    n_in = min(int(round(fade_in_sec * sr)), max(2, n // 3))
+    n_out = min(int(round(fade_out_sec * sr)), max(2, n // 2))
+    if n_in > 1:
+        t_in = np.linspace(0.0, math.pi, n_in, dtype=np.float32)
+        ramp_in = 0.5 * (1.0 - np.cos(t_in))
+        out[:n_in] *= ramp_in[:, None]
+    if n_out > 1:
+        t_out = np.linspace(0.0, math.pi, n_out, dtype=np.float32)
+        ramp_out = 0.5 * (1.0 + np.cos(t_out))
+        out[-n_out:] *= ramp_out[:, None]
+    return out, round(n_in / float(sr), 3), round(n_out / float(sr), 3)
+
+
 def run_step8(
     pipeline_dir: Path,
     target_lufs: float = TARGET_LUFS,
@@ -385,10 +418,22 @@ def run_step8(
     duck_depth_db: Optional[float] = None,
     licenses_path: Optional[Path] = None,
     out_dir: Optional[Path] = None,
+    mix_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("需要 ffmpeg 执行广播级人声处理与混音。")
+
+    pkg_p = pipeline_dir / "06_packaging.json"
+    packaging = read_json(pkg_p) if pkg_p.is_file() else {}
+    eff_mix_profile = _resolve_mix_profile(mix_profile, packaging)
+    editorial_mix = eff_mix_profile == "editorial"
+    # editorial 模式默认目标 -14.5 ± 0.5 LUFS 且真峰 <= -1.0 dBTP
+    eff_target_lufs = -14.5 if (editorial_mix and abs(float(target_lufs) - float(TARGET_LUFS)) < 1e-6) else float(target_lufs)
+    eff_tp_target = min(-1.0, float(_MASTER_TP_TARGET)) if editorial_mix else float(_MASTER_TP_TARGET)
+    eff_limiter_lim = 0.62 if editorial_mix else LIMITER_LIMIT
+    voice_headroom_gain = 0.90 if editorial_mix else 0.95
+    sfx_headroom_gain = 0.90 if editorial_mix else 0.95
 
     style_id = load_style_applied(pipeline_dir)
     vibe_prof = None
@@ -500,25 +545,43 @@ def run_step8(
     t_hops = (np.arange(n_hops, dtype=np.float32) + 0.5) * hop
     duck_factor = np.interp(np.arange(n_samples, dtype=np.float32), t_hops, duck_ctrl).astype(np.float32)
 
-    pkg_p = pipeline_dir / "06_packaging.json"
-    packaging = read_json(pkg_p) if pkg_p.is_file() else {}
     music_cues = _planned_music_cues(pipeline_dir, style_id, packaging)
     bgm_mid, bgm_outer, dual_band_ok = split_bgm_dual_band(bgm_arr, SR)
-    mid_gain_db = bgm_base_gain_db + duck_depth_db * duck_factor
-    outer_gain_db = bgm_base_gain_db + (duck_depth_db * 0.32) * duck_factor
+    if editorial_mix:
+        # editorial：250Hz–4kHz 中频温和减法避让，外围低高频少压以保温暖感
+        mid_gain_db = bgm_base_gain_db + (duck_depth_db * 0.95) * duck_factor
+        outer_gain_db = bgm_base_gain_db + (duck_depth_db * 0.18) * duck_factor
+    else:
+        mid_gain_db = bgm_base_gain_db + duck_depth_db * duck_factor
+        outer_gain_db = bgm_base_gain_db + (duck_depth_db * 0.32) * duck_factor
     mid_lin = np.power(10.0, mid_gain_db / 20.0).astype(np.float32)
     outer_lin = np.power(10.0, outer_gain_db / 20.0).astype(np.float32)
     ducked_bgm = bgm_mid * mid_lin[:, None] + bgm_outer * outer_lin[:, None]
+    if editorial_mix and compute_mono_phase_correlation(ducked_bgm) < 0.88:
+        _mid = 0.5 * (ducked_bgm[:, 0] + ducked_bgm[:, 1])
+        _side = 0.5 * (ducked_bgm[:, 0] - ducked_bgm[:, 1]) * 0.55
+        ducked_bgm = np.column_stack([_mid + _side, _mid - _side]).astype(np.float32)
     music_cue_metrics = {"applied_count": 0, "min_gain_db": 0.0, "applied_cues": []}
     if music_cues:
         ducked_bgm, music_cue_metrics = apply_music_cues_envelope(ducked_bgm, music_cues, SR, return_metrics=True)
 
     act_mask = duck_factor > 0.35
     if np.any(act_mask):
-        v_rms = float(np.sqrt(np.mean((voice_arr[act_mask] * 0.95) ** 2) + 1e-12))
+        v_rms = float(np.sqrt(np.mean((voice_arr[act_mask] * voice_headroom_gain) ** 2) + 1e-12))
         b_rms = float(np.sqrt(np.mean(ducked_bgm[act_mask] ** 2) + 1e-12))
         voice_bgm_snr_db = round(20.0 * math.log10(max(1e-6, v_rms) / max(1e-6, b_rms)), 2)
-        if voice_bgm_snr_db < 10.5:
+        if editorial_mix and b_rms > 1e-5:
+            # 将人声与背景音乐信噪比精准稳定在 13.0–14.5 dB 舒适区间（中心 13.75 dB）
+            if voice_bgm_snr_db < 13.0 or voice_bgm_snr_db > 14.5:
+                adj_db = max(-18.0, min(12.0, voice_bgm_snr_db - 13.75))
+                cand_bgm = (ducked_bgm * float(10.0 ** (adj_db / 20.0))).astype(np.float32)
+                cand_pk = float(np.max(np.abs(cand_bgm))) if len(cand_bgm) > 0 else 0.0
+                if cand_pk > 0.45:
+                    cand_bgm = (cand_bgm * (0.45 / cand_pk)).astype(np.float32)
+                ducked_bgm = cand_bgm
+                b_rms = float(np.sqrt(np.mean(ducked_bgm[act_mask] ** 2) + 1e-12))
+                voice_bgm_snr_db = round(20.0 * math.log10(max(1e-6, v_rms) / max(1e-6, b_rms)), 2)
+        elif (not editorial_mix) and voice_bgm_snr_db < 10.5:
             trim_db = 11.0 - voice_bgm_snr_db
             ducked_bgm = (ducked_bgm * float(10.0 ** (-trim_db / 20.0))).astype(np.float32)
             b_rms = float(np.sqrt(np.mean(ducked_bgm[act_mask] ** 2) + 1e-12))
@@ -526,7 +589,14 @@ def run_step8(
     else:
         voice_bgm_snr_db = 20.0
 
-    pre_mix_nosfx = voice_arr * 0.95 + ducked_bgm
+    bgm_fade_in_sec = 0.0
+    bgm_fade_out_sec = 0.0
+    if editorial_mix:
+        ducked_bgm, bgm_fade_in_sec, bgm_fade_out_sec = _apply_editorial_bgm_fades(
+            ducked_bgm, SR, fade_in_sec=0.80, fade_out_sec=1.50,
+        )
+
+    pre_mix_nosfx = voice_arr * voice_headroom_gain + ducked_bgm
 
     # B-roll 现场动作同期声轻混（彻底修复 step1 -an 导致旧版抽 media_path 100% 失败的死链：优先从 normalized_wav / ambient_audio_path 抽取）
     broll_ambient_arr = np.zeros_like(voice_arr)
@@ -600,73 +670,118 @@ def run_step8(
         except Exception:
             pass
 
-    # 局部防掩蔽校准：逐条核对 06_packaging SFX 峰值窗口 [t-0.04, t+0.16] 的 2–8kHz 可听度（不加噪、统一写入 pre_mix 与 08_sfx_master）
+    # 局部防掩蔽校准：legacy 保留既有 2–8kHz；editorial 禁 8x 与高频暴增，仅宽频 300Hz–8kHz 温和补足 (<=1.6x)
     cues_early = packaging.get("sfx_cues", [])
+    sfx_max_lift_scale = 1.0
     if cues_early and float(np.max(np.abs(sfx_arr))) > 1e-6:
         try:
             from scipy import signal as sp_sig
             from common import SFX_AUDIT_POST_SEC, SFX_AUDIT_PRE_SEC
 
-            sos_hf = sp_sig.butter(4, [2000.0, 8000.0], btype="bandpass", fs=float(SR), output="sos")
-            nosfx_hf = sp_sig.sosfiltfilt(sos_hf, pre_mix_nosfx.mean(axis=1).astype(np.float64))
-            sfx_hf = sp_sig.sosfiltfilt(sos_hf, (sfx_arr * 0.95).mean(axis=1).astype(np.float64))
-            fade_n = int(0.020 * SR)
-            for cue in cues_early:
-                pk_t = float(cue.get("peak_time_sec", cue.get("time_sec", 0.0)))
-                on_t = float(cue.get("onset_time_sec", max(0.0, pk_t - 0.04)))
-                ws_i = max(0, int(round((pk_t - SFX_AUDIT_PRE_SEC) * SR)))
-                we_i = min(n_samples, int(round((pk_t + SFX_AUDIT_POST_SEC) * SR)))
-                if we_i - ws_i < 64:
-                    continue
-                bg_rms = float(np.sqrt(np.mean(nosfx_hf[ws_i:we_i] ** 2) + 1e-12))
-                cur_sfx_rms = float(np.sqrt(np.mean(sfx_hf[ws_i:we_i] ** 2) + 1e-12))
-                if cur_sfx_rms < 1e-5:
-                    continue
-                # 若直接合成后的 2–8kHz 增量未显著高出人声掩蔽基底（预留 +4.2dB 压限余量），按平滑窗局部抬升
-                comb_rms = float(np.sqrt(np.mean((nosfx_hf[ws_i:we_i] + sfx_hf[ws_i:we_i]) ** 2) + 1e-12))
-                cur_lift_db = 20.0 * math.log10(max(1e-8, comb_rms) / max(1e-8, bg_rms))
-                if cur_lift_db >= 4.2:
-                    continue
-                target_sfx_rms = bg_rms * (10.0 ** (4.4 / 20.0))
-                need_scale = min(3.2, max(1.0, target_sfx_rms / cur_sfx_rms))
-                if need_scale <= 1.05:
-                    continue
-                loc0 = max(0, int(round((on_t - 0.02) * SR)))
-                loc1 = min(n_samples, int(round((on_t + 0.45) * SR)))
-                if loc1 <= loc0 + 16:
-                    continue
-                # 对低频峰值已接近上限但 2–8kHz 仍偏暗的音效（如敲锣），优先抬 2–8kHz 泛音并对瞬态波峰做软削峰保护，
-                # 避免盲目拉大低频把 alimiter 压限触发，反把人声高频一起压塌。
-                loc_seg = sfx_arr[loc0:loc1].astype(np.float64)
-                nosfx_loc_pk = float(np.max(np.abs(pre_mix_nosfx[loc0:loc1])))
-                is_sparse_sfx = (len(cues_early) <= 3 and cur_lift_db < 3.0)
-                if is_sparse_sfx:
-                    # 极稀疏低频敲锣等音效：先轻度衰减 240Hz 以下次低频腾出峰值余量，再加强 2–8kHz 泛音存在感
-                    sos_hp_sp = sp_sig.butter(2, 240.0, btype="highpass", fs=float(SR), output="sos")
-                    loc_base = np.column_stack([sp_sig.sosfiltfilt(sos_hp_sp, loc_seg[:, ch]) for ch in range(2)])
-                    hf_boost = min(8.0, max(1.5, (need_scale - 1.0) * 2.2))
-                    loc_hf = np.column_stack([sp_sig.sosfiltfilt(sos_hf, loc_base[:, ch]) for ch in range(2)])
-                    loc_adj = loc_base * 0.85 + hf_boost * loc_hf
-                    safe_ceil = min(0.76, max(0.56, 0.98 - nosfx_loc_pk))
-                else:
-                    hf_boost = min(4.0, max(0.0, (need_scale - 1.0) * 1.25))
-                    loc_hf = np.column_stack([sp_sig.sosfiltfilt(sos_hf, loc_seg[:, ch]) for ch in range(2)])
-                    loc_adj = loc_seg * min(1.35, 1.0 + 0.25 * (need_scale - 1.0)) + hf_boost * loc_hf
-                    safe_ceil = min(0.62, max(0.44, 0.98 - nosfx_loc_pk))
-                adj_pk = float(np.max(np.abs(loc_adj)))
-                if adj_pk > safe_ceil:
-                    loc_adj = np.tanh(loc_adj / max(1e-4, safe_ceil)) * safe_ceil
-                fn = min(fade_n, (loc1 - loc0) // 4)
-                if fn > 1:
-                    blend = np.ones((loc1 - loc0, 1), dtype=np.float64)
-                    blend[:fn, 0] = np.linspace(0.0, 1.0, fn)
-                    blend[-fn:, 0] = np.linspace(1.0, 0.0, fn)
-                    loc_adj = loc_seg * (1.0 - blend) + loc_adj * blend
-                sfx_arr[loc0:loc1] = loc_adj.astype(np.float32)
+            if editorial_mix:
+                sos_ed = sp_sig.butter(4, [300.0, min(8000.0, float(SR) * 0.48)], btype="bandpass", fs=float(SR), output="sos")
+                nosfx_ed = sp_sig.sosfiltfilt(sos_ed, pre_mix_nosfx.mean(axis=1).astype(np.float64))
+                sfx_ed = sp_sig.sosfiltfilt(sos_ed, (sfx_arr * sfx_headroom_gain).mean(axis=1).astype(np.float64))
+                fade_n = int(0.025 * SR)
+                for cue in cues_early:
+                    pk_t = float(cue.get("peak_time_sec", cue.get("time_sec", 0.0)))
+                    on_t = float(cue.get("onset_time_sec", max(0.0, pk_t - 0.04)))
+                    ws_i = max(0, int(round((pk_t - SFX_AUDIT_PRE_SEC) * SR)))
+                    we_i = min(n_samples, int(round((pk_t + SFX_AUDIT_POST_SEC) * SR)))
+                    if we_i - ws_i < 64:
+                        continue
+                    bg_rms = float(np.sqrt(np.mean(nosfx_ed[ws_i:we_i] ** 2) + 1e-12))
+                    cur_sfx_rms = float(np.sqrt(np.mean(sfx_ed[ws_i:we_i] ** 2) + 1e-12))
+                    if cur_sfx_rms < 1e-5:
+                        continue
+                    comb_rms = float(np.sqrt(np.mean((nosfx_ed[ws_i:we_i] + sfx_ed[ws_i:we_i]) ** 2) + 1e-12))
+                    cur_lift_db = 20.0 * math.log10(max(1e-8, comb_rms) / max(1e-8, bg_rms))
+                    if cur_lift_db >= 1.8:
+                        continue
+                    # 目标净抬约 +2.1 dB，严格限制倍率 <= 2.4x，保持 300Hz–8kHz 宽频且不做高频刺耳提亮
+                    target_sfx_rms = bg_rms * math.sqrt(max(0.0, (10.0 ** (2.1 / 10.0)) - 1.0))
+                    need_scale = min(2.4, max(1.0, target_sfx_rms / cur_sfx_rms))
+                    if need_scale <= 1.03:
+                        continue
+                    loc0 = max(0, int(round((on_t - 0.02) * SR)))
+                    loc1 = min(n_samples, int(round((on_t + 0.45) * SR)))
+                    if loc1 <= loc0 + 16:
+                        continue
+                    loc_seg = sfx_arr[loc0:loc1].astype(np.float64)
+                    loc_adj = loc_seg * need_scale
+                    nosfx_loc_pk = float(np.max(np.abs(pre_mix_nosfx[loc0:loc1])))
+                    safe_ceil = min(0.60, max(0.38, 0.90 - nosfx_loc_pk))
+                    adj_pk = float(np.max(np.abs(loc_adj)))
+                    if adj_pk > safe_ceil:
+                        loc_adj = np.tanh(loc_adj / max(1e-4, safe_ceil)) * safe_ceil
+                    fn = min(fade_n, (loc1 - loc0) // 4)
+                    if fn > 1:
+                        blend = np.ones((loc1 - loc0, 1), dtype=np.float64)
+                        blend[:fn, 0] = np.linspace(0.0, 1.0, fn)
+                        blend[-fn:, 0] = np.linspace(1.0, 0.0, fn)
+                        loc_adj = loc_seg * (1.0 - blend) + loc_adj * blend
+                    sfx_arr[loc0:loc1] = loc_adj.astype(np.float32)
+                    sfx_max_lift_scale = max(sfx_max_lift_scale, need_scale)
+            else:
+                sos_hf = sp_sig.butter(4, [2000.0, 8000.0], btype="bandpass", fs=float(SR), output="sos")
+                nosfx_hf = sp_sig.sosfiltfilt(sos_hf, pre_mix_nosfx.mean(axis=1).astype(np.float64))
+                sfx_hf = sp_sig.sosfiltfilt(sos_hf, (sfx_arr * 0.95).mean(axis=1).astype(np.float64))
+                fade_n = int(0.020 * SR)
+                for cue in cues_early:
+                    pk_t = float(cue.get("peak_time_sec", cue.get("time_sec", 0.0)))
+                    on_t = float(cue.get("onset_time_sec", max(0.0, pk_t - 0.04)))
+                    ws_i = max(0, int(round((pk_t - SFX_AUDIT_PRE_SEC) * SR)))
+                    we_i = min(n_samples, int(round((pk_t + SFX_AUDIT_POST_SEC) * SR)))
+                    if we_i - ws_i < 64:
+                        continue
+                    bg_rms = float(np.sqrt(np.mean(nosfx_hf[ws_i:we_i] ** 2) + 1e-12))
+                    cur_sfx_rms = float(np.sqrt(np.mean(sfx_hf[ws_i:we_i] ** 2) + 1e-12))
+                    if cur_sfx_rms < 1e-5:
+                        continue
+                    # 若直接合成后的 2–8kHz 增量未显著高出人声掩蔽基底（预留 +4.2dB 压限余量），按平滑窗局部抬升
+                    comb_rms = float(np.sqrt(np.mean((nosfx_hf[ws_i:we_i] + sfx_hf[ws_i:we_i]) ** 2) + 1e-12))
+                    cur_lift_db = 20.0 * math.log10(max(1e-8, comb_rms) / max(1e-8, bg_rms))
+                    if cur_lift_db >= 4.2:
+                        continue
+                    target_sfx_rms = bg_rms * (10.0 ** (4.4 / 20.0))
+                    need_scale = min(3.2, max(1.0, target_sfx_rms / cur_sfx_rms))
+                    if need_scale <= 1.05:
+                        continue
+                    loc0 = max(0, int(round((on_t - 0.02) * SR)))
+                    loc1 = min(n_samples, int(round((on_t + 0.45) * SR)))
+                    if loc1 <= loc0 + 16:
+                        continue
+                    loc_seg = sfx_arr[loc0:loc1].astype(np.float64)
+                    nosfx_loc_pk = float(np.max(np.abs(pre_mix_nosfx[loc0:loc1])))
+                    is_sparse_sfx = (len(cues_early) <= 3 and cur_lift_db < 3.0)
+                    if is_sparse_sfx:
+                        # 极稀疏低频敲锣等音效：先轻度衰减 240Hz 以下次低频腾出峰值余量，再加强 2–8kHz 泛音存在感
+                        sos_hp_sp = sp_sig.butter(2, 240.0, btype="highpass", fs=float(SR), output="sos")
+                        loc_base = np.column_stack([sp_sig.sosfiltfilt(sos_hp_sp, loc_seg[:, ch]) for ch in range(2)])
+                        hf_boost = min(8.0, max(1.5, (need_scale - 1.0) * 2.2))
+                        loc_hf = np.column_stack([sp_sig.sosfiltfilt(sos_hf, loc_base[:, ch]) for ch in range(2)])
+                        loc_adj = loc_base * 0.85 + hf_boost * loc_hf
+                        safe_ceil = min(0.76, max(0.56, 0.98 - nosfx_loc_pk))
+                    else:
+                        hf_boost = min(4.0, max(0.0, (need_scale - 1.0) * 1.25))
+                        loc_hf = np.column_stack([sp_sig.sosfiltfilt(sos_hf, loc_seg[:, ch]) for ch in range(2)])
+                        loc_adj = loc_seg * min(1.35, 1.0 + 0.25 * (need_scale - 1.0)) + hf_boost * loc_hf
+                        safe_ceil = min(0.62, max(0.44, 0.98 - nosfx_loc_pk))
+                    adj_pk = float(np.max(np.abs(loc_adj)))
+                    if adj_pk > safe_ceil:
+                        loc_adj = np.tanh(loc_adj / max(1e-4, safe_ceil)) * safe_ceil
+                    fn = min(fade_n, (loc1 - loc0) // 4)
+                    if fn > 1:
+                        blend = np.ones((loc1 - loc0, 1), dtype=np.float64)
+                        blend[:fn, 0] = np.linspace(0.0, 1.0, fn)
+                        blend[-fn:, 0] = np.linspace(1.0, 0.0, fn)
+                        loc_adj = loc_seg * (1.0 - blend) + loc_adj * blend
+                    sfx_arr[loc0:loc1] = loc_adj.astype(np.float32)
+                    sfx_max_lift_scale = max(sfx_max_lift_scale, need_scale)
         except Exception:
             pass
 
-    pre_mix = pre_mix_nosfx + sfx_arr * 0.95
+    pre_mix = pre_mix_nosfx + sfx_arr * sfx_headroom_gain
     pre_mix_wav = pipeline_dir / "08_premix_raw.wav"
     pre_mix_nosfx_wav = pipeline_dir / "08_premix_nosfx_raw.wav"
     save_stereo_wav_np(pre_mix_wav, pre_mix, SR)
@@ -679,7 +794,7 @@ def run_step8(
     if init_metrics["integrated_lufs"] <= -65.0:
         cur_gain_db = 0.0
     else:
-        cur_gain_db = max(-24.0, min(24.0, target_lufs - init_metrics["integrated_lufs"]))
+        cur_gain_db = max(-24.0, min(24.0, eff_target_lufs - init_metrics["integrated_lufs"]))
 
     def _render_master_pair(gain_db: float) -> Dict[str, float]:
         g_clamped = max(-24.0, min(24.0, gain_db))
@@ -687,7 +802,7 @@ def run_step8(
             run_cmd([
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(wav_src),
-                "-af", f"volume={g_clamped:.2f}dB,aresample=192000,lowpass=f=18000,alimiter=limit={LIMITER_LIMIT:.3f}:attack=1.5:release=40:level=disabled:latency=true,aresample=48000",
+                "-af", f"volume={g_clamped:.2f}dB,aresample=192000,lowpass=f=18000,alimiter=limit={eff_limiter_lim:.3f}:attack=1.5:release=40:level=disabled:latency=true,aresample=48000",
                 "-ar", str(SR), "-ac", "2", "-acodec", "pcm_s16le",
                 str(wav_dst),
             ])
@@ -695,29 +810,25 @@ def run_step8(
 
     metrics = _render_master_pair(cur_gain_db)
     if init_metrics["integrated_lufs"] > -65.0:
-        for _attempt in range(4):
-            err = target_lufs - metrics["integrated_lufs"]
-            # 旧循环要求 true peak ≤ -1.5 dBTP，而 alimiter 只压样本峰 0.794(-2.0dB)，
-            # 过采样读出来的真峰恒在 -0.8 ~ -1.4 之间 → 每一轮都判「峰值超标」只降不升，
-            # 响度一路掉到 -16.5 / -17.4 LUFS（2026-11-24 两次实测）。峰值交给 limiter，
-            # 响度这一侧只在真峰越过 -0.5 dBTP 时才让路。
-            # AAC 封装会把真峰再抬 ~1.0~1.1dB（实测 wav -1.6 → mp4 -0.6，再编一次 +0.5），
-            # 所以母带要按 TP 目标 - AAC_TP_HEADROOM_DB 来卡，交付文件才不会在质检那侧超线。
-            if abs(err) <= 0.35 and metrics["true_peak_dbtp"] <= _MASTER_TP_TARGET:
+        max_cal_attempts = 2 if editorial_mix else 4
+        tol_lufs = 0.45 if editorial_mix else 0.35
+        for _attempt in range(max_cal_attempts):
+            err = eff_target_lufs - metrics["integrated_lufs"]
+            if abs(err) <= tol_lufs and metrics["true_peak_dbtp"] <= eff_tp_target:
                 break
-            if metrics["true_peak_dbtp"] > _MASTER_TP_TARGET:
-                cur_gain_db -= max(0.3, metrics["true_peak_dbtp"] - _MASTER_TP_TARGET)
+            if metrics["true_peak_dbtp"] > eff_tp_target:
+                cur_gain_db -= max(0.3, metrics["true_peak_dbtp"] - eff_tp_target)
             else:
                 cur_gain_db += err
             cur_gain_db = max(-24.0, min(24.0, cur_gain_db))
             metrics = _render_master_pair(cur_gain_db)
 
     # 同步导出三轨分离分轨 (人声规范母带 + 已闪避定电平 BGM含现场动作声 + 定电平 SFX)
-    # 统一采用与母带 alimiter 一致的 LIMITER_LIMIT 峰值上限，保证三轨求和真峰值不越线
+    # 统一采用与母带 alimiter 一致的 eff_limiter_lim 峰值上限，保证三轨求和真峰值不越线
     final_scale = 10.0 ** (cur_gain_db / 20.0)
-    v_stem_raw = voice_arr * 0.95 * final_scale
+    v_stem_raw = voice_arr * voice_headroom_gain * final_scale
     b_stem_raw = (ducked_bgm + broll_ambient_arr) * final_scale
-    s_stem_raw = sfx_arr * 0.95 * final_scale
+    s_stem_raw = sfx_arr * sfx_headroom_gain * final_scale
     bus_raw = v_stem_raw + b_stem_raw + s_stem_raw
     if n_samples > 0:
         win_n = max(64, int(0.020 * SR))
@@ -727,7 +838,7 @@ def run_step8(
         if pad_n > 0:
             abs_bus = np.pad(abs_bus, (0, pad_n), mode="constant")
         blk_peaks = np.max(abs_bus.reshape(n_blocks, win_n), axis=1)
-        blk_gains = np.minimum(1.0, LIMITER_LIMIT / np.maximum(1e-5, blk_peaks)).astype(np.float32)
+        blk_gains = np.minimum(1.0, eff_limiter_lim / np.maximum(1e-5, blk_peaks)).astype(np.float32)
         if n_blocks >= 3:
             # 前看后看平滑避免瞬态陡变
             blk_gains = np.minimum(blk_gains, np.roll(blk_gains, -1))
@@ -767,12 +878,13 @@ def run_step8(
 
     out_metrics = {
         "step": "08_mix_audio",
+        "mix_profile": eff_mix_profile,
         "master_wav": str(master_wav.resolve()),
         "stem_nosfx_wav": str(stem_nosfx_wav.resolve()),
         "voice_master_wav": str(voice_master_path.resolve()),
         "bgm_ducked_wav": str(bgm_ducked_path.resolve()),
         "sfx_master_wav": str(sfx_master_path.resolve()),
-        "target_lufs": target_lufs,
+        "target_lufs": eff_target_lufs,
         "master_gain_db": round(cur_gain_db, 2),
         "measured_lufs": metrics["integrated_lufs"],
         "lra_lu": metrics["lra_lu"],
@@ -786,6 +898,9 @@ def run_step8(
         "voice_denoised": bool(use_denoise),
         "bgm_ducking_applied": True,
         "bgm_ref_norm_gain_db": bgm_ref_norm_gain_db,
+        "bgm_fade_in_sec": bgm_fade_in_sec,
+        "bgm_fade_out_sec": bgm_fade_out_sec,
+        "sfx_max_lift_scale": round(sfx_max_lift_scale, 3),
         "music_cue_metrics": music_cue_metrics,
         "broll_ambient_mixed_count": broll_ambient_mixed_count,
         "offmic_bleed_suppressed_count": len(offmic_bleed_hits),
@@ -799,7 +914,7 @@ def run_step8(
     build_asset_license_manifest(pipeline_dir, out_dir=out_dir, licenses_path=licenses_path)
 
     print(
-        f"[step8] 广播级混音完成：响度 {metrics['integrated_lufs']:.2f} LUFS | LRA {metrics['lra_lu']:.1f} LU | "
+        f"[step8] 广播级混音完成({eff_mix_profile})：响度 {metrics['integrated_lufs']:.2f} LUFS | LRA {metrics['lra_lu']:.1f} LU | "
         f"SNR {voice_bgm_snr_db:.1f}dB | 单声道相位 {mono_phase_corr:.2f} -> 08_mixed_master.wav"
     )
     return out_metrics
@@ -812,12 +927,14 @@ def main() -> None:
     parser.add_argument("--target-lufs", type=float, default=TARGET_LUFS)
     parser.add_argument("--licenses-json", help="可选：外部商用授权登记 licenses.json")
     parser.add_argument("--out-dir", help="可选：同步写出授权清单的 out 目录")
+    parser.add_argument("--mix-profile", choices=["auto", "legacy", "editorial"], default="auto", help="混音曲线模式：auto（随 sfx_mode）| legacy | editorial")
     args = parser.parse_args()
     run_step8(
         Path(args.pipeline_dir),
         target_lufs=args.target_lufs,
         licenses_path=Path(args.licenses_json) if args.licenses_json else None,
         out_dir=Path(args.out_dir) if args.out_dir else None,
+        mix_profile=args.mix_profile,
     )
 
 

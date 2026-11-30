@@ -109,6 +109,7 @@ _QA_PLAIN_REPLACEMENTS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsampling_complete\b", re.IGNORECASE), "关键帧抽样未完整完成"),
     (re.compile(r"\bhero_ratio_passed\b", re.IGNORECASE), "开篇主视觉高度未达标"),
     (re.compile(r"\bexact_copy_matched\b", re.IGNORECASE), "画面规定文案未全部对齐"),
+    (re.compile(r"\bMAD\b"), "像素偏差"),
     (re.compile(r"\bstep\d+\b", re.IGNORECASE), "对应制作步骤"),
 )
 
@@ -360,7 +361,19 @@ def inspect_video(
     pkg = read_json(pipeline_dir / "06_packaging.json")
 
     fps = int(edl.get("fps", DEFAULT_FPS))
-    pacing = EDIT_PROFILES.get(edl.get("edit_profile"), EDIT_PROFILES["talking"])
+    pacing = dict(EDIT_PROFILES.get(edl.get("edit_profile"), EDIT_PROFILES["talking"]))
+    _qa_style_id = str(edl.get("style_id") or "").strip()
+    _qa_eg = edl.get("edit_grammar") if isinstance(edl.get("edit_grammar"), dict) else {}
+    if _qa_style_id and str(_qa_eg.get("mode") or "style") != "dynamic":
+        try:
+            from edit_grammar import load_grammar as _qa_load_grammar
+            _qa_gram = _qa_load_grammar(_qa_style_id)
+        except Exception:
+            _qa_gram = None
+        if isinstance(_qa_gram, dict):
+            _gram_open = (_qa_gram.get("opening") or {}).get("cuts_in_first_3s")
+            if _gram_open is not None:
+                pacing["opening_cuts"] = max(0, int(_gram_open))
     frame_dur = 1.0 / fps
     checks: List[Dict[str, Any]] = []
 
@@ -499,7 +512,10 @@ def inspect_video(
             for c_s in (pkg.get("sfx_cues") or []):
                 eid = str(c_s.get("event_id") or "")
                 if eid in ks_by_id:
-                    sfx_errs_ms.append(abs(float(c_s.get("time_sec") or 0.0) - float(ks_by_id[eid].get("start_sec") or 0.0)) * 1000.0)
+                    item_st = float(ks_by_id[eid].get("start_sec") or 0.0)
+                    if str(pkg.get("sfx_mode") or "") == "editorial" and item_st < 0.25:
+                        continue
+                    sfx_errs_ms.append(abs(float(c_s.get("time_sec") or 0.0) - item_st) * 1000.0)
             max_ks_sfx_ms = max(sfx_errs_ms) if sfx_errs_ms else 0.0
             # 计算动态花字对全片口播时段的覆盖率
             ks_intervals = sorted((float(it.get("start_sec") or 0.0), float(it.get("end_sec") or 0.0)) for it in ks_items if float(it.get("end_sec") or 0.0) > float(it.get("start_sec") or 0.0))
@@ -2664,6 +2680,7 @@ def inspect_video(
         "bb_sfx_in_window_lift": "提示音和画面动作严丝合缝",
         "bb_blind_asr_proxy": "脱离字幕盲听还原台词清晰准确",
         "bb_compliance_and_license": "台词文案合规、素材授权状态已核清",
+        "bb_first_frame_cover": "成片开头第 0 帧已成功压入设定封面图",
         "interrupt_budget": "与你的交互确认控制在 3 次以内、没多打扰",
     }
     def _build_qa_md() -> str:
@@ -2849,6 +2866,15 @@ def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
                     f"{r.get('skin_px_count')} | {verdict} | {why} |"
                 )
             lines.append("</details>")
+
+    ff_cov = (bb.get("bb_first_frame_cover") or {}).get("detail") or {}
+    if ff_cov:
+        lines.extend([
+            "",
+            "### 2.4 成片开头第 0 帧封面压制核验",
+            f"- 核验结果：`{'通过' if ff_cov.get('passed') else '未通过'}`（覆盖开头 `{ff_cov.get('first_frame_cover_frames', 1)}` 帧）",
+            f"- 画面相似度：`{ff_cov.get('correlation', '-')}`（要求 ≥ 0.85）；像素偏差均值：`{ff_cov.get('mad', '-')}`（要求 ≤ 28.0）；第 0 帧平均亮度：`{ff_cov.get('frame0_mean_luma', '-')}`",
+        ])
     return lines
 
 
@@ -2890,6 +2916,16 @@ def _write_blind_review_pack(
             f"- **封面实测清晰度（缩小到手机双列小图尺寸）**：对比度 `{cover_meta.get('thumb_180_contrast_ratio', '-')}:1`（越高越醒目，最低底线 3.8:1，推荐 ≥ 4.5:1），"
             f"人物前景压字：`{'已启用' if cover_meta.get('person_cutout_applied') else '标准排版'}`"
         )
+        if cover_meta.get("first_frame_cover_applied"):
+            ff_chk = bb_checks.get("bb_first_frame_cover", {}).get("detail", {}) or {}
+            ff_note = (
+                f"（第 0 帧相似度 {ff_chk.get('correlation', '-')}，像素偏差 {ff_chk.get('mad', '-')}）"
+                if ff_chk
+                else ""
+            )
+            lines.append(
+                f"- **成片第 0 帧封面压入**：已压入开头第 1 帧{ff_note}"
+            )
 
     lines.extend([
         "",
@@ -3012,7 +3048,23 @@ def scan_residual_repeats(
                         and k >= 2
                         and (k + 5) <= len(s0) - 2
                     )
-                    if is_anadiplosis:
+                    # 排除真实口播中的跨句排比修辞（如「一定会有人踩坑的」→「一定会有人走弯路我们试过」）：
+                    # 仅限两句均各自具备 >=3 字不重复续写、精确共享 5 字句首、且排除了长句改口重说。
+                    is_parallelism = False
+                    if (
+                        i != j
+                        and k == 0
+                        and pos == 0
+                        and max_common < 6
+                        and len(s0) >= 8
+                        and len(s1) >= 8
+                    ):
+                        tail0, tail1 = s0[5:], s1[5:]
+                        tail_common = difflib.SequenceMatcher(
+                            None, tail0, tail1, autojunk=False
+                        ).find_longest_match(0, len(tail0), 0, len(tail1)).size
+                        is_parallelism = tail_common <= 1
+                    if is_anadiplosis or is_parallelism:
                         continue
                     if not ref_clean or ref_clean.count(gram) < 2:
                         dup_phrases.add(gram)

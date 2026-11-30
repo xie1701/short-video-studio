@@ -609,6 +609,279 @@ def _resolve_handoff_intro_bgm(
     return None, None
 
 
+def _resolve_editorial_bgm_entry(
+    audio_palette: str,
+) -> Tuple[Path, Optional[Path], Optional[Dict[str, Any]]]:
+    """从 audio_editorial 目录解析声学套系 BGM 路径、节拍元数据与商用许可信息。"""
+    from editorial_audio_catalog import resolve_palette_bgm
+
+    res = resolve_palette_bgm(audio_palette, assets_dir=ASSETS_DIR)
+    if not res.get("found") or res.get("bgm_path") is None:
+        raise FileNotFoundError(
+            res.get("reason")
+            or f"声学套系 {audio_palette} 的配乐文件尚未就绪，请检查 assets/audio_editorial/bgm/"
+        )
+    return Path(res["bgm_path"]), res.get("beat_meta_path"), res.get("license")
+
+
+def _update_license_manifest_bgm(
+    pipeline_dir: Path,
+    bgm_path: Path,
+    audio_palette: Optional[str] = None,
+) -> Optional[Path]:
+    """在既有 asset_license_manifest.json 中原地刷新 BGM 商用记录，不破坏原字体/视频/LUT 条目的 sha256。"""
+    lic_p = pipeline_dir / "asset_license_manifest.json"
+    if not lic_p.is_file():
+        return None
+    try:
+        doc = read_json(lic_p)
+    except Exception:
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("assets"), list):
+        return None
+
+    from common import sha256_file
+    from compliance_guard import _classify_asset_license
+    from editorial_audio_catalog import lookup_license_for_path
+
+    bgm_res = bgm_path.resolve()
+    sha = sha256_file(bgm_res)
+    sz = int(bgm_res.stat().st_size)
+    cls = _classify_asset_license(bgm_res, "bgm", pipeline_dir, {}, sha)
+    ed_lic = lookup_license_for_path(bgm_res, assets_dir=ASSETS_DIR)
+    if isinstance(ed_lic, dict) and ed_lic.get("license"):
+        src_note = f"{ed_lic.get('source', '')} {ed_lic.get('source_id', '')}".strip()
+        cls["license"] = f"{ed_lic['license']}" + (f" ({src_note})" if src_note else "")
+        if ed_lic.get("commercial_ok") is False:
+            cls["commercial_ok"] = False
+
+    new_bgm_entry: Dict[str, Any] = {
+        "kind": "bgm",
+        "category": "bgm",
+        "filename": bgm_res.name,
+        "name": bgm_res.name,
+        "path": str(bgm_res),
+        "exists": True,
+        "size_bytes": sz,
+        "sha256": sha,
+        "commercial_verified": bool(cls.get("commercial_verified", cls.get("commercial_ok", False))),
+        **cls,
+    }
+    if audio_palette:
+        new_bgm_entry["audio_palette"] = audio_palette
+
+    kept_assets = [
+        item for item in doc["assets"]
+        if isinstance(item, dict) and str(item.get("kind") or item.get("category") or "") != "bgm"
+    ]
+    kept_assets.append(new_bgm_entry)
+    kept_assets.sort(key=lambda it: str(it.get("path") or it.get("filename") or ""))
+
+    unregistered = [
+        f"{it.get('kind', 'asset')}:{it.get('filename', '')} ({it.get('source_tier', '')})"
+        for it in kept_assets
+        if (not it.get("exists", True)) or (not it.get("commercial_ok", False))
+    ]
+    local_priv_cnt = sum(1 for it in kept_assets if it.get("source_tier") == "local_private_self_use")
+    unverified_fonts = list(doc.get("unverified_fonts") or [])
+    all_ok = (len(unregistered) == 0 and len(unverified_fonts) == 0 and len(kept_assets) > 0)
+    self_use_only = bool(
+        local_priv_cnt > 0
+        and len(kept_assets) > 0
+        and all(
+            bool(it.get("exists", True)) and (bool(it.get("commercial_ok")) or bool(it.get("self_use_ok")))
+            for it in kept_assets
+        )
+    )
+
+    doc["assets"] = kept_assets
+    doc["assets_count"] = len(kept_assets)
+    doc["total_assets"] = len(kept_assets)
+    doc["unregistered_count"] = len(unregistered)
+    doc["unregistered_items"] = unregistered
+    doc["local_private_self_use_count"] = local_priv_cnt
+    doc["passed"] = all_ok
+    doc["all_commercial_verified"] = bool(all_ok and local_priv_cnt == 0)
+    doc["self_use_only"] = self_use_only
+    write_json(lic_p, doc)
+    return lic_p
+
+
+def _resolve_bgm_and_beats(
+    bgm_path: Optional[Path],
+    track: str,
+    style_id: Optional[str],
+    audio_palette: Optional[str],
+) -> Tuple[Path, np.ndarray, Dict[str, Any], Optional[Dict[str, Any]], bool]:
+    """统一解析 BGM 文件（优先自定义 --bgm，其次 --audio-palette，其次风格默认 BGM）与节拍信息。"""
+    ed_meta_p: Optional[Path] = None
+    ed_lic: Optional[Dict[str, Any]] = None
+    eff_palette = str(audio_palette).strip() if audio_palette else None
+    if bgm_path is None:
+        if eff_palette:
+            bgm_path, ed_meta_p, ed_lic = _resolve_editorial_bgm_entry(eff_palette)
+        else:
+            bgm_path = _resolve_default_bgm(track, style_id)
+    elif not bgm_path.exists() and bgm_path.with_suffix(".m4a").exists():
+        bgm_path = bgm_path.with_suffix(".m4a")
+    if not bgm_path.exists():
+        raise FileNotFoundError(f"内置 BGM 不存在，请先运行 check_and_setup.py --init-assets: {bgm_path}")
+
+    bgm_arr, _ = load_stereo_wav_np(bgm_path)
+    if ed_meta_p is not None and ed_meta_p.is_file() and not bgm_path.with_suffix(".json").is_file():
+        meta_doc = read_json(ed_meta_p)
+        beats = [float(x) for x in meta_doc.get("beat_times_sec", [])]
+        downs = [float(x) for x in meta_doc.get("downbeat_times_sec", [])]
+        if beats and downs:
+            bgm_info = {
+                "bpm": float(meta_doc.get("bpm") or 90.0),
+                "beat_times_sec": beats,
+                "downbeat_times_sec": downs,
+                "method": "catalog_meta",
+            }
+        else:
+            bgm_info = detect_bgm_beats(bgm_path, audio_arr=bgm_arr)
+    else:
+        bgm_info = detect_bgm_beats(bgm_path, audio_arr=bgm_arr)
+
+    is_editorial_bgm = bool(eff_palette) or ("audio_editorial" in bgm_path.parts)
+    if ed_lic is None and is_editorial_bgm:
+        from editorial_audio_catalog import lookup_license_for_path
+        ed_lic = lookup_license_for_path(bgm_path, assets_dir=ASSETS_DIR)
+    return bgm_path, bgm_arr, bgm_info, ed_lic, is_editorial_bgm
+
+
+def _align_and_loop_bgm(
+    bgm_arr: np.ndarray,
+    bgm_info: Dict[str, Any],
+    total_samples: int,
+    total_dur: float,
+    is_editorial_bgm: bool,
+) -> Tuple[np.ndarray, List[float], List[float]]:
+    """首拍对齐并按整数小节零漂移延展至目标采样长度。"""
+    first_downbeat = bgm_info["downbeat_times_sec"][0] if bgm_info["downbeat_times_sec"] else 0.0
+    if is_editorial_bgm and first_downbeat > 0.25:
+        first_downbeat = 0.0
+    bgm_shift_samples = int(round(first_downbeat * SR))
+    aligned_bgm = bgm_arr[bgm_shift_samples:] if bgm_shift_samples < len(bgm_arr) else bgm_arr
+    shifted_beats = [round(t - first_downbeat, 4) for t in bgm_info["beat_times_sec"] if t >= first_downbeat]
+    shifted_downbeats = [round(t - first_downbeat, 4) for t in bgm_info["downbeat_times_sec"] if t >= first_downbeat]
+
+    if len(aligned_bgm) < total_samples:
+        beat_sec = 60.0 / max(40.0, float(bgm_info["bpm"]))
+        bar_samples = int(round(beat_sec * 4.0 * SR))
+        aligned_bgm, cycle_samples = _loop_bgm_exact_bars(aligned_bgm, bar_samples, total_samples)
+        cycle_dur = cycle_samples / float(SR)
+        base_beats = [t for t in shifted_beats if t < cycle_dur - 1e-4] or [round(i * beat_sec, 4) for i in range(int(cycle_dur / beat_sec))]
+        base_downs = [t for t in shifted_downbeats if t < cycle_dur - 1e-4] or base_beats[::4]
+        shifted_beats = []
+        shifted_downbeats = []
+        n_cycles = int(math.ceil(total_dur / max(0.1, cycle_dur)))
+        for k_c in range(n_cycles):
+            off = k_c * cycle_dur
+            for b in base_beats:
+                if off + b <= total_dur:
+                    shifted_beats.append(round(off + b, 4))
+            for d in base_downs:
+                if off + d <= total_dur:
+                    shifted_downbeats.append(round(off + d, 4))
+
+    return aligned_bgm[:total_samples].copy(), shifted_beats, shifted_downbeats
+
+
+def relock_bgm_keep_voice(
+    pipeline_dir: Path,
+    track: str = "store",
+    bgm_path: Optional[Path] = None,
+    style_id: Optional[str] = None,
+    audio_palette: Optional[str] = None,
+    fps: int = DEFAULT_FPS,
+) -> Dict[str, Any]:
+    """
+    保留人声无损换血：100% 保持既有 `03_locked_voice.wav`、句级时间轴 `sentences` 与 `events`
+    零字节改动，仅重渲染 `03_locked_bgm.wav`、更新 `03_audio_events.json["bgm"]`
+    并原地刷新 `asset_license_manifest.json` 的 BGM 记录。
+    """
+    pipeline_dir = Path(pipeline_dir)
+    ae_p = pipeline_dir / "03_audio_events.json"
+    if not ae_p.is_file():
+        raise FileNotFoundError(f"keep-voice 模式需要既有 03_audio_events.json: {ae_p}")
+    ae = read_json(ae_p)
+
+    voice_cand = Path(str(ae.get("locked_voice_wav") or (pipeline_dir / "03_locked_voice.wav")))
+    if not voice_cand.is_file():
+        voice_cand = pipeline_dir / "03_locked_voice.wav"
+    if not voice_cand.is_file():
+        raise FileNotFoundError(f"keep-voice 模式需要既有 03_locked_voice.wav: {voice_cand}")
+
+    voice_arr, _ = load_stereo_wav_np(voice_cand)
+    total_samples = len(voice_arr)
+    total_dur = float(ae.get("locked_duration_sec") or ae.get("total_duration_sec") or round(total_samples / float(SR), 4))
+    if not style_id:
+        try:
+            style_id = load_style_applied(pipeline_dir)
+        except Exception:
+            style_id = None
+
+    eff_palette = str(audio_palette).strip() if audio_palette else None
+    bgm_path, bgm_arr, bgm_info, ed_lic, is_editorial_bgm = _resolve_bgm_and_beats(
+        bgm_path, track, style_id, eff_palette
+    )
+    locked_bgm, shifted_beats, shifted_downbeats = _align_and_loop_bgm(
+        bgm_arr, bgm_info, total_samples, total_dur, is_editorial_bgm
+    )
+    if is_editorial_bgm:
+        fo_n = min(len(locked_bgm), int(0.015 * SR))
+        if fo_n > 2:
+            locked_bgm[-fo_n:] *= np.cos(np.linspace(0.0, np.pi * 0.5, fo_n, dtype=np.float32))[:, None]
+    else:
+        fo_n = min(len(locked_bgm), int(0.25 * SR))
+        if fo_n > 2:
+            locked_bgm[-fo_n:] *= np.linspace(1.0, 0.15, fo_n, dtype=np.float32)[:, None]
+
+    locked_bgm_path = pipeline_dir / "03_locked_bgm.wav"
+    save_stereo_wav_np(locked_bgm_path, locked_bgm, SR)
+
+    prev_bgm = ae.get("bgm") if isinstance(ae.get("bgm"), dict) else {}
+    sents = ae.get("sentences") or []
+    hook_first = prev_bgm.get("hook_first_word_sec")
+    if hook_first is None and sents:
+        hook_first = sents[0].get("start_sec", 0.0)
+    new_bgm_node: Dict[str, Any] = {
+        "file": str(bgm_path.resolve()),
+        "bpm": bgm_info["bpm"],
+        "beat_method": bgm_info["method"],
+        "dual_bgm_applied": False,
+        "dual_bgm_switch_sec": None,
+        "dual_bgm_switch": {
+            "rule_present": False,
+            "mode": "editorial_full_score" if is_editorial_bgm else None,
+            "applied": False,
+            "target_switch_sec": None,
+            "intro_file": None,
+            "reason": "",
+        },
+        "beat_times_sec": [t for t in shifted_beats if t <= total_dur],
+        "downbeat_times_sec": [t for t in shifted_downbeats if t <= total_dur],
+        "hook_first_word_sec": hook_first if hook_first is not None else 0.0,
+        "hook_aligned_downbeat_sec": 0.0,
+    }
+    if eff_palette:
+        new_bgm_node["audio_palette"] = eff_palette
+    if ed_lic:
+        new_bgm_node["editorial_license"] = ed_lic
+
+    ae["locked_bgm_wav"] = str(locked_bgm_path.resolve())
+    ae["bgm"] = new_bgm_node
+    write_json(ae_p, ae)
+    _update_license_manifest_bgm(pipeline_dir, bgm_path, audio_palette=eff_palette)
+    print(
+        f"[step3] --keep-voice BGM 换血完成：原人声与句级/事件时间轴 100% 保留，"
+        f"BGM={bgm_path.name}" + (f" (palette={eff_palette})" if eff_palette else "")
+    )
+    return ae
+
+
 def run_step3(
     pipeline_dir: Path,
     track: str = "store",
@@ -617,7 +890,18 @@ def run_step3(
     pause_sec: float = 0.20,
     fps: int = DEFAULT_FPS,
     account_profile: Optional[Dict[str, Any]] = None,
+    audio_palette: Optional[str] = None,
+    keep_voice: bool = False,
 ) -> Dict[str, Any]:
+    if keep_voice:
+        return relock_bgm_keep_voice(
+            pipeline_dir=pipeline_dir,
+            track=track,
+            bgm_path=bgm_path,
+            style_id=style_id,
+            audio_palette=audio_palette,
+            fps=fps,
+        )
     pause_sec = max(0.14, min(0.32, pause_sec))
     if not style_id:
         try:
@@ -638,15 +922,10 @@ def run_step3(
             raw_audio_cache[path_str] = arr_fixed
         return raw_audio_cache[path_str]
 
-    if bgm_path is None:
-        bgm_path = _resolve_default_bgm(track, style_id)
-    elif not bgm_path.exists() and bgm_path.with_suffix(".m4a").exists():
-        bgm_path = bgm_path.with_suffix(".m4a")
-    if not bgm_path.exists():
-        raise FileNotFoundError(f"内置 BGM 不存在，请先运行 check_and_setup.py --init-assets: {bgm_path}")
-
-    bgm_arr, _ = load_stereo_wav_np(bgm_path)
-    bgm_info = detect_bgm_beats(bgm_path, audio_arr=bgm_arr)
+    eff_palette = str(audio_palette).strip() if audio_palette else None
+    bgm_path, bgm_arr, bgm_info, ed_lic, is_editorial_bgm = _resolve_bgm_and_beats(
+        bgm_path, track, style_id, eff_palette
+    )
 
     all_segments = list(transcript.get("segments") or [])
     valid_segments = [s for s in all_segments if not s.get("is_filler", False) and str(s.get("text", "")).strip()]
@@ -769,12 +1048,6 @@ def run_step3(
             get_audio(sa)
     # 屏蔽所有原始段落（含淘汰 NG / 导演插话），保证 Room Tone 绝对纯净！
     room_tone_bed, room_tone_source = extract_real_room_tone(raw_audio_cache, all_segments, SR)
-
-    first_downbeat = bgm_info["downbeat_times_sec"][0] if bgm_info["downbeat_times_sec"] else 0.0
-    bgm_shift_samples = int(round(first_downbeat * SR))
-    aligned_bgm = bgm_arr[bgm_shift_samples:] if bgm_shift_samples < len(bgm_arr) else bgm_arr
-    shifted_beats = [round(t - first_downbeat, 4) for t in bgm_info["beat_times_sec"] if t >= first_downbeat]
-    shifted_downbeats = [round(t - first_downbeat, 4) for t in bgm_info["downbeat_times_sec"] if t >= first_downbeat]
 
     voice_chunks: List[np.ndarray] = []
     locked_sentences: List[Dict[str, Any]] = []
@@ -991,28 +1264,11 @@ def run_step3(
     total_samples = len(locked_voice)
     total_dur = round(total_samples / float(SR), 4)
 
-    if len(aligned_bgm) < total_samples:
-        beat_sec = 60.0 / max(40.0, float(bgm_info["bpm"]))
-        bar_samples = int(round(beat_sec * 4.0 * SR))
-        aligned_bgm, cycle_samples = _loop_bgm_exact_bars(aligned_bgm, bar_samples, total_samples)
-        cycle_dur = cycle_samples / float(SR)
-        base_beats = [t for t in shifted_beats if t < cycle_dur - 1e-4] or [round(i * beat_sec, 4) for i in range(int(cycle_dur / beat_sec))]
-        base_downs = [t for t in shifted_downbeats if t < cycle_dur - 1e-4] or base_beats[::4]
-        shifted_beats = []
-        shifted_downbeats = []
-        n_cycles = int(math.ceil(total_dur / max(0.1, cycle_dur)))
-        for k_c in range(n_cycles):
-            off = k_c * cycle_dur
-            for b in base_beats:
-                if off + b <= total_dur:
-                    shifted_beats.append(round(off + b, 4))
-            for d in base_downs:
-                if off + d <= total_dur:
-                    shifted_downbeats.append(round(off + d, 4))
+    locked_bgm, shifted_beats, shifted_downbeats = _align_and_loop_bgm(
+        bgm_arr, bgm_info, total_samples, total_dur, is_editorial_bgm
+    )
 
-    locked_bgm = aligned_bgm[:total_samples].copy()
-
-    # 消费风格谱 dual_bgm_structure：开篇引子段切换至正文主 BGM（支持 style_01, 11, 12, 15, 20, 21, 23, 24）
+    # 消费风格谱 dual_bgm_structure：开篇引子段切换至正文主 BGM（完整编辑版原声套系保持自然前奏，不叠合成 sting）
     dual_bgm_applied = False
     dual_bgm_switch_sec: Optional[float] = None
     dual_bgm_intro_name: Optional[str] = None
@@ -1027,8 +1283,9 @@ def run_step3(
         db_rule = None
     db_triggers = [str(t) for t in ((db_rule or {}).get("why_appears") or {}).get("triggers") or []]
     dual_cfg = (style_entry or {}).get("dual_bgm_structure") or {}
-    dual_handoff_enabled = bool(dual_cfg.get("enabled")) or bool(
-        db_rule and db_rule.get("present") and "sequential_handoff" in db_triggers
+    dual_handoff_enabled = (not is_editorial_bgm) and (
+        bool(dual_cfg.get("enabled"))
+        or bool(db_rule and db_rule.get("present") and "sequential_handoff" in db_triggers)
     )
     if dual_handoff_enabled and total_dur >= 4.0 and "intro_overlay_exit" not in db_triggers:
         raw_intro_sec = float(dual_cfg.get("intro_duration_sec") or 2.83)
@@ -1078,11 +1335,11 @@ def run_step3(
         "intro_file": dual_bgm_intro_name,
         "reason": f"已在 0~{dual_bgm_switch_sec:.2f}s 切换开篇引子（{dual_bgm_intro_name}）转入正文主曲" if dual_bgm_applied else "",
     }
-    if db_rule and db_rule.get("present"):
+    if (not is_editorial_bgm) and db_rule and db_rule.get("present"):
         dual_bgm_meta["rule_present"] = True
         if db_triggers and (not dual_bgm_meta["mode"]):
             dual_bgm_meta["mode"] = db_triggers[0]
-    if not dual_bgm_applied and db_rule and db_rule.get("present") and "intro_overlay_exit" in db_triggers and total_dur >= 4.0:
+    if (not is_editorial_bgm) and (not dual_bgm_applied) and db_rule and db_rule.get("present") and "intro_overlay_exit" in db_triggers and total_dur >= 4.0:
         try:
             import element_rules
             raw_sw = element_rules.get_driver(active_sid, "dual_bgm_switch", "switch_sec", default=1.733)
@@ -1137,9 +1394,14 @@ def run_step3(
             except Exception as exc:
                 dual_bgm_meta["reason"] = f"前奏 sting 加载失败，退回单一主床：{exc}"
 
-    fade_out_n = min(len(locked_bgm), int(0.25 * SR))
-    if fade_out_n > 2:
-        locked_bgm[-fade_out_n:] *= np.linspace(1.0, 0.15, fade_out_n, dtype=np.float32)[:, None]
+    if is_editorial_bgm:
+        fo_ed = min(len(locked_bgm), int(0.015 * SR))
+        if fo_ed > 2:
+            locked_bgm[-fo_ed:] *= np.cos(np.linspace(0.0, np.pi * 0.5, fo_ed, dtype=np.float32))[:, None]
+    else:
+        fade_out_n = min(len(locked_bgm), int(0.25 * SR))
+        if fade_out_n > 2:
+            locked_bgm[-fade_out_n:] *= np.linspace(1.0, 0.15, fade_out_n, dtype=np.float32)[:, None]
 
     main_beat_floor = (dual_bgm_switch_sec - 0.05) if (dual_bgm_applied and dual_bgm_switch_sec is not None) else 0.0
     eff_beats = (intro_beats + [b for b in shifted_beats if b >= main_beat_floor]) if dual_bgm_applied else shifted_beats
@@ -1173,6 +1435,23 @@ def run_step3(
             str(blind_m4a_path),
         ], check=False)
 
+    bgm_payload: Dict[str, Any] = {
+        "file": str(bgm_path.resolve()),
+        "bpm": bgm_info["bpm"],
+        "beat_method": bgm_info["method"],
+        "dual_bgm_applied": dual_bgm_applied,
+        "dual_bgm_switch_sec": dual_bgm_switch_sec,
+        "dual_bgm_switch": dual_bgm_meta,
+        "beat_times_sec": [t for t in eff_beats if t <= total_dur],
+        "downbeat_times_sec": [t for t in eff_downs if t <= total_dur],
+        "hook_first_word_sec": locked_sentences[0]["start_sec"],
+        "hook_aligned_downbeat_sec": 0.0,
+    }
+    if eff_palette:
+        bgm_payload["audio_palette"] = eff_palette
+    if ed_lic:
+        bgm_payload["editorial_license"] = ed_lic
+
     pauses_used = [s["pause_after_sec"] for s in locked_sentences[:-1] if s["pause_after_sec"] > 0]
     audio_events = {
         "step": "03_lock_audio",
@@ -1189,22 +1468,13 @@ def run_step3(
         "locked_voice_wav": str(locked_voice_path.resolve()),
         "locked_bgm_wav": str(locked_bgm_path.resolve()),
         "blind_audio_m4a": str(blind_m4a_path.resolve()) if blind_m4a_path.is_file() else None,
-        "bgm": {
-            "file": str(bgm_path.resolve()),
-            "bpm": bgm_info["bpm"],
-            "beat_method": bgm_info["method"],
-            "dual_bgm_applied": dual_bgm_applied,
-            "dual_bgm_switch_sec": dual_bgm_switch_sec,
-            "dual_bgm_switch": dual_bgm_meta,
-            "beat_times_sec": [t for t in eff_beats if t <= total_dur],
-            "downbeat_times_sec": [t for t in eff_downs if t <= total_dur],
-            "hook_first_word_sec": locked_sentences[0]["start_sec"],
-            "hook_aligned_downbeat_sec": 0.0,
-        },
+        "bgm": bgm_payload,
         "sentences": locked_sentences,
         "events": events,
     }
     write_json(pipeline_dir / "03_audio_events.json", audio_events)
+    if eff_palette or is_editorial_bgm:
+        _update_license_manifest_bgm(pipeline_dir, bgm_path, audio_palette=eff_palette)
     rt_cn = "已提取真实环境底噪" if room_tone_source == "extracted_real" else "柔和环境垫底"
     print(
         f"[step3] 音轨已锁定：有效 {len(locked_sentences)} 句，总长 {total_dur:.2f} 秒，"
@@ -1489,6 +1759,8 @@ def main() -> None:
     parser.add_argument("--pipeline-dir", required=True)
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--bgm", help="可选：自定义 BGM 音频路径")
+    parser.add_argument("--audio-palette", help="可选：从 audio_editorial 选择 6 套原声配乐套系之一")
+    parser.add_argument("--keep-voice", action="store_true", help="100%% 保留既有锁定人声与句/事件时间轴，仅更换 BGM")
     parser.add_argument("--pause-sec", type=float, default=0.20, help="基准句间停顿时长 (0.14-0.32s)")
     parser.add_argument("--account-profile", help="可选：account_profile.json 路径")
     parser.add_argument("--patch-json", help="可选：增量改句 JSON 路径（仅替换指定 sentence_id，不动其余原声）")
@@ -1505,6 +1777,8 @@ def main() -> None:
         bgm_path=Path(args.bgm) if args.bgm else None,
         pause_sec=args.pause_sec,
         account_profile=prof,
+        audio_palette=args.audio_palette,
+        keep_voice=args.keep_voice,
     )
 
 

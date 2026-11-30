@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "palettes": {
+    "warmgold_acoustic": {
+      "bgm": "bgm/warmgold_acoustic.m4a",
+      "beat_meta": "bgm/warmgold_acoustic.json",
+      "foley_family": "ink_organic",
+      "bpm": 97.5,
+      "duration_sec": 62.2,
+      "label_cn": "暖金明快原声吉他"
+    },
+    "teahouse_oriental": {
+      "bgm": "bgm/teahouse_oriental.m4a",
+      "beat_meta": "bgm/teahouse_oriental.json",
+      "foley_family": "ink_organic",
+      "bpm": 76.0,
+      "duration_sec": 64.242,
+      "label_cn": "东方茶室原木拨弦"
+    },
+    "cinema_warm_piano": {
+      "bgm": "bgm/cinema_warm_piano.m4a",
+      "beat_meta": "bgm/cinema_warm_piano.json",
+      "foley_family": "warm_sketch",
+      "bpm": 80.7,
+      "duration_sec": 64.76,
+      "label_cn": "电影感毡音立式钢琴"
+    },
+    "editorial_clarity": {
+      "bgm": "bgm/editorial_clarity.m4a",
+      "beat_meta": "bgm/editorial_clarity.json",
+      "foley_family": "editorial_swiss",
+      "bpm": 89.1,
+      "duration_sec": 65.0,
+      "label_cn": "现代编辑克制钢琴"
+    },
+    "craft_workshop": {
+      "bgm": "bgm/craft_workshop.m4a",
+      "beat_meta": "bgm/craft_workshop.json",
+      "foley_family": "craft_blueprint",
+      "bpm": 86.1,
+      "duration_sec": 65.0,
+      "label_cn": "匠心工坊原木吉他"
+    },
+    "home_lifestyle": {
+      "bgm": "bgm/home_lifestyle.m4a",
+      "beat_meta": "bgm/home_lifestyle.json",
+      "foley_family": "warm_sketch",
+      "bpm": 86.1,
+      "duration_sec": 64.768,
+      "label_cn": "温暖居家松弛木琴电钢"
+    }
+  },
+  "foley_families": {
+    "ink_organic": {
+      "files": {
+        "paper_brush": "sfx/ink_organic/paper_brush.wav",
+        "wood_tap": "sfx/ink_organic/wood_tap.wav",
+        "silk_sweep": "sfx/ink_organic/silk_sweep.wav",
+        "warm_chime": "sfx/ink_organic/warm_chime.wav"
+      }
+    },
+    "craft_blueprint": {
+      "files": {
+        "blueprint_unfold": "sfx/craft_blueprint/blueprint_unfold.wav",
+        "pencil_stroke": "sfx/craft_blueprint/pencil_stroke.wav",
+        "matte_card_set": "sfx/craft_blueprint/matte_card_set.wav",
+        "soft_shutter": "sfx/craft_blueprint/soft_shutter.wav"
+      }
+    },
+    "editorial_swiss": {
+      "files": {
+        "card_slide": "sfx/editorial_swiss/card_slide.wav",
+        "soft_wood_tick": "sfx/editorial_swiss/soft_wood_tick.wav",
+        "stamp_thump": "sfx/editorial_swiss/stamp_thump.wav",
+        "air_shift": "sfx/editorial_swiss/air_shift.wav"
+      }
+    },
+    "warm_sketch": {
+      "files": {
+        "book_page_turn": "sfx/warm_sketch/book_page_turn.wav",
+        "marker_glide": "sfx/warm_sketch/marker_glide.wav",
+        "felt_pop": "sfx/warm_sketch/felt_pop.wav",
+        "gentle_wood": "sfx/warm_sketch/gentle_wood.wav"
+      }
+    }
+  }
+}

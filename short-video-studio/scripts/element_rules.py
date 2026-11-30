@@ -391,6 +391,9 @@ def audit(pipeline_dir: Path) -> Dict[str, Any]:
     rules = load_rules()
     applied = _load(pipeline_dir / "style_spectrum_applied.json") or {}
     pkg = _load(pipeline_dir / "06_packaging.json") or {}
+    ae_doc = _load(pipeline_dir / "03_audio_events.json") or {}
+    is_editorial_sfx = str(pkg.get("sfx_mode") or "").strip().lower() == "editorial"
+    is_editorial_bgm = bool((ae_doc.get("bgm") or {}).get("audio_palette"))
     style_id = str(applied.get("style_id") or pkg.get("style_id") or "")
     if not style_id:
         raise SystemExit("管道里读不到 style_id（style_spectrum_applied.json / 06_packaging.json）")
@@ -422,10 +425,10 @@ def audit(pipeline_dir: Path) -> Dict[str, Any]:
                     "风格真值用巨字替代普通花字，产物实测 0 条巨字")
             continue
         if key == "dual_bgm_switch" and obs is not None and dur_total >= 6.0:
-            ok_db = bool(obs.get("applied"))
-            add(key, "双段BGM切换", obs.get("mode") or ("0" if not ok_db else "applied"),
+            ok_db = bool(obs.get("applied")) or is_editorial_bgm
+            add(key, "双段BGM切换", obs.get("mode") or ("editorial_palette" if is_editorial_bgm else ("0" if not ok_db else "applied")),
                 "已启用", "PASS" if ok_db else "FAIL",
-                f"已切换 @{obs.get('switch_sec')}s" if ok_db else "源草稿含双段BGM切换/sting交接，产物未应用")
+                "已启用 editorial 原声套系，保留自然前奏" if (is_editorial_bgm and not obs.get("applied")) else (f"已切换 @{obs.get('switch_sec')}s" if ok_db else "源草稿含双段BGM切换/sting交接，产物未应用"))
             continue
         if key == "in_anim" and obs and int(obs.get("total_elems") or 0) > 0:
             ok_in = int(obs.get("count") or 0) >= 1
@@ -460,18 +463,25 @@ def audit(pipeline_dir: Path) -> Dict[str, Any]:
             continue
         lim_hit = _limit(el, "max_per_min", "per_min", "sfx_per_min", "density_per_min")
         if lim_hit is not None and obs.get("per_min") is not None:
-            try:
-                cap = float(lim_hit)
-                obs_cnt = obs.get("count")
-                if cap > 0 and obs_cnt is not None and dur_total > 0:
-                    allowed_cnt = max(1, int(math.floor(cap * dur_total / 60.0 + 1e-6)))
-                    ok = float(obs["per_min"]) <= cap + 1e-6 or int(obs_cnt) <= allowed_cnt
-                else:
-                    ok = float(obs["per_min"]) <= cap + 1e-6
-                add(key, "每分钟条数", obs["per_min"], lim_hit, "PASS" if ok else "FAIL",
-                    "真值密度是上限，不是配额" if not ok else "在真值密度以内")
-            except (TypeError, ValueError):
-                pass
+            if key == "sfx" and is_editorial_sfx:
+                obs_cnt = int(obs.get("count") or 0)
+                ed_max = 6 if dur_total <= 65.0 else max(6, int(math.ceil(dur_total / 10.0)))
+                ok = obs_cnt <= ed_max
+                add(key, "每分钟条数", obs["per_min"], f"editorial 3~{ed_max}条", "PASS" if ok else "FAIL",
+                    "editorial 克制拟音条数合规" if ok else "editorial 拟音条数超过克制上限")
+            else:
+                try:
+                    cap = float(lim_hit)
+                    obs_cnt = obs.get("count")
+                    if cap > 0 and obs_cnt is not None and dur_total > 0:
+                        allowed_cnt = max(1, int(math.floor(cap * dur_total / 60.0 + 1e-6)))
+                        ok = float(obs["per_min"]) <= cap + 1e-6 or int(obs_cnt) <= allowed_cnt
+                    else:
+                        ok = float(obs["per_min"]) <= cap + 1e-6
+                    add(key, "每分钟条数", obs["per_min"], lim_hit, "PASS" if ok else "FAIL",
+                        "真值密度是上限，不是配额" if not ok else "在真值密度以内")
+                except (TypeError, ValueError):
+                    pass
         hold_lim = _limit(el, "hold_sec", "hold_sec_range", "fallback_hold_sec")
         if obs.get("hold_median") is not None and isinstance(hold_lim, (list, tuple)) and len(hold_lim) == 2:
             lo, hi = float(hold_lim[0]), float(hold_lim[1])

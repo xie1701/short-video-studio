@@ -323,7 +323,19 @@ def _classify_asset_license(path: Path, asset_kind: str, pipeline_dir: Path,
 
     resolved = path.resolve()
     if ASSETS_DIR.resolve() in resolved.parents:
-        return {"source_tier": "builtin_svs", "license": "见 assets-attribution.md", "commercial_ok": True}
+        lic_desc = "见 assets-attribution.md"
+        try:
+            editorial_root_res = (ASSETS_DIR / "audio_editorial").resolve()
+            if editorial_root_res in resolved.parents:
+                from editorial_audio_catalog import lookup_license_for_path
+                lic_rec = lookup_license_for_path(resolved)
+                if isinstance(lic_rec, dict) and lic_rec.get("license"):
+                    src_txt = str(lic_rec.get("source") or "").strip()
+                    lic_txt = str(lic_rec.get("license") or "").strip()
+                    lic_desc = f"{lic_txt} ({src_txt})" if src_txt else lic_txt
+        except Exception:
+            pass
+        return {"source_tier": "builtin_svs", "license": lic_desc, "commercial_ok": True}
     loc_root = local_assets_dir()
     if loc_root is not None:
         try:

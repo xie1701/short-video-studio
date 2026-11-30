@@ -340,6 +340,23 @@ MEDIA_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".tif", ".tiff"}
 ALL_MEDIA_EXTS = MEDIA_EXTS | IMAGE_EXTS
 
+# 独立纯音频主配音/旁白后缀（与视频/图片隔离开，避免视觉抽帧脚本误处理音频）
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg", ".opus"}
+_NON_VOICEOVER_AUDIO_HINTS = ("bgm", "music", "sfx", "sound", "effect", "配乐", "背景音乐", "背景音", "音效", "拟音")
+
+
+def is_voiceover_audio_file(path: Path) -> bool:
+    """判定独立音频文件是否为人声配音/旁白文件（自动排除 BGM/SFX 配乐音效文件）。"""
+    if path.suffix.lower() not in AUDIO_EXTS:
+        return False
+    low = path.name.lower()
+    parent_low = path.parent.name.lower()
+    if any(h in low for h in _NON_VOICEOVER_AUDIO_HINTS):
+        return False
+    if any(h in parent_low for h in ("bgm", "sfx", "music", "配乐", "音效")):
+        return False
+    return True
+
 BT709_FFMPEG_ARGS = [
     "-pix_fmt", "yuv420p",
     "-color_range", "tv",

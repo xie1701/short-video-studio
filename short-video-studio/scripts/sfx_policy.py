@@ -336,3 +336,293 @@ def format_table(result: Dict[str, Any], limit: int = 200) -> str:
 
 def policy_for(style_id: str, rules_path: Optional[Path] = None) -> SfxPolicy:
     return SfxPolicy(style_id, rules_path)
+
+
+EDITORIAL_MIN_GAP_SEC = 4.5
+EDITORIAL_OPENING_GUARD_SEC = 0.25
+EDITORIAL_OPENING_DEFAULT_SHIFT_SEC = 0.30
+EDITORIAL_ENDING_GUARD_SEC = 0.80
+EDITORIAL_ENDING_ONSET_MARGIN_SEC = 0.85
+
+EDITORIAL_ROLE_GAIN_DB: Dict[str, float] = {
+    "primary_card": 0.0,
+    "brush_page": -3.5,
+    "air_transition": -5.0,
+}
+
+# 严禁在 editorial 模式下触发音效的来源/锚点类型
+_EDITORIAL_FORBIDDEN_KINDS = frozenset({
+    "persistent_top_bar",
+    "flower_exit",
+    "line",
+    "line_start",
+    "ab_cut",
+    "ordinary_cut",
+    "beat",
+    "bgm_beat",
+    "plain_bridge",
+    "clean_breath",
+})
+
+# 锚点优先级与角色映射（高优先级优先保留；同窗去重按优先级胜出）
+EDITORIAL_ANCHOR_SPECS: Dict[str, Tuple[int, str]] = {
+    "pip_card": (100, "primary_card"),
+    "pip_layout": (100, "primary_card"),
+    "brand_logo_card": (96, "primary_card"),
+    "special_card": (94, "primary_card"),
+    "center_burst_title": (92, "primary_card"),
+    "quote_citation_card": (88, "primary_card"),
+    "kinetic_stage_item": (84, "primary_card"),
+    "explainer_broll": (78, "brush_page"),
+    "explainer_broll_window": (78, "brush_page"),
+    "flower_text": (72, "brush_page"),
+    "stamp_tag": (70, "brush_page"),
+    "act_chapter_turn": (66, "air_transition"),
+    "end_card_cta": (62, "air_transition"),
+    "act_role_shift": (42, "air_transition"),
+}
+
+
+def _editorial_target_budget(duration_sec: float) -> Tuple[int, int]:
+    """根据片长计算 editorial 模式的理想条数区间 (min_cues, max_cues)。"""
+    dur = max(0.0, float(duration_sec))
+    if dur <= 1.2:
+        return (0, 0)
+    if dur < 35.0:
+        avail = max(0.0, dur - EDITORIAL_OPENING_GUARD_SEC - EDITORIAL_ENDING_ONSET_MARGIN_SEC)
+        fit_max = max(1, min(3, int(math.floor(avail / EDITORIAL_MIN_GAP_SEC)) + 1))
+        return (1, fit_max)
+    if dur <= 65.0:
+        return (3, 6)
+    extra = min(9, max(6, int(round(dur / 10.5))))
+    return (3, extra)
+
+
+def _first_sentence_anchor_sec(sentences: Sequence[Dict[str, Any]]) -> float:
+    """获取首句有效人声起音秒数（用于 t < 0.25s 开场卡片的轻柔顺延）。"""
+    for s in sentences or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            st = float(s.get("start_sec", -1.0))
+        except (TypeError, ValueError):
+            continue
+        if EDITORIAL_OPENING_GUARD_SEC <= st <= 1.20:
+            return round(st, 4)
+    return EDITORIAL_OPENING_DEFAULT_SHIFT_SEC
+
+
+def _classify_editorial_role(kind: str, explicit_role: Optional[str] = None) -> str:
+    if explicit_role in EDITORIAL_ROLE_GAIN_DB:
+        return str(explicit_role)
+    if kind in EDITORIAL_ANCHOR_SPECS:
+        return EDITORIAL_ANCHOR_SPECS[kind][1]
+    if any(k in kind for k in ("pip", "brand", "burst", "quote", "primary")):
+        return "primary_card"
+    if any(k in kind for k in ("end_card", "act", "transition", "air", "turn")):
+        return "air_transition"
+    return "brush_page"
+
+
+def select_editorial_sfx_cues(
+    candidates: Sequence[Dict[str, Any]],
+    context: Dict[str, Any],
+    *,
+    palette_id: Optional[str] = None,
+    min_gap_sec: float = EDITORIAL_MIN_GAP_SEC,
+    max_cues: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Editorial 克制配音选点算法：
+    - 仅接受真实结构/卡片/图解转场锚点（跳过 persistent_top_bar / flower_exit / line_starts / 普通 A/B 切换）；
+    - 避开 t < 0.25s（开场卡轻延到首句落点或 ~0.30s）；
+    - 严禁片尾最后 0.80s 发声；
+    - 全局最小间隔 >= 4.5s；35–65s 成片严格控制在 3–6 条且时空均衡覆盖；
+    - 绑定材质拟音家族（ink_organic / craft_blueprint / editorial_swiss / warm_sketch）与分级增益。
+    """
+    from editorial_audio_catalog import default_palette_for_style, foley_family_for_opus_style
+
+    dur = float(context.get("duration_sec") or 0.0)
+    style_id = str(context.get("style_id") or "")
+    eff_palette = str(palette_id or default_palette_for_style(style_id))
+    sentences = list(context.get("sentences") or [])
+    opening_shift_t = _first_sentence_anchor_sec(sentences)
+    gap_req = max(float(min_gap_sec), EDITORIAL_MIN_GAP_SEC)
+    tail_cutoff = max(0.0, dur - EDITORIAL_ENDING_ONSET_MARGIN_SEC)
+    min_target, auto_max = _editorial_target_budget(dur)
+    budget_cap = auto_max if max_cues is None else max(0, int(max_cues))
+
+    dropped: List[Dict[str, Any]] = []
+    rows: List[Dict[str, Any]] = []
+    cleaned: List[Dict[str, Any]] = []
+
+    def _drop(t_val: float, kind_s: str, because: str, detail: str) -> None:
+        dropped.append({
+            "time_sec": round(t_val, 4),
+            "reason": kind_s,
+            "anchor_time": round(t_val, 4),
+            "dropped_because": because,
+            "detail": detail,
+        })
+        rows.append({
+            "time_sec": round(t_val, 4),
+            "decision": "drop",
+            "trigger": kind_s,
+            "anchor_time": round(t_val, 4),
+            "offset_sec": 0.0,
+            "why": detail,
+        })
+
+    for raw in candidates or []:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            raw_t = float(raw.get("time_sec", -1.0))
+        except (TypeError, ValueError):
+            continue
+        kind = str(raw.get("kind") or raw.get("origin") or "").strip().lower()
+        event_type = str(raw.get("event_type") or "").strip().lower()
+        if (
+            kind in _EDITORIAL_FORBIDDEN_KINDS
+            or event_type in _EDITORIAL_FORBIDDEN_KINDS
+            or kind.endswith("_exit")
+            or kind == "ab_cut"
+        ):
+            _drop(raw_t, kind or event_type or "forbidden", "editorial_forbidden_anchor", f"editorial 模式过滤 {kind or event_type}")
+            continue
+
+        eff_t = raw_t
+        shifted_from: Optional[float] = None
+        if raw_t < EDITORIAL_OPENING_GUARD_SEC:
+            if bool(raw.get("allow_opening_shift", True)) and kind in {
+                "pip_card", "pip_layout", "brand_logo_card", "special_card",
+                "center_burst_title", "quote_citation_card", "kinetic_stage_item", "flower_text",
+            }:
+                eff_t = opening_shift_t
+                shifted_from = round(raw_t, 4)
+            else:
+                _drop(raw_t, kind, "opening_0.25s_guard", f"开场 t={raw_t:.2f}s < {EDITORIAL_OPENING_GUARD_SEC:.2f}s 防封面硬切抢音")
+                continue
+
+        if eff_t > tail_cutoff or eff_t >= max(0.0, dur - EDITORIAL_ENDING_GUARD_SEC):
+            _drop(eff_t, kind, "ending_0.80s_silence_guard", f"落入片尾最后 {EDITORIAL_ENDING_GUARD_SEC:.2f}s 禁声区")
+            continue
+        if eff_t < EDITORIAL_OPENING_GUARD_SEC:
+            _drop(eff_t, kind, "opening_0.25s_guard", f"落入开场 {EDITORIAL_OPENING_GUARD_SEC:.2f}s 禁声区")
+            continue
+
+        spec = EDITORIAL_ANCHOR_SPECS.get(kind)
+        priority = int(raw.get("priority") if raw.get("priority") is not None else (spec[0] if spec else 65))
+        sfx_role = _classify_editorial_role(kind, raw.get("sfx_role"))
+        gain_db = float(EDITORIAL_ROLE_GAIN_DB.get(sfx_role, -3.5))
+        opus_style = str(raw.get("opus_style") or "").strip() or None
+        fam_id = str(raw.get("foley_family") or foley_family_for_opus_style(opus_style, palette_id=eff_palette))
+
+        cleaned.append({
+            **raw,
+            "kind": kind or "editorial_card",
+            "time_sec": round(eff_t, 4),
+            "anchor_time": round(raw_t, 4),
+            "shifted_from_sec": shifted_from,
+            "priority": priority,
+            "sfx_role": sfx_role,
+            "gain_db": round(gain_db, 1),
+            "opus_style": opus_style,
+            "foley_family": fam_id,
+            "palette_id": eff_palette,
+        })
+
+    # 1.2s 近邻同位候选合并（保留更高优先级）
+    cleaned.sort(key=lambda c: (-int(c["priority"]), float(c["time_sec"])))
+    deduped: List[Dict[str, Any]] = []
+    for cand in cleaned:
+        t_c = float(cand["time_sec"])
+        conflict = next((d for d in deduped if abs(float(d["time_sec"]) - t_c) < 1.2), None)
+        if conflict is not None:
+            _drop(t_c, cand["kind"], "near_duplicate_anchor", f"与更高优锚点 {conflict['kind']}@{conflict['time_sec']:.2f}s 重合")
+            continue
+        deduped.append(cand)
+
+    picked: List[Dict[str, Any]] = []
+    picked_ids: set = set()
+
+    def _fits_gap(t_val: float) -> bool:
+        return all(abs(t_val - float(p["time_sec"])) >= gap_req - 1e-6 for p in picked)
+
+    if budget_cap > 0 and deduped:
+        # 第一轮：按前/中/后三段均衡各选 1 个最高优锚点，避免全挤在前 20 秒
+        span = max(1.0, tail_cutoff - EDITORIAL_OPENING_GUARD_SEC)
+        bins: List[List[Dict[str, Any]]] = [[], [], []]
+        for cand in deduped:
+            rel = (float(cand["time_sec"]) - EDITORIAL_OPENING_GUARD_SEC) / span
+            b_idx = 0 if rel < 1.0 / 3.0 else (1 if rel < 2.0 / 3.0 else 2)
+            bins[b_idx].append(cand)
+        for b_list in bins:
+            b_list.sort(key=lambda c: (-int(c["priority"]), float(c["time_sec"])))
+        # 从中段或最高分段先落点，确保各段均衡
+        bin_order = sorted(range(3), key=lambda idx: -max((int(c["priority"]) for c in bins[idx]), default=-1))
+        for b_idx in bin_order:
+            if len(picked) >= budget_cap:
+                break
+            for cand in bins[b_idx]:
+                if _fits_gap(float(cand["time_sec"])):
+                    picked.append(cand)
+                    picked_ids.add(id(cand))
+                    break
+
+        # 第二轮：按优先级补充剩余空档，直到上限
+        for cand in deduped:
+            if len(picked) >= budget_cap:
+                break
+            if id(cand) in picked_ids:
+                continue
+            if _fits_gap(float(cand["time_sec"])):
+                picked.append(cand)
+                picked_ids.add(id(cand))
+
+    for cand in deduped:
+        if id(cand) in picked_ids:
+            continue
+        t_c = float(cand["time_sec"])
+        if len(picked) >= budget_cap:
+            _drop(t_c, cand["kind"], "editorial_budget_cap", f"超出 editorial 克制预算上限 {budget_cap} 条")
+        else:
+            _drop(t_c, cand["kind"], f"min_gap_{gap_req:g}s", f"与邻近音效间距 < {gap_req:.1f}s")
+
+    picked.sort(key=lambda c: float(c["time_sec"]))
+    accepted: List[Dict[str, Any]] = []
+    for cand in picked:
+        t_c = float(cand["time_sec"])
+        sh_note = f"（开场从 {cand['shifted_from_sec']:.2f}s 顺延）" if cand.get("shifted_from_sec") is not None else ""
+        why = f"editorial {cand['foley_family']}/{cand['sfx_role']} ({cand['gain_db']:+.1f}dB){sh_note}"
+        item = {
+            **cand,
+            "reason": cand["kind"],
+            "origin": cand.get("origin") or cand["kind"],
+            "role": cand["sfx_role"],
+            "offset_sec": round(t_c - float(cand["anchor_time"]), 4),
+            "policy": f"editorial:{eff_palette}:{cand['foley_family']}:{cand['sfx_role']}",
+        }
+        accepted.append(item)
+        rows.append({
+            "time_sec": t_c,
+            "decision": "keep",
+            "trigger": cand["kind"],
+            "anchor_time": cand["anchor_time"],
+            "offset_sec": item["offset_sec"],
+            "why": why,
+        })
+
+    rows.sort(key=lambda r: float(r.get("time_sec") or 0.0))
+    return {
+        "style_id": style_id,
+        "sfx_mode": "editorial",
+        "audio_palette": eff_palette,
+        "rules_used": f"editorial:{eff_palette}",
+        "target_range": [min_target, budget_cap],
+        "n_candidates": len(list(candidates or [])),
+        "n_accepted": len(accepted),
+        "n_dropped": len(dropped),
+        "accepted": accepted,
+        "dropped": dropped,
+        "rows": rows,
+    }

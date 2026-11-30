@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 SCRIPTS_DIR = Path(__file__).resolve().parent
 from common import (
+    AUDIO_EXTS,
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
@@ -68,7 +69,9 @@ from compliance_guard import audit_script_compliance, build_asset_license_manife
 from export_hyperframes import export_hyperframes_draft
 from export_jianying import export_jianying_draft
 from generate_code_broll import (
+    OPUS_PRESET_IDS,
     generate_demo_media_pack,
+    normalize_opus_style,
     render_spec_scenes_batch,
     resolve_style_palette,
 )
@@ -117,6 +120,7 @@ from workflow_guard import (
     confirm_plan,
     exclude_shot_window,
     generate_action_strips,
+    generate_multimodal_audit_preview,
     is_plan_confirmed,
     record_milestone,
     record_stop_once,
@@ -124,6 +128,7 @@ from workflow_guard import (
     tidy_workspace,
     verify_lock,
     write_confirm_plan_doc,
+    write_multimodal_audit_checklist,
 )
 
 
@@ -676,6 +681,8 @@ def write_delivery_summary(
         *(["- 纯净外挂字幕与节奏自检：`out/05_subtitles.srt` · `out/05_subtitle_check.txt`"] if (pipeline_dir / "05_subtitles.srt").is_file() else []),
         "- 一页盲审取证包：`out/10_blind_review_pack.md`（30 秒快速验片用）",
         "- 开头与切点连拍图：`out/10_action_strips.jpg`",
+        "- 音画审片轻量版：`out/10_audit_preview.mp4`",
+        "- 多模态看片审片清单：`out/10_multimodal_audit.md`",
         "- 纯声音盲听版：`out/03_blind_audio.m4a`",
         "- 素材缩略总览图：`out/00_contact_sheet.jpg`",
         "- 项目进度看板：`out/00_进度看板.md`",
@@ -747,6 +754,7 @@ def _ensure_reedit_dependencies(
     account_profile: Optional[Dict[str, Any]] = None,
     preserve_locked_audio: bool = False,
     whitelist_path: Optional[Path] = None,
+    audio_palette: Optional[str] = None,
 ) -> None:
     """在 tidy 清理过临时文件后若需二次改画或重渲染，自动检查并无损重建缺失依赖。"""
     man_p = pipeline_dir / "01_manifest.json"
@@ -799,6 +807,7 @@ def _ensure_reedit_dependencies(
                 bgm_path=bgm_cand,
                 pause_sec=float(ae.get("pause_duration_sec", pause_sec)),
                 account_profile=account_profile,
+                audio_palette=audio_palette,
             )
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
 
@@ -984,6 +993,7 @@ def _render_code_scenes_from_spec(
     active_style_id: Optional[str] = None,
     code_html_p: Optional[Path] = None,
     code_backend: str = "auto",
+    visual_preset: Optional[str] = None,
 ) -> Path:
     """根据已落盘的 00_code_spec.json 与锁定音轨批量渲染 01_code_scenes（支持自定义 sections 保留与 tidy 后自愈重渲）。"""
     import re
@@ -997,6 +1007,7 @@ def _render_code_scenes_from_spec(
     tr = read_json(tr_p) if tr_p.is_file() else {}
 
     eff_style = active_style_id or str(spec.get("style_id") or default_style_id(track))
+    eff_visual_preset = normalize_opus_style(visual_preset or spec.get("visual_preset"))
     locked_dur = max(3.0, float(ae.get("total_duration_sec", ae.get("locked_duration_sec", (spec.get("format") or {}).get("target_duration_sec", 12.0)))))
     sentences = ae.get("sentences") or tr.get("segments") or tr.get("sentences") or []
     sections = spec.get("sections") or []
@@ -1107,7 +1118,8 @@ def _render_code_scenes_from_spec(
                         "on_screen_text": st_alt,
                         "items": items_alt,
                         "duration_sec": max(3.6, seg_len),
-                        "prefer_dark": True,
+                        "prefer_dark": not bool(eff_visual_preset),
+                        **({"visual_preset": eff_visual_preset} if eff_visual_preset else {}),
                     }, out_s))
                     odd_scene_titles.append(st_alt)
                 else:
@@ -1142,12 +1154,14 @@ def _render_code_scenes_from_spec(
                     "sentence_ids": grp_sids,
                 }
             if odd_batch_tasks:
+                batch_kw = {"visual_preset": eff_visual_preset} if eff_visual_preset else {}
                 render_spec_scenes_batch(
                     odd_batch_tasks,
                     style_id=eff_style,
                     track=track,
                     backend=code_backend,
-                    prefer_dark=True,
+                    prefer_dark=not bool(eff_visual_preset),
+                    **batch_kw,
                 )
         else:
             for si, sl in enumerate(planned_slices):
@@ -1355,16 +1369,20 @@ def _render_code_scenes_from_spec(
             str(u.get("register") or "") in ("warm_food", "craft_paper")
             for u in unit_srcs
         ) or str((spec.get("register") or "")) in ("warm_food", "craft_paper")
-        code_prefer_dark = not explicit_light_reg
-        pal_base = resolve_style_palette(eff_style, track=track, prefer_dark=code_prefer_dark)
+        code_prefer_dark = False if eff_visual_preset else (not explicit_light_reg)
+        pal_base = resolve_style_palette(
+            eff_style, track=track, prefer_dark=code_prefer_dark, visual_preset=eff_visual_preset
+        )
         batch_tasks: List[Tuple[Dict[str, Any], Path]] = []
         for si, u in enumerate(unit_srcs):
             fn = f"code_scene_{si+1:02d}.mp4"
             out_mp4 = scenes_dir / fn
             scene_cfg = dict(u)
+            if eff_visual_preset and not scene_cfg.get("visual_preset"):
+                scene_cfg["visual_preset"] = eff_visual_preset
             if code_prefer_dark and not scene_cfg.get("register"):
                 scene_cfg["prefer_dark"] = True
-            if u.get("bg_shift") and not scene_cfg.get("bg_hex"):
+            if (not eff_visual_preset) and u.get("bg_shift") and not scene_cfg.get("bg_hex"):
                 if pal_base.get("is_light"):
                     scene_cfg["bg_hex"] = str(pal_base.get("grid_hex") or "#ECE6DC")
                 else:
@@ -1397,12 +1415,14 @@ def _render_code_scenes_from_spec(
                 "sentence_ids": list(u.get("sentence_ids") or []),
             }
 
+        batch_kw = {"visual_preset": eff_visual_preset} if eff_visual_preset else {}
         render_spec_scenes_batch(
             batch_tasks,
             style_id=eff_style,
             track=track,
             backend=code_backend,
             prefer_dark=code_prefer_dark,
+            **batch_kw,
         )
 
     write_json(scenes_dir / "scene_meta.json", scene_meta)
@@ -1465,9 +1485,12 @@ def _run_code_video_branch(
     store_anchor: Optional[str],
     dialect: str = "mandarin",
     whisper_model: Optional[str] = None,
+    visual_preset: Optional[str] = None,
+    audio_palette: Optional[str] = None,
 ) -> Path:
     """入口 3 纯代码制片工作流：00_code_spec 规约 -> 音轨先锁 -> 比例对齐与校验 -> 单浏览器批量渲染分场。"""
     eff_style = active_style_id or default_style_id(track)
+    eff_visual_preset = normalize_opus_style(visual_preset) or (str(visual_preset).strip() if visual_preset else None)
 
     seed_items: List[Dict[str, Any]] = []
     if script_p and script_p.exists():
@@ -1480,9 +1503,13 @@ def _run_code_video_branch(
     user_extra_fields: Dict[str, Any] = {}
     if code_spec_p and code_spec_p.exists():
         spec = read_json(code_spec_p)
+        if not eff_visual_preset and spec.get("visual_preset"):
+            eff_visual_preset = normalize_opus_style(spec.get("visual_preset")) or str(spec.get("visual_preset")).strip()
+        if eff_visual_preset:
+            spec["visual_preset"] = eff_visual_preset
         user_custom_sections = bool(spec.get("sections"))
         known_spec_keys = {
-            "version", "title", "one_idea", "format", "style_id", "track", "palette",
+            "version", "title", "one_idea", "format", "style_id", "visual_preset", "track", "palette",
             "sections", "exact_copy", "facts", "assets", "risks", "must_haves",
         }
         user_extra_fields = {k: v for k, v in spec.items() if k not in known_spec_keys}
@@ -1506,6 +1533,7 @@ def _run_code_video_branch(
                 asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
                 risks=spec.get("risks"),
                 must_haves=spec.get("must_haves"),
+                visual_preset=eff_visual_preset,
             )
     else:
         t_seed = extract_scene_clause(store_anchor or (seed_items[0].get("show") or seed_items[0].get("text") if seed_items else "重点拆解"), max_chars=12) or "重点拆解"
@@ -1525,6 +1553,7 @@ def _run_code_video_branch(
             style_id=eff_style,
             track=track,
             exact_copy=copy_seed,
+            visual_preset=eff_visual_preset,
         )
         spec = read_json(spec_out)
 
@@ -1546,6 +1575,7 @@ def _run_code_video_branch(
         bgm_path=bgm_p,
         pause_sec=pause_sec,
         account_profile=account_profile,
+        audio_palette=audio_palette,
     )
     record_milestone(pipeline_dir, "stop2_blind_audio", "Code2Video 音轨节拍与边界锁定完成")
 
@@ -1568,6 +1598,7 @@ def _run_code_video_branch(
             track=str(spec.get("track") or track),
             facts=spec.get("facts"),
             asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
+            visual_preset=eff_visual_preset,
         )
         spec = read_json(spec_out)
     else:
@@ -1606,6 +1637,7 @@ def _run_code_video_branch(
             asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
             risks=spec.get("risks"),
             must_haves=spec.get("must_haves"),
+            visual_preset=eff_visual_preset,
         )
         spec = read_json(spec_out)
     if user_extra_fields or user_custom_sections or (code_html_p and code_html_p.exists()):
@@ -1626,6 +1658,7 @@ def _run_code_video_branch(
         active_style_id=eff_style,
         code_html_p=code_html_p,
         code_backend=code_backend,
+        visual_preset=eff_visual_preset,
     )
 
 
@@ -1970,6 +2003,8 @@ def _render_and_verify_only(
     if hook_variants > 1:
         _generate_hook_variants(pipeline_dir, hook_variants)
     generate_action_strips(final_mp4, pipeline_dir / "04_edl.json", pipeline_dir / "10_action_strips.jpg")
+    _audit_preview = generate_multimodal_audit_preview(final_mp4, pipeline_dir / "10_audit_preview.mp4")
+    write_multimodal_audit_checklist(pipeline_dir, _audit_preview)
 
     code_spec_p = pipeline_dir / "00_code_spec.json"
     code_ev: Optional[Dict[str, Any]] = None
@@ -1984,6 +2019,8 @@ def _render_and_verify_only(
                 code_redraw_cb(code_ev)
                 final_mp4 = render_mp4(pipeline_dir, preview=False)
                 generate_action_strips(final_mp4, pipeline_dir / "04_edl.json", pipeline_dir / "10_action_strips.jpg")
+                _audit_preview = generate_multimodal_audit_preview(final_mp4, pipeline_dir / "10_audit_preview.mp4")
+                write_multimodal_audit_checklist(pipeline_dir, _audit_preview)
                 code_spec_doc = read_json(code_spec_p)
                 code_ev = verify_code_video_evidence(pipeline_dir, code_spec_doc, final_mp4)
                 code_ev["redraw_attempted"] = True
@@ -2098,6 +2135,12 @@ def run_visual_to_delivery(
     include_jianying_native: bool = False,
     non_interactive: bool = False,
     code_redraw_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cover_photo: Optional[Path] = None,
+    cover_group_photo: Optional[Path] = None,
+    hero_photo: Optional[Path] = None,
+    sfx_mode: str = "legacy",
+    audio_palette: Optional[str] = None,
+    mix_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
     # 口播干净度：锁定人声再转写一遍，看还有多少秒对不上成稿（别人的话/废话）。
@@ -2181,6 +2224,7 @@ def run_visual_to_delivery(
         step6_kwargs: Dict[str, Any] = dict(
             style_id=style_id, no_flower_text=no_flower_text,
             keep_manual_texts=keep_existing_edl and keep_edl, no_v6_director=no_v6_director,
+            sfx_mode=sfx_mode, audio_palette=audio_palette,
         )
         if use_kinetic_stage:
             step6_kwargs["enable_v6_director"] = True
@@ -2192,6 +2236,7 @@ def run_visual_to_delivery(
             pipeline_dir,
             licenses_path=licenses_path,
             out_dir=(ws or {}).get("out_dir"),
+            mix_profile=mix_profile,
         )
         run_step9(
             pipeline_dir,
@@ -2199,6 +2244,9 @@ def run_visual_to_delivery(
             style_id=style_id,
             code_cover_4k=(pipeline_dir / "00_code_spec.json").is_file(),
             agent=agent,
+            cover_photo=cover_photo,
+            cover_group_photo=cover_group_photo,
+            hero_photo=hero_photo,
         )
 
     _rebuild_visuals(keep_edl)
@@ -2624,6 +2672,8 @@ def _sync_anim_out_deliverables(pipeline_dir: Path, out_dir: Path, cov_4k: Dict[
     for fname in (
         "output_final.mp4",
         "10_action_strips.jpg",
+        "10_audit_preview.mp4",
+        "10_multimodal_audit.md",
         "review_player.html",
         "10_qa_report.md",
         "11_delivery_summary.md",
@@ -3002,15 +3052,23 @@ def main() -> None:
     g_entry.add_argument("--project-dir", help="可选：自定义加工项目目录（未传时自动落在 --workspace-root 下隔离目录）")
     g_entry.add_argument("--workspace-root", help="专属加工工作区根目录")
     g_entry.add_argument("--account-name", default="", help="入口 1：建议或已有账号名称")
-    g_entry.add_argument("--industry", default="general", help="入口 1：行业标识（general / catering / auto_repair 等）")
+    g_entry.add_argument(
+        "--industry",
+        default="general",
+        help="入口 1：行业标识（general / catering / coffee_bakery / home_furnishing / auto_repair / beauty_salon / retail_apparel / fitness_sports / pet_service / medical_clinic / education_art / local_lifestyle）",
+    )
     g_entry.add_argument("--stage", type=int, choices=[1, 2, 3], default=1, help="入口 1：账号成长阶段（1冷启动/2稳态成长/3成熟复购）")
     g_entry.add_argument("--offer", default="", help="入口 1：主打产品或服务（客户要买什么）")
     g_entry.add_argument("--topic", default="", help="入口 1：首轮聚焦话题")
 
     g_audio = parser.add_argument_group("2. 口播文案与音频锁轨")
     g_audio.add_argument("--script-json", help="口播或配音台词 JSON 文件")
+    g_audio.add_argument("--voiceover", help="可选：独立纯音频主配音文件路径（.mp3/.m4a/.wav 等，不传时也会自动扫描素材目录内的配音音频）")
     g_audio.add_argument("--force-tts", action="store_true", help="强制使用文案生成 TTS 配音")
     g_audio.add_argument("--bgm", help="自定义 BGM 文件路径")
+    g_audio.add_argument("--audio-palette", help="指定 editorial 声学套系 palette_id（未传 --bgm 时使用 audio_editorial/bgm/<palette_id>）")
+    g_audio.add_argument("--sfx-mode", choices=["legacy", "editorial"], default="legacy", help="音效模式：legacy（默认）| editorial（克制物理拟音）")
+    g_audio.add_argument("--mix-profile", choices=["auto", "legacy", "editorial"], default="auto", help="混音曲线：auto（默认随 sfx_mode）| legacy | editorial")
     g_audio.add_argument("--pause-sec", type=float, help="基准句间停顿，显式值覆盖账号配置 (0.14-0.32s)")
     g_audio.add_argument("--patch-json", help="patch-lines 模式：增量改句 JSON 路径（仅替换指定 sentence_id，不动其余原声）")
     g_audio.add_argument("--dialect", choices=["mandarin", "cantonese", "dialect"], default="mandarin", help="口播语种，用于转写与盲听复核")
@@ -3072,6 +3130,18 @@ def main() -> None:
         "--no-vision-package", action="store_true",
         help="不自动准备「抽密帧 + 大模型判定拼版图」（跳过会让配镜没有画面依据）",
     )
+    g_visual.add_argument(
+        "--cover-photo",
+        help="可选：指定本条视频封面主角照（PNG/JPG/HEIC），优先于视频盲截帧",
+    )
+    g_visual.add_argument(
+        "--cover-group-photo",
+        help="可选：指定本条活动/现场合照（PNG/JPG/HEIC），与主角照拼双焦点封面或作图2参考",
+    )
+    g_visual.add_argument(
+        "--hero-photo",
+        help="可选：指定并保存为当前账号常驻主角形象照，跨条次自动生效",
+    )
 
     g_adv = parser.add_argument_group("4. 高级门禁、入口3动画与调试开关")
     g_adv.add_argument(
@@ -3113,6 +3183,12 @@ def main() -> None:
         default="auto",
         help="入口 3 / 代码补镜渲染后端",
     )
+    g_adv.add_argument(
+        "--visual-preset",
+        choices=list(OPUS_PRESET_IDS),
+        default=None,
+        help="入口 3 (code-video)：7 大美学视觉预设",
+    )
     args = parser.parse_args()
     non_interactive = bool(args.non_interactive or os.environ.get("SVS_NON_INTERACTIVE") == "1")
     if args.mode is None:
@@ -3140,6 +3216,33 @@ def main() -> None:
     raw_dir = ws["raw_dir"]
     pipeline_dir = ws["pipeline_dir"]
     pipeline_dir.mkdir(parents=True, exist_ok=True)
+
+    cover_photo_p = Path(args.cover_photo).expanduser().resolve() if args.cover_photo else None
+    cover_group_photo_p = Path(args.cover_group_photo).expanduser().resolve() if args.cover_group_photo else None
+    hero_photo_p = Path(args.hero_photo).expanduser().resolve() if args.hero_photo else None
+    for opt_lbl, opt_p in (
+        ("--cover-photo", cover_photo_p),
+        ("--cover-group-photo", cover_group_photo_p),
+        ("--hero-photo", hero_photo_p),
+    ):
+        if opt_p is not None and not opt_p.is_file():
+            raise FileNotFoundError(f"指定的 {opt_lbl} 文件不存在：{opt_p}")
+    if hero_photo_p is not None and ws.get("account_dir"):
+        acc_cov_cfg = Path(ws["account_dir"]) / "account_cover_config.json"
+        write_json(acc_cov_cfg, {"hero_photo": str(hero_photo_p)})
+    if any(x is not None for x in (cover_photo_p, cover_group_photo_p, hero_photo_p)):
+        proj_cov_cfg_p = pipeline_dir / "00_cover_config.json"
+        existing_cov = read_json(proj_cov_cfg_p) if proj_cov_cfg_p.is_file() else {}
+        new_cov = dict(existing_cov) if isinstance(existing_cov, dict) else {}
+        if cover_photo_p is not None:
+            new_cov["cover_photo"] = str(cover_photo_p)
+            if cover_group_photo_p is None:
+                new_cov.pop("cover_group_photo", None)
+        if cover_group_photo_p is not None:
+            new_cov["cover_group_photo"] = str(cover_group_photo_p)
+        if hero_photo_p is not None:
+            new_cov["hero_photo"] = str(hero_photo_p)
+        write_json(proj_cov_cfg_p, new_cov)
     previous_qa = pipeline_dir / "10_qa_report.json"
     previous_delivery = read_json(previous_qa) if previous_qa.is_file() else {}
     if args.exports is None:
@@ -3245,7 +3348,7 @@ def main() -> None:
                 applied_obj["lut_file"] = lut_name
                 applied_obj["j_cut_frames"] = j_cut_frames
                 write_json(applied_p, applied_obj)
-        if bgm_p is None:
+        if bgm_p is None and not getattr(args, "audio_palette", None):
             try:
                 from vibe_sound import get_style_sound_profile
                 v_prof = get_style_sound_profile(active_style_id)
@@ -3271,17 +3374,22 @@ def main() -> None:
     script_p = Path(args.script_json) if args.script_json else None
     if script_p and script_p.exists():
         _run_script_prelint(script_p, pipeline_dir, raw_intel=raw_intel_obj)
+    voiceover_p = Path(args.voiceover) if getattr(args, "voiceover", None) else None
+    if voiceover_p is not None and not voiceover_p.is_file():
+        raise FileNotFoundError(f"指定的独立配音文件不存在：{voiceover_p}")
     bench_p = Path(args.benchmark) if args.benchmark else None
 
     def _ensure_effective_raw_dir() -> Path:
         has_media = raw_dir.is_dir() and any(
-            p.is_file() and p.suffix.lower() in MEDIA_EXTS and not any(part.startswith(".") for part in p.relative_to(raw_dir).parts)
+            p.is_file()
+            and (p.suffix.lower() in MEDIA_EXTS or p.suffix.lower() in AUDIO_EXTS)
+            and not any(part.startswith(".") for part in p.relative_to(raw_dir).parts)
             for p in raw_dir.rglob("*")
         )
         if has_media:
             return raw_dir
         if args.raw_dir:
-            raise FileNotFoundError(f"指定的原素材目录没有可用视频：{raw_dir}")
+            raise FileNotFoundError(f"指定的原素材目录没有可用视频或配音素材：{raw_dir}")
         demo_dir = project_dir / "_demo_raw_media"
         if not (demo_dir.is_dir() and any(p.is_file() and p.suffix.lower() in MEDIA_EXTS for p in demo_dir.rglob("*"))):
             print("[pipeline] 未检测到原始素材，正在专属工作区内生成演示素材包（零写入原目录）...")
@@ -3298,6 +3406,7 @@ def main() -> None:
             contact_sheet_path=contact_jpg,
             visual_index_path=visual_index_path,
             shared_cache_dir=ws.get("shared_cache_dir"),
+            voiceover_path=voiceover_p,
         )
         write_json(pipeline_dir / "00_inventory.json", inv)
         write_json(pipeline_dir / "00_shot_log.json", build_shot_log_dict(inv))
@@ -3489,6 +3598,8 @@ def main() -> None:
             storyboard_md=anim_dir / "work" / "storyboard.md",
         )
         _build_anim_action_strips(out_mp4, pipeline_dir / "10_action_strips.jpg")
+        _anim_audit_preview = generate_multimodal_audit_preview(out_mp4, pipeline_dir / "10_audit_preview.mp4")
+        write_multimodal_audit_checklist(pipeline_dir, _anim_audit_preview)
         write_review_player_html(pipeline_dir)
         ann_p = _resolve_annotations_path(getattr(args, "annotations", None), pipeline_dir, ws.get("out_dir"))
         if ann_p and ann_p.is_file():
@@ -3602,6 +3713,8 @@ def main() -> None:
             store_anchor=args.store_anchor,
             dialect=args.dialect,
             whisper_model=args.whisper_model,
+            visual_preset=getattr(args, "visual_preset", None),
+            audio_palette=getattr(args, "audio_palette", None),
         )
         run_step1([scenes_dir], pipeline_dir)
         eff_director_plan = _maybe_prepare_pro_director_plan(
@@ -3636,6 +3749,7 @@ def main() -> None:
                 active_style_id=active_style_id,
                 code_html_p=Path(args.code_html) if args.code_html else None,
                 code_backend=args.code_backend,
+                visual_preset=getattr(args, "visual_preset", None),
             )
             run_step1([new_scenes_dir], pipeline_dir)
             run_step4(
@@ -3650,9 +3764,16 @@ def main() -> None:
                 allow_broll_mismatch=args.allow_broll_mismatch,
             )
             run_step5(pipeline_dir, track=args.track, template_id=subtitle_template)
-            run_step6(pipeline_dir, style_id=active_style_id, no_flower_text=args.no_flower_text, no_v6_director=args.no_v6_director)
+            run_step6(
+                pipeline_dir,
+                style_id=active_style_id,
+                no_flower_text=args.no_flower_text,
+                no_v6_director=args.no_v6_director,
+                sfx_mode=args.sfx_mode,
+                audio_palette=args.audio_palette,
+            )
             run_step7(pipeline_dir, track=args.track, lut_name=lut_name, style_id=active_style_id)
-            run_step8(pipeline_dir, licenses_path=licenses_path, out_dir=(ws or {}).get("out_dir"))
+            run_step8(pipeline_dir, licenses_path=licenses_path, out_dir=(ws or {}).get("out_dir"), mix_profile=args.mix_profile)
             run_step9(pipeline_dir, track=args.track, style_id=active_style_id, code_cover_4k=True, agent=args.agent)
 
         res = run_visual_to_delivery(
@@ -3693,6 +3814,9 @@ def main() -> None:
             include_jianying_native=True,
             non_interactive=non_interactive,
             code_redraw_cb=_code_redraw_on_evidence_fail,
+            sfx_mode=args.sfx_mode,
+            audio_palette=args.audio_palette,
+            mix_profile=args.mix_profile,
         )
     elif args.mode == "plan-only":
         if args.entry == "new" and not args.raw_dir:
@@ -3730,7 +3854,7 @@ def main() -> None:
         # 配置：没画面判定时自己把「抽密帧 + 判定拼版图」准备好（不调模型，纯备料）。
         if not args.no_vision_package:
             _ensure_vision_package(eff_raw, pipeline_dir)
-        run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"))
+        run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"), voiceover_path=voiceover_p)
         run_step2(
             pipeline_dir,
             track=args.track,
@@ -3775,7 +3899,7 @@ def main() -> None:
         raw_patches = read_json(Path(args.patch_json))
         patches_list = raw_patches if isinstance(raw_patches, list) else list(raw_patches.get("patches") or [])
         patch_locked_audio_sentences(pipeline_dir, patches_list, track=args.track)
-        _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path)
+        _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path, audio_palette=args.audio_palette)
         eff_director_plan = _maybe_prepare_pro_director_plan(
             pipeline_dir,
             style_id=active_style_id,
@@ -3820,6 +3944,12 @@ def main() -> None:
             whitelist_path=whitelist_path,
             include_jianying_native=True,
             non_interactive=non_interactive,
+            cover_photo=cover_photo_p,
+            cover_group_photo=cover_group_photo_p,
+            hero_photo=hero_photo_p,
+            sfx_mode=args.sfx_mode,
+            audio_palette=args.audio_palette,
+            mix_profile=args.mix_profile,
         )
     else:
         if args.mode in ("full", "lock-preview"):
@@ -3827,7 +3957,7 @@ def main() -> None:
             _run_inventory_if_needed(eff_raw)
             if not args.no_vision_package:
                 _ensure_vision_package(eff_raw, pipeline_dir)
-            run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"))
+            run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"), voiceover_path=voiceover_p)
             run_step2(
                 pipeline_dir,
                 track=args.track,
@@ -3873,6 +4003,7 @@ def main() -> None:
                 bgm_path=bgm_p,
                 pause_sec=args.pause_sec,
                 account_profile=account_profile,
+                audio_palette=args.audio_palette,
             )
             record_milestone(pipeline_dir, "stop2_blind_audio", "Step 3 盲听锁定音轨完成")
         elif args.mode == "relock-voice":
@@ -3880,9 +4011,9 @@ def main() -> None:
             eff_raw = _ensure_effective_raw_dir()
             if not (pipeline_dir / "01_manifest.json").exists():
                 _run_inventory_if_needed(eff_raw)
-                run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"))
+                run_step1([eff_raw], pipeline_dir, shared_cache_dir=ws.get("shared_cache_dir"), voiceover_path=voiceover_p)
             else:
-                _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, whitelist_path=whitelist_path)
+                _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, whitelist_path=whitelist_path, audio_palette=args.audio_palette)
             run_step2(
                 pipeline_dir,
                 track=args.track,
@@ -3903,12 +4034,13 @@ def main() -> None:
                 bgm_path=bgm_p,
                 pause_sec=args.pause_sec,
                 account_profile=account_profile,
+                audio_palette=args.audio_palette,
             )
             record_milestone(pipeline_dir, "stop2_blind_audio", "relock-voice 音轨重新锁定完成")
         elif args.mode == "reedit-visuals":
             if not (pipeline_dir / "03_audio_events.json").exists():
                 raise FileNotFoundError("reedit-visuals 模式要求 03_audio_events.json 已锁定存在。")
-            _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path)
+            _ensure_reedit_dependencies(pipeline_dir, track=args.track, bgm_p=bgm_p, pause_sec=args.pause_sec, account_profile=account_profile, preserve_locked_audio=True, whitelist_path=whitelist_path, audio_palette=args.audio_palette)
             print("[pipeline] 只改画面模式：Step 1–3 已锁定音轨保持原封不动，仅按音轨事件重排画面。")
 
         eff_director_plan = _maybe_prepare_pro_director_plan(
@@ -3960,6 +4092,12 @@ def main() -> None:
             whitelist_path=whitelist_path,
             include_jianying_native=True,
             non_interactive=non_interactive,
+            cover_photo=cover_photo_p,
+            cover_group_photo=cover_group_photo_p,
+            hero_photo=hero_photo_p,
+            sfx_mode=args.sfx_mode,
+            audio_palette=args.audio_palette,
+            mix_profile=args.mix_profile,
         )
 
     if res.get("paused_for_director"):

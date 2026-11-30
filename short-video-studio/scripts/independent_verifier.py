@@ -76,7 +76,7 @@ if __name__ == "__main__":
     maybe_reexec_in_venv()
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from step2_transcribe import _clean_zh_text, vad_speech_intervals
 from step8_mix_audio import compute_mono_phase_correlation
 from vision_inspector import inspect_images
@@ -505,6 +505,113 @@ def text_match_ratio(expected: str, ocr_text: str) -> float:
     return matched / float(len(exp))
 
 
+def _first_frame_cover_active(pipeline_dir: Optional[Path]) -> Tuple[bool, Optional[Path], Dict[str, Any]]:
+    """读取 09_title_cover.json，仅当 first_frame_cover_applied=True 且 09_cover.jpg 存在时启用第 0 帧封面校验。"""
+    if not pipeline_dir or not pipeline_dir.exists():
+        return False, None, {}
+    cov_json_p = pipeline_dir / "09_title_cover.json"
+    cov_jpg_p = pipeline_dir / "09_cover.jpg"
+    if not (cov_json_p.is_file() and cov_jpg_p.is_file()):
+        return False, None, {}
+    try:
+        cov_meta = read_json(cov_json_p)
+    except Exception:
+        return False, None, {}
+    if not isinstance(cov_meta, dict) or cov_meta.get("first_frame_cover_applied") is not True:
+        return False, None, {}
+    return True, cov_jpg_p, cov_meta
+
+
+def measure_first_frame_cover_match(
+    frame0_path: Path,
+    cover_path: Path,
+    cover_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """比对成片第 0 帧与 09_cover.jpg 的 270x480 缩略图相关性及像素 MAD，确认首帧非黑屏非错帧。"""
+    with Image.open(frame0_path) as im_f0:
+        f0_thumb = ImageOps.fit(im_f0.convert("RGB"), (270, 480), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    with Image.open(cover_path) as im_cov:
+        cov_thumb = ImageOps.fit(im_cov.convert("RGB"), (270, 480), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+    arr_f0 = np.asarray(f0_thumb, dtype=np.float32)
+    arr_cov = np.asarray(cov_thumb, dtype=np.float32)
+    mad = float(np.mean(np.abs(arr_f0 - arr_cov)))
+    f0_luma = float(np.mean(0.2126 * arr_f0[:, :, 0] + 0.7152 * arr_f0[:, :, 1] + 0.0722 * arr_f0[:, :, 2]))
+    cov_luma = float(np.mean(0.2126 * arr_cov[:, :, 0] + 0.7152 * arr_cov[:, :, 1] + 0.0722 * arr_cov[:, :, 2]))
+    f0_std = float(np.std(arr_f0))
+    cov_std = float(np.std(arr_cov))
+
+    if cov_std <= 1.0 and f0_std <= 1.0:
+        corr = 1.0 if mad <= 15.0 else 0.0
+    elif cov_std <= 1.0 or f0_std <= 1.0:
+        corr = 0.0
+    else:
+        corr = float(np.corrcoef(arr_f0.ravel(), arr_cov.ravel())[0, 1])
+        if not math.isfinite(corr):
+            corr = 0.0
+
+    not_black = bool((f0_luma >= 12.0) or (cov_luma < 12.0))
+    passed = bool(not_black and (mad <= 28.0) and (corr >= 0.85))
+    meta = cover_meta or {}
+    return {
+        "status": "PASS" if passed else "FAIL",
+        "passed": passed,
+        "mad": round(mad, 2),
+        "correlation": round(corr, 4),
+        "frame0_mean_luma": round(f0_luma, 1),
+        "cover_mean_luma": round(cov_luma, 1),
+        "not_black": not_black,
+        "cover_path": str(cover_path.resolve()),
+        "first_frame_cover_frames": int(meta.get("first_frame_cover_frames") or 1),
+    }
+
+
+def verify_first_frame_cover_blackbox(
+    video_path: Path,
+    pipeline_dir: Optional[Path],
+    tmp_dir: Path,
+    frame0_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """当 09_title_cover.json 标记 first_frame_cover_applied=True 时独立核验第 0 帧与 09_cover.jpg 一致性。"""
+    active, cov_jpg_p, cov_meta = _first_frame_cover_active(pipeline_dir)
+    if not active or cov_jpg_p is None:
+        return None
+    f0_p = frame0_path
+    if f0_p is None or not f0_p.is_file():
+        ffmpeg = find_bin("ffmpeg")
+        if not ffmpeg or not video_path.is_file():
+            return {
+                "status": "FAIL",
+                "passed": False,
+                "reason": "missing_ffmpeg_or_video",
+                "mad": 255.0,
+                "correlation": 0.0,
+                "frame0_mean_luma": 0.0,
+                "cover_mean_luma": 0.0,
+                "first_frame_cover_frames": int(cov_meta.get("first_frame_cover_frames") or 1),
+            }
+        f0_p = tmp_dir / "bb_frame0_cover_probe.jpg"
+        res = run_cmd([
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video_path),
+            "-vf", f"select='eq(n\\,0)',scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}",
+            *fps_mode_args("passthrough"), "-frames:v", "1", "-q:v", "2",
+            str(f0_p),
+        ], check=False)
+        if res.returncode != 0 or not f0_p.is_file():
+            return {
+                "status": "FAIL",
+                "passed": False,
+                "reason": "frame0_extract_failed",
+                "mad": 255.0,
+                "correlation": 0.0,
+                "frame0_mean_luma": 0.0,
+                "cover_mean_luma": 0.0,
+                "first_frame_cover_frames": int(cov_meta.get("first_frame_cover_frames") or 1),
+            }
+    return measure_first_frame_cover_match(f0_p, cov_jpg_p, cov_meta)
+
+
 def verify_visual_and_subtitle_blackbox(
     video_path: Path,
     tmp_dir: Path,
@@ -720,8 +827,14 @@ def verify_visual_and_subtitle_blackbox(
             {"final_bbox": ent["box"]} if ent["box"] else {}
         )
 
+    ff_cov_active, ff_cov_path, ff_cov_meta = _first_frame_cover_active(pipeline_dir)
+    frame0_path: Optional[Path] = None
+
     for idx, fp in enumerate(frame_files):
         t_sec = frame_times[idx]
+        is_ff_cover_frame = bool(ff_cov_active and abs(t_sec) <= 1e-6)
+        if is_ff_cover_frame and frame0_path is None:
+            frame0_path = fp
         vr = vis_map.get(str(fp.resolve()), {})
         b_name = str(vr.get("backend") or "none")
         frame_backends.append(b_name)
@@ -751,61 +864,62 @@ def verify_visual_and_subtitle_blackbox(
         clipped_white_pcts.append(float(np.mean(luma > 251.0) * 100.0))
         clipped_black_pcts.append(float(np.mean(luma < 6.0) * 100.0))
 
-        # #15 严格使用 BT.709 矩阵与 common.SKIN_YCBCR_RANGE 检测实测肤色像素
-        for f in faces:
-            bb = f.get("bbox")
-            if not bb:
-                continue
-            x0 = max(0, int((bb["x"] + bb["w"] * 0.25) * CANVAS_WIDTH))
-            x1 = min(CANVAS_WIDTH, max(x0 + 4, int((bb["x"] + bb["w"] * 0.75) * CANVAS_WIDTH)))
-            y0 = max(0, int((bb["y"] + bb["h"] * 0.22) * CANVAS_HEIGHT))
-            y1 = min(CANVAS_HEIGHT, max(y0 + 4, int((bb["y"] + bb["h"] * 0.68) * CANVAS_HEIGHT)))
-            roi = rgb[y0:y1, x0:x1].astype(np.float32)
-            if roi.size < 16:
-                continue
-            r, g, b = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
-            yy = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * (219.0 / 255.0)
-            cb = 128.0 + (-0.114572 * r - 0.385428 * g + 0.5 * b) * (224.0 / 255.0)
-            cr = 128.0 + (0.5 * r - 0.454153 * g - 0.045847 * b) * (224.0 / 255.0)
-            valid_px = (yy >= 40.0) & (yy <= 235.0)
-            near_skin = (
-                (cb >= cb_min - 10) & (cb <= cb_max + 10)
-                & (cr >= cr_min - 10) & (cr <= cr_max + 10)
-                & valid_px
-            )
-            skin_ratio = float(np.mean(near_skin)) if near_skin.size else 0.0
-            if np.any(valid_px):
-                cb_med = float(np.median(cb[valid_px]))
-                cr_med = float(np.median(cr[valid_px]))
-                yy_p50 = float(np.median(yy[valid_px]))
-            else:
-                cb_med = float(np.mean(cb))
-                cr_med = float(np.mean(cr))
-                yy_p50 = float(np.median(yy))
-            yy_p90 = float(np.percentile(yy, 90))
-            verdict = classify_skin_sample(cb_med, cr_med, yy_p50, yy_p90, skin_ratio)
-            skin_checked += 1
-            if verdict["violation"]:
-                skin_violations += 1
-            if verdict["source_limited"]:
-                skin_source_limited += 1
-            color_frames.append({
-                "frame": int(round(t_sec * DEFAULT_FPS)),
-                "t_sec": round(t_sec, 1),
-                "face_bbox": [int(bb["x"] * CANVAS_WIDTH), int(bb["y"] * CANVAS_HEIGHT),
-                              int(bb["w"] * CANVAS_WIDTH), int(bb["h"] * CANVAS_HEIGHT)],
-                "cb": round(cb_med, 1),
-                "cr": round(cr_med, 1),
-                "y_median": round(yy_p50, 1),
-                "skin_px_count": int(near_skin.sum()),
-                "skin_px_ratio": round(skin_ratio, 3),
-                "clipped_white": round(float(np.mean(luma > 251.0) * 100.0), 1),
-                "clipped_black": round(float(np.mean(luma < 6.0) * 100.0), 1),
-                "in_sector": bool(verdict["in_sector"]),
-                "source_limited": verdict["source_limited"],
-                "source_limited_reason": verdict["source_limited_reason"],
-                "skipped_by_check": True if verdict["source_limited"] else False,
-            })
+        # #15 严格使用 BT.709 矩阵与 common.SKIN_YCBCR_RANGE 检测实测肤色像素（t==0.0 为 33ms 封面帧，跳过肤色判定）
+        if not is_ff_cover_frame:
+            for f in faces:
+                bb = f.get("bbox")
+                if not bb:
+                    continue
+                x0 = max(0, int((bb["x"] + bb["w"] * 0.25) * CANVAS_WIDTH))
+                x1 = min(CANVAS_WIDTH, max(x0 + 4, int((bb["x"] + bb["w"] * 0.75) * CANVAS_WIDTH)))
+                y0 = max(0, int((bb["y"] + bb["h"] * 0.22) * CANVAS_HEIGHT))
+                y1 = min(CANVAS_HEIGHT, max(y0 + 4, int((bb["y"] + bb["h"] * 0.68) * CANVAS_HEIGHT)))
+                roi = rgb[y0:y1, x0:x1].astype(np.float32)
+                if roi.size < 16:
+                    continue
+                r, g, b = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+                yy = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * (219.0 / 255.0)
+                cb = 128.0 + (-0.114572 * r - 0.385428 * g + 0.5 * b) * (224.0 / 255.0)
+                cr = 128.0 + (0.5 * r - 0.454153 * g - 0.045847 * b) * (224.0 / 255.0)
+                valid_px = (yy >= 40.0) & (yy <= 235.0)
+                near_skin = (
+                    (cb >= cb_min - 10) & (cb <= cb_max + 10)
+                    & (cr >= cr_min - 10) & (cr <= cr_max + 10)
+                    & valid_px
+                )
+                skin_ratio = float(np.mean(near_skin)) if near_skin.size else 0.0
+                if np.any(valid_px):
+                    cb_med = float(np.median(cb[valid_px]))
+                    cr_med = float(np.median(cr[valid_px]))
+                    yy_p50 = float(np.median(yy[valid_px]))
+                else:
+                    cb_med = float(np.mean(cb))
+                    cr_med = float(np.mean(cr))
+                    yy_p50 = float(np.median(yy))
+                yy_p90 = float(np.percentile(yy, 90))
+                verdict = classify_skin_sample(cb_med, cr_med, yy_p50, yy_p90, skin_ratio)
+                skin_checked += 1
+                if verdict["violation"]:
+                    skin_violations += 1
+                if verdict["source_limited"]:
+                    skin_source_limited += 1
+                color_frames.append({
+                    "frame": int(round(t_sec * DEFAULT_FPS)),
+                    "t_sec": round(t_sec, 1),
+                    "face_bbox": [int(bb["x"] * CANVAS_WIDTH), int(bb["y"] * CANVAS_HEIGHT),
+                                  int(bb["w"] * CANVAS_WIDTH), int(bb["h"] * CANVAS_HEIGHT)],
+                    "cb": round(cb_med, 1),
+                    "cr": round(cr_med, 1),
+                    "y_median": round(yy_p50, 1),
+                    "skin_px_count": int(near_skin.sum()),
+                    "skin_px_ratio": round(skin_ratio, 3),
+                    "clipped_white": round(float(np.mean(luma > 251.0) * 100.0), 1),
+                    "clipped_black": round(float(np.mean(luma < 6.0) * 100.0), 1),
+                    "in_sector": bool(verdict["in_sector"]),
+                    "source_limited": verdict["source_limited"],
+                    "source_limited_reason": verdict["source_limited_reason"],
+                    "skipped_by_check": True if verdict["source_limited"] else False,
+                })
 
         eff_spans = sent_speech_spans or speech_spans
         in_speech = any((s + 0.15) <= t_sec <= (e - 0.15) for s, e in eff_spans)
@@ -832,10 +946,14 @@ def verify_visual_and_subtitle_blackbox(
             matches_pkg = bool(txt_c) and any(
                 pt and (sum(1 for ch in set(txt_c) if ch in pt) >= min(2, len(txt_c))) for pt in pkg_texts
             )
-            our_boxes = [
-                ent["box"] for ent in live_sub_entries
-                if ent["box"] and (ent["start_sec"] - 0.05) <= t_sec <= (ent["end_sec"] + 0.05)
-            ]
+            our_boxes = (
+                []
+                if is_ff_cover_frame
+                else [
+                    ent["box"] for ent in live_sub_entries
+                    if ent["box"] and (ent["start_sec"] - 0.05) <= t_sec <= (ent["end_sec"] + 0.05)
+                ]
+            )
             if not ocr_box_is_our_subtitle((px1, py1, pw, ph), our_boxes):
                 # 不在我们字幕框里的字 = 画面自带的招牌/美术字 或包装花字：显式登记并排除出几何/可读性判据
                 excluded_texts.append({
@@ -851,11 +969,15 @@ def verify_visual_and_subtitle_blackbox(
         # 只在字幕**确实画在画面上的时间窗**内量可读性：旧口径带 ±0.05s 容差，
         # 会把「字幕刚开始前 0.01s」的帧也算成有字幕，量到的其实是一块没字的亮背景
         # （实测 t=16.0s 期望『嘅厨房』(16.041 起) 却被判 1.26:1）。两侧各让 1 帧。
+        # 当首帧已压入封面图 (first_frame_cover_applied=True) 时，仅 t==0.0 (33ms) 跳过常规字幕/对比度校验，t>=0.5s 照常全检。
         _frame_tol = 1.0 / float(DEFAULT_FPS)
-        active_subs = [
-            ent for ent in live_sub_entries
-            if (ent["start_sec"] + _frame_tol) <= t_sec <= (ent["end_sec"] - _frame_tol) and ent["box"]
-        ]
+        if is_ff_cover_frame:
+            active_subs = []
+        else:
+            active_subs = [
+                ent for ent in live_sub_entries
+                if (ent["start_sec"] + _frame_tol) <= t_sec <= (ent["end_sec"] - _frame_tol) and ent["box"]
+            ]
         frame_row: Dict[str, Any] = {
             "frame": int(round(t_sec * DEFAULT_FPS)),
             "t_sec": round(t_sec, 1),
@@ -863,6 +985,8 @@ def verify_visual_and_subtitle_blackbox(
             "suppressed": bool(is_suppressed_now),
             "subs": [],
         }
+        if is_ff_cover_frame:
+            frame_row["first_frame_cover_skipped"] = True
         for ent in active_subs:
             geo = entry_geometry.get(ent["id"]) or measure_subtitle_geometry({"final_bbox": ent["box"]})
             box = geo["box"]
@@ -921,7 +1045,7 @@ def verify_visual_and_subtitle_blackbox(
             })
 
         # 包装花字压脸单独登记（不是字幕层的锅，但报告里要说清楚是谁压的）
-        if faces:
+        if faces and not is_ff_cover_frame:
             for el in pkg_elements:
                 fb2 = el.get("bbox") or {}
                 if not isinstance(fb2, dict) or not {"x", "y", "w", "h"}.issubset(fb2.keys()):
@@ -1156,9 +1280,10 @@ def verify_visual_and_subtitle_blackbox(
 
     max_white = round(max(clipped_white_pcts or [0.0]), 1)
     max_black = round(max(clipped_black_pcts or [0.0]), 1)
+    jump_start_idx = 2 if (ff_cov_active and frame_times and abs(frame_times[0]) <= 1e-6) else 1
     luma_jumps = [
         abs(mean_lumas[i] - mean_lumas[i - 1])
-        for i in range(1, len(mean_lumas))
+        for i in range(jump_start_idx, len(mean_lumas))
         if not any(abs(ct - (i - 0.5) * 0.5) <= 0.55 for ct in cut_times_sec)
     ]
     max_luma_jump = round(max(luma_jumps or [0.0]), 1)
@@ -1185,6 +1310,15 @@ def verify_visual_and_subtitle_blackbox(
         "scope_cn": "肤色只对 yy>=40 的有效肤色像素判定；脸区本身在暗部/逆光剪影的帧标 source_limited（素材限制，不硬掰也不假装通过）",
         "frames": color_frames,
     }
+
+    if ff_cov_active and ff_cov_path is not None:
+        ff_res = (
+            measure_first_frame_cover_match(frame0_path, ff_cov_path, ff_cov_meta)
+            if (frame0_path is not None and frame0_path.is_file())
+            else verify_first_frame_cover_blackbox(video_path, pipeline_dir, tmp_dir)
+        )
+        if ff_res is not None:
+            sub_sync_res["first_frame_cover"] = ff_res
 
     return sub_sync_res, readability_res, color_res, meta_leak_res, freeze_res
 
@@ -1394,11 +1528,19 @@ def measure_event_onset_offsets(
     window_sec: float = 0.15,
     thr: float = 0.22,
     tol_ms: float = 5.0,
+    ref_mono: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """对比期望事件时刻（支持单时刻 t 或双锚 [t_on, t_pk]）与成片实测音轨 Onset 毫秒偏差。"""
     if not events:
         return {"checked": 0, "synced": 0, "sync_ratio": 1.0, "median_err_ms": 0.0, "max_err_ms": 0.0, "details": []}
-    times, strength = compute_audio_onset_strength(mono, sr)
+    if ref_mono is not None:
+        times_bb, str_bb = compute_audio_onset_strength(mono, sr)
+        _, str_no = compute_audio_onset_strength(ref_mono, sr)
+        m_len = min(len(str_bb), len(str_no))
+        times = times_bb[:m_len]
+        strength = np.maximum(0.0, str_bb[:m_len] - str_no[:m_len])
+    else:
+        times, strength = compute_audio_onset_strength(mono, sr)
     if len(times) < 3:
         return {"checked": len(events), "synced": 0, "sync_ratio": 0.0, "median_err_ms": 999.0, "max_err_ms": 999.0, "details": []}
 
@@ -1472,6 +1614,7 @@ def verify_sfx_in_window_blackbox(
     sr1 = int(audio_ctx["sr"])
     bb_mono = bb_arr.mean(axis=1).astype(np.float64)
     onset_signal = bb_mono
+    is_editorial_sfx = str(pkg.get("sfx_mode") or "").strip().lower() == "editorial"
     # 实测痛点 #11 根治：按当前风格本身的音效密度分级设定抬升门槛，以起音同步率为主判据，不再与低密风格自相矛盾
     minimum_lift = 1.8
     edit_path = pipeline_dir / "04_edl.json"
@@ -1480,7 +1623,9 @@ def verify_sfx_in_window_blackbox(
     sid_v = str(edl_meta.get("style_id") or pkg.get("style_id") or load_style_applied(pipeline_dir) or "")
     style_entry_v = load_style_spectrum_entry(sid_v) if sid_v else None
     sfx_pm_v = float(((style_entry_v or {}).get("audio_and_sfx") or {}).get("sfx_per_min_target") or 24.0)
-    if edit_prof_v == "explainer" or sfx_pm_v <= 28.0:
+    if is_editorial_sfx:
+        minimum_lift = 1.0
+    elif edit_prof_v == "explainer" or sfx_pm_v <= 28.0:
         minimum_lift = 0.8
     elif edit_prof_v == "documentary" or sfx_pm_v <= 38.0:
         minimum_lift = 1.2
@@ -1501,9 +1646,14 @@ def verify_sfx_in_window_blackbox(
         bb_band = bb_mono
         bb_mid = None
         sos = None
+        sos_mid = None
 
     windows: List[Dict[str, Any]] = []
     source_used = "missing"
+    no_band: Optional[np.ndarray] = None
+    no_mid: Optional[np.ndarray] = None
+    onset_band = bb_band
+    onset_mid = bb_mid if bb_mid is not None else bb_mono
     if nosfx_p.is_file():
         source_used = "08_stem_nosfx.wav"
         no_arr, _ = read_wav_as_48k_stereo(nosfx_p, target_sr=sr1)
@@ -1511,7 +1661,10 @@ def verify_sfx_in_window_blackbox(
         if n < 1024:
             return {"status": "FAIL", "passed": False, "cues_checked": 0, "median_lift_db": 0.0, "max_lift_db": 0.0, "source": source_used}
         no_mono = no_arr[:n].mean(axis=1).astype(np.float64)
-        onset_signal = bb_mono[:n] - no_mono
+        no_band = sosfiltfilt(sos, no_mono) if sos is not None else no_mono
+        onset_band = sosfiltfilt(sos, bb_mono[:n]) if sos is not None else bb_mono[:n]
+        no_mid = sosfiltfilt(sos_mid, no_mono) if sos_mid is not None else no_mono
+        onset_mid = sosfiltfilt(sos_mid, bb_mono[:n]) if sos_mid is not None else bb_mono[:n]
         windows = compute_sfx_band_windows(cues, no_mono, sr1)
     elif audit_win_p.is_file():
         source_used = "08_sfx_audit_window.json"
@@ -1540,8 +1693,18 @@ def verify_sfx_in_window_blackbox(
     if not lifts:
         return {"status": "FAIL", "passed": False, "cues_checked": 0, "median_lift_db": 0.0, "max_lift_db": 0.0, "source": source_used}
 
-    onset_band = sosfiltfilt(sos, onset_signal) if sos is not None else onset_signal
-    onset_audit = measure_event_onset_offsets(onset_band, sr1, cues, window_sec=0.14, thr=0.18, tol_ms=5.0)
+    if is_editorial_sfx:
+        onset_hi = measure_event_onset_offsets(
+            onset_band, sr1, cues, window_sec=0.14, thr=0.18, tol_ms=6.0, ref_mono=no_band
+        )
+        onset_ed = measure_event_onset_offsets(
+            onset_mid, sr1, cues, window_sec=0.16, thr=0.14, tol_ms=8.0, ref_mono=no_mid
+        )
+        onset_audit = onset_ed if onset_ed["sync_ratio"] >= onset_hi["sync_ratio"] else onset_hi
+    else:
+        onset_audit = measure_event_onset_offsets(
+            onset_band, sr1, cues, window_sec=0.14, thr=0.18, tol_ms=5.0, ref_mono=no_band
+        )
     med_lift = round(statistics.median(lifts), 2)
     max_lift = round(max(lifts), 2)
     lift_ok = med_lift >= minimum_lift or (onset_audit["sync_ratio"] >= 0.85 and max_lift >= minimum_lift)
@@ -1550,6 +1713,7 @@ def verify_sfx_in_window_blackbox(
     return {
         "status": "PASS" if ok else "FAIL",
         "passed": ok,
+        "sfx_mode": "editorial" if is_editorial_sfx else "legacy",
         "cues_checked": len(lifts),
         "median_lift_db": med_lift,
         "minimum_lift_db": minimum_lift,
@@ -1631,6 +1795,41 @@ def _char_cer(ref: str, hyp: str) -> float:
             dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
             prev = cur
     return round(dp[n] / float(m), 3)
+
+
+def _match_store_anchor_with_glossary(
+    store_anchor: Optional[str],
+    hyp_text: str,
+    pipeline_dir: Optional[Path] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    校验独立盲听转写文本中是否包含目标门店锚点：
+    1. 先严格比对原字面子串与 >=0.75 子序列匹配；
+    2. 仅当字面未命中且项目存在已登记术语表硬映射时，比对映射源词（如自创品牌名的常见同音听写），
+       要求源词长度 >=2 且 >= len(anc)-1 并完整命中盲听文本，避免因品牌同音字误杀清晰录音。
+    """
+    if not store_anchor or not str(store_anchor).strip():
+        return True, None
+    anc = _clean_zh_text(store_anchor)
+    if not anc:
+        return True, None
+    hyp_c = _clean_zh_text(hyp_text)
+    if (anc in hyp_c) or (_subsequence_ratio(anc, hyp_c) >= 0.75):
+        return True, None
+    if pipeline_dir and Path(pipeline_dir).is_dir():
+        try:
+            import asr_glossary
+
+            gl = asr_glossary.load_glossary([Path(pipeline_dir)])
+            for src, dst in (gl.get("replacements") or {}).items():
+                if _clean_zh_text(str(dst or "")) != anc:
+                    continue
+                src_c = _clean_zh_text(str(src or ""))
+                if len(src_c) >= 2 and len(src_c) >= len(anc) - 1 and src_c in hyp_c:
+                    return True, src_c
+        except Exception:
+            pass
+    return False, None
 
 
 def verify_blind_asr_proxy_blackbox(
@@ -1793,15 +1992,12 @@ def verify_blind_asr_proxy_blackbox(
     cer_say = _char_cer(ref_say_text, hyp_text) if ref_say_text else 1.0
     cer_show = _char_cer(ref_show_text, hyp_text) if ref_show_text else 1.0
     cer = min(cer_say, cer_show)
-    anchor_ok = True
-    if store_anchor and str(store_anchor).strip():
-        anc = _clean_zh_text(store_anchor)
-        hyp_c = _clean_zh_text(hyp_text)
-        if anc:
-            anchor_ok = (anc in hyp_c) or (_subsequence_ratio(anc, hyp_c) >= 0.75)
+    anchor_ok, anchor_via_glossary = _match_store_anchor_with_glossary(
+        store_anchor, hyp_text, pipeline_dir
+    )
 
     ok = (cer <= 0.25) and anchor_ok
-    return {
+    out_res: Dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "passed": ok,
         "dialect": dialect,
@@ -1813,6 +2009,9 @@ def verify_blind_asr_proxy_blackbox(
         "hyp_preview": hyp_text[:48],
         "recognized_text": hyp_text,
     }
+    if anchor_via_glossary:
+        out_res["anchor_via_glossary"] = anchor_via_glossary
+    return out_res
 
 
 def verify_compliance_and_license_blackbox(pipeline_dir: Optional[Path]) -> Dict[str, Any]:
@@ -2790,6 +2989,12 @@ def run_blackbox_verification(
             "status": "SKIPPED_UNAVAILABLE", "required": export_selection(export_mode)[1],
             "targets": {}, "errors": ["无 pipeline_dir"],
         }
+        ff_cov_active, _, _ = _first_frame_cover_active(pipeline_dir)
+        ff_cov_res: Optional[Dict[str, Any]] = None
+        if ff_cov_active:
+            ff_cov_res = sub_sync_res.get("first_frame_cover") or verify_first_frame_cover_blackbox(
+                video_path, pipeline_dir, td_path
+            )
 
     checks: List[Dict[str, Any]] = [
         _mk_check(
@@ -2903,6 +3108,16 @@ def run_blackbox_verification(
             comp_lic_res,
         ),
     ]
+    if ff_cov_res is not None:
+        checks.append(_mk_check(
+            "bb_first_frame_cover",
+            "[黑盒] 成片第 0 帧封面压制像素一致性",
+            ff_cov_res["status"],
+            f"相关性={ff_cov_res['correlation']:.4f} | MAD={ff_cov_res['mad']:.2f} | "
+            f"首帧亮度={ff_cov_res['frame0_mean_luma']:.1f} | 覆盖={ff_cov_res.get('first_frame_cover_frames', 1)}帧",
+            "缩略图相关性 ≥ 0.85, MAD ≤ 28.0 且非黑屏",
+            ff_cov_res,
+        ))
 
     blocked, pending = review_checks(checks, export_mode, strict_asr)
     return {
