@@ -27,7 +27,9 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from common import (
     ALL_MEDIA_EXTS,
+    AUDIO_EXTS,
     DELIVERABLE_META_RE,
+    IMAGE_EXTS,
     MEDIA_EXTS,
     ensure_image_decodable,
     WORK_DIR_NAME,
@@ -39,7 +41,9 @@ from common import (
     find_bin,
     find_commercial_font,
     get_cached_font,
+    is_voiceover_audio_file,
     maybe_reexec_in_venv,
+    media_duration_sec,
     parse_video_stream_geometry,
     read_json,
     rescue_stereo_channels,
@@ -61,7 +65,7 @@ def _collect_media_files_recursive(input_dir: Path) -> List[Path]:
         if not p.is_file():
             continue
         rel_parts = p.relative_to(input_dir).parts
-        if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+        if any(part.startswith(".") or part in ("__pycache__", WORK_DIR_NAME) for part in rel_parts):
             continue
         if p.suffix.lower() not in ALL_MEDIA_EXTS:
             continue
@@ -74,6 +78,35 @@ def _collect_media_files_recursive(input_dir: Path) -> List[Path]:
         if key not in seen:
             seen.add(key)
             found.append(p)
+    return found
+
+
+def _collect_voiceover_audio_files(
+    input_dir: Path,
+    voiceover_path: Optional[Path] = None,
+) -> List[Path]:
+    """扫描独立纯音频主配音文件（排除 BGM/SFX 文件夹与配乐关键字），支持显式追加。"""
+    seen: set[str] = set()
+    found: List[Path] = []
+    if voiceover_path is not None and voiceover_path.is_file() and voiceover_path.suffix.lower() in AUDIO_EXTS:
+        key = str(voiceover_path.resolve())
+        seen.add(key)
+        found.append(voiceover_path)
+    if input_dir.exists():
+        for p in sorted(input_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(input_dir).parts
+            if any(part.startswith(".") or part in ("__pycache__", WORK_DIR_NAME) for part in rel_parts):
+                continue
+            if "benchmark" in p.name.lower():
+                continue
+            if not is_voiceover_audio_file(p):
+                continue
+            key = str(p.resolve())
+            if key not in seen:
+                seen.add(key)
+                found.append(p)
     return found
 
 
@@ -158,6 +191,229 @@ def estimate_phase_shift(
         if abs(denom_x) > 1e-8:
             sub_x = max(-0.5, min(0.5, 0.5 * float(cc[py, px - 1] - cc[py, px + 1]) / denom_x))
     return float(px + sub_x - (w // 2)), float(py + sub_y - (h // 2)), False
+
+
+def eval_smoothest_window(
+    profile: Optional[Dict[str, Any]],
+    lo: float,
+    hi: float,
+    need_sec: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """在 [lo, hi] 内滑动寻找长度为 need_sec 的最小抖动代价子窗口，返回 (best_start, mean_acc, max_acc, max_spd)。"""
+    if not isinstance(profile, dict):
+        return None
+    raw_acc = profile.get("acc")
+    if not isinstance(raw_acc, list) or len(raw_acc) < 2:
+        return None
+    fps = float(profile.get("fps") or 6.0)
+    if fps <= 0.0:
+        return None
+    acc_arr = [float(x) for x in raw_acc]
+    raw_spd = profile.get("spd")
+    if isinstance(raw_spd, list):
+        spd_arr = [float(x) for x in raw_spd] + [0.0] * max(0, len(acc_arr) - len(raw_spd))
+    else:
+        spd_arr = [0.0] * len(acc_arr)
+
+    lo_f = max(0.0, float(lo))
+    hi_f = float(hi)
+    if hi_f - lo_f < 0.05:
+        return None
+    span = min(max(0.2, float(need_sec)), hi_f - lo_f)
+    max_start = max(lo_f, hi_f - span)
+    dt = 1.0 / fps
+
+    candidates: List[float] = []
+    n_steps = max(1, int(math.floor((max_start - lo_f) * fps + 1e-6)) + 1)
+    for k in range(n_steps):
+        ts = min(max_start, lo_f + k * dt)
+        candidates.append(ts)
+    if max_start - candidates[-1] > 1e-4:
+        candidates.append(max_start)
+
+    n_pts = len(acc_arr)
+    best_tuple: Optional[Tuple[float, float, float, float, float]] = None
+    for ts in candidates:
+        te = min(hi_f, ts + span)
+        i0 = max(0, min(n_pts - 1, int(round(ts * fps))))
+        i1 = max(i0 + 1, min(n_pts, int(round(te * fps)) + 1))
+        # 仅统计完全落在窗口 [ts, te] 内部的帧间运动，避免窗口左边界前的一帧抖动污染干净窗口起点
+        spd_lo = i0 + 1 if (i1 - i0) >= 2 else i0
+        acc_lo = i0 + 2 if (i1 - i0) >= 3 else (i0 + 1 if (i1 - i0) >= 2 else i0)
+        w_acc = acc_arr[acc_lo:i1] or acc_arr[i0:i1]
+        w_spd = spd_arr[spd_lo:i1] or spd_arr[i0:i1]
+        w_mean_acc = sum(w_acc) / len(w_acc)
+        w_max_acc = max(w_acc)
+        w_max_spd = max(w_spd)
+        spike_cnt = sum(1 for a in w_acc if a > 3.5) + sum(1 for s in w_spd if s > 15.0)
+        spike_pen = (100.0 + spike_cnt * 10.0) if spike_cnt > 0 else 0.0
+        cost = (
+            spike_pen
+            + w_mean_acc
+            + 0.35 * w_max_acc
+            + 0.15 * w_max_spd
+            + 1e-4 * (ts - lo_f)
+        )
+        if best_tuple is None or cost < best_tuple[0]:
+            best_tuple = (cost, ts, w_mean_acc, w_max_acc, w_max_spd)
+
+    if best_tuple is None:
+        return None
+    _, best_ts, best_mean, best_max_acc, best_max_spd = best_tuple
+    return round(best_ts, 4), round(best_mean, 4), round(best_max_acc, 4), round(best_max_spd, 4)
+
+
+def compute_motion_profile(
+    media_path: str,
+    sample_fps: float = 6.0,
+    max_scan_sec: float = 45.0,
+    start_sec: float = 0.0,
+) -> Dict[str, Any]:
+    """扫描媒体平移速度与二阶加速度轨迹，兼容短片、静态图及纯色/过暗置信度加权防跳变。"""
+    fps_eff = max(1.0, float(sample_fps))
+
+    def _static_profile() -> Dict[str, Any]:
+        return {
+            "fps": round(fps_eff, 3),
+            "acc": [0.0],
+            "spd": [0.0],
+            "mean_acc": 0.0,
+            "p90_acc": 0.0,
+            "max_acc": 0.0,
+            "best_window_3s_sec": 0.0,
+        }
+
+    path = Path(media_path)
+    if not path.is_file() or path.suffix.lower() in IMAGE_EXTS:
+        return _static_profile()
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return _static_profile()
+    try:
+        meta = ffprobe_media(path)
+    except Exception:
+        return _static_profile()
+    streams = meta.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not v_stream:
+        return _static_profile()
+    dur = media_duration_sec(meta)
+    if dur <= 0.05:
+        return _static_profile()
+
+    geom = parse_video_stream_geometry(v_stream)
+    dw = max(1, int(geom.get("display_width") or 0))
+    dh = max(1, int(geom.get("display_height") or 0))
+    scale_s = math.sqrt((320.0 * 320.0) / float(dw * dh))
+    w_s = max(120, int(round(dw * scale_s)) // 2 * 2)
+    h_s = max(120, int(round(dh * scale_s)) // 2 * 2)
+    frame_bytes = w_s * h_s * 3
+
+    scan_start = max(0.0, float(start_sec))
+    scan_dur = min(float(max_scan_sec), max(0.0, dur - scan_start))
+    if scan_dur <= 0.05:
+        return _static_profile()
+
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        *(["-ss", f"{scan_start:.4f}"] if scan_start > 0.0 else []),
+        "-t", f"{scan_dur:.4f}",
+        "-i", str(path),
+        "-vf", f"fps={fps_eff},scale={w_s}:{h_s}",
+        "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return _static_profile()
+    assert proc.stdout is not None
+
+    # (dx, dy, speed, is_whip_spike)
+    raw_shifts: List[Tuple[float, float, float, bool]] = []
+    prev_gray: Optional[np.ndarray] = None
+    prev_std = 0.0
+    prev_mean = 0.0
+    hanning_win: Optional[np.ndarray] = None
+    try:
+        while True:
+            raw = proc.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape((h_s, w_s, 3))
+            y_full = compute_bt709_luma(arr.astype(np.float32))
+            cur_std = float(np.std(y_full))
+            cur_mean = float(np.mean(y_full))
+            if prev_gray is None:
+                hanning_win = np.outer(np.hanning(h_s), np.hanning(w_s)).astype(np.float32)
+                raw_shifts.append((0.0, 0.0, 0.0, False))
+            else:
+                dx, dy, skip = estimate_phase_shift(prev_gray, y_full, win=hanning_win)
+                min_std = min(prev_std, cur_std)
+                min_mean = min(prev_mean, cur_mean)
+                mad = float(np.mean(np.abs(y_full - prev_gray))) / 255.0
+                # 纯色/过暗帧做置信度加权防跳变，真甩镜/硬切 (mad > 0.28 且有纹理) 保留尖峰惩罚
+                tex_conf = min(1.0, max(0.0, (min_std - 2.5) / 10.0))
+                luma_conf = min(1.0, max(0.0, (min_mean - 14.0) / 20.0))
+                conf = tex_conf * luma_conf
+                if skip:
+                    if mad > 0.28 and max(prev_std, cur_std) >= 2.5:
+                        raw_shifts.append((0.0, 0.0, max(16.0, mad * 55.0), True))
+                    else:
+                        raw_shifts.append((0.0, 0.0, 0.0, False))
+                else:
+                    # 弱纹理/重复墙面在极低 MAD (<0.10) 下若 FFT 跳出 >18% 画幅，属周期混叠伪峰，抑制跳变
+                    if math.hypot(dx, dy) > w_s * 0.18 and mad < 0.10:
+                        conf *= 0.15
+                    dx_w = float(dx) * conf
+                    dy_w = float(dy) * conf
+                    raw_shifts.append((dx_w, dy_w, math.hypot(dx_w, dy_w), False))
+            prev_gray = y_full
+            prev_std = cur_std
+            prev_mean = cur_mean
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+    n_frames = len(raw_shifts)
+    if n_frames < 2:
+        return _static_profile()
+
+    spd: List[float] = [round(s[2], 4) for s in raw_shifts]
+    acc: List[float] = [0.0] * n_frames
+    for i in range(2, n_frames):
+        dx1, dy1, sp1, spk1 = raw_shifts[i]
+        dx0, dy0, _sp0, spk0 = raw_shifts[i - 1]
+        if spk1:
+            acc[i] = round(max(15.0, sp1), 4)
+        elif spk0:
+            acc[i] = round(sp1, 4)
+        else:
+            acc[i] = round(math.hypot(dx1 - dx0, dy1 - dy0), 4)
+    if raw_shifts[1][3]:
+        acc[1] = round(max(15.0, raw_shifts[1][2]), 4)
+    elif n_frames == 2:
+        acc[1] = round(raw_shifts[1][2], 4)
+
+    valid_acc = acc[2:] if n_frames > 2 else acc[1:]
+    mean_acc = round(float(np.mean(valid_acc)), 4)
+    p90_acc = round(float(np.percentile(valid_acc, 90)), 4)
+    max_acc = round(float(np.max(valid_acc)), 4)
+
+    scanned_sec = n_frames / fps_eff
+    need_win = 3.0 if scanned_sec > 3.0 else max(0.5, scanned_sec * 0.6)
+    tmp_prof = {"fps": round(fps_eff, 3), "acc": acc, "spd": spd}
+    best_win = eval_smoothest_window(tmp_prof, 0.0, scanned_sec, need_win)
+    best_3s = best_win[0] if best_win is not None else 0.0
+
+    return {
+        "fps": round(fps_eff, 3),
+        "acc": acc,
+        "spd": spd,
+        "mean_acc": mean_acc,
+        "p90_acc": p90_acc,
+        "max_acc": max_acc,
+        "best_window_3s_sec": round(float(best_3s), 3),
+    }
 
 
 def _analyze_audio_raw(ffmpeg: str, path: Path, has_audio: bool, duration: float) -> Dict[str, Any]:
@@ -716,7 +972,7 @@ def _extract_inventory_visual_profile(clips: List[Dict[str, Any]]) -> Dict[str, 
         "真人出镜", "空镜特写", "暗调质感", "明亮环境", "环境空镜", "人物出镜",
         "特写", "空镜", "中景", "全景", "实拍", "镜头", "片段", "视频",
     }
-    usable = [c for c in clips if c.get("video_grade") != "ng"]
+    usable = [c for c in clips if c.get("video_grade") != "ng" and c.get("media_type") != "audio_voiceover"]
     subjects: List[str] = []
     seen_subj: set[str] = set()
     ocr_samples: List[str] = []
@@ -1062,8 +1318,11 @@ def inventory_directory(
     visual_index_path: Optional[Path] = None,
     shared_cache_dir: Optional[Path] = None,
     notes_out: Optional[Path] = None,
+    voiceover_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     files = _collect_media_files_recursive(input_dir)
+    audio_files = _collect_voiceover_audio_files(input_dir, voiceover_path=voiceover_path)
+    has_voiceover_audio = bool(audio_files)
     inv_cache_dir = (shared_cache_dir / "inventory_cache") if shared_cache_dir else None
     if inv_cache_dir:
         inv_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1075,9 +1334,10 @@ def inventory_directory(
                     cached_hits += 1
             except Exception:
                 pass
-    if files:
-        eta = estimate_task_eta("inventory", clip_count=len(files), cached_count=cached_hits)
-        print(f"[inventory] 发现 {len(files)} 段视频素材（缓存命中 {cached_hits} 段），预计耗时 {eta['label_cn']} ...")
+    if files or audio_files:
+        eta = estimate_task_eta("inventory", clip_count=len(files) + len(audio_files), cached_count=cached_hits)
+        vo_note = f" + {len(audio_files)} 条独立配音" if audio_files else ""
+        print(f"[inventory] 发现 {len(files)} 段视频素材{vo_note}（缓存命中 {cached_hits} 段），预计耗时 {eta['label_cn']} ...")
     v_index = _load_visual_index_map(visual_index_path)
     clips: List[Dict[str, Any]] = []
     ffmpeg = find_bin("ffmpeg")
@@ -1139,7 +1399,15 @@ def inventory_directory(
                 issues.append(f"清晰度偏低（{dw}x{dh}），建议少用或当辅助小画面")
 
             f_hint = _folder_role_hint(f, input_dir)
-            role = classify_clip(f.name, a_stream, quality, dur, v_idx_entry=v_idx_entry, folder_hint=f_hint)
+            explicit_aroll = bool(
+                f_hint == "a_roll_candidate"
+                or any(k in f.name.lower() for k in ("aroll", "a_roll", "talk", "口播"))
+                or (v_idx_entry and v_idx_entry.get("role") == "a_roll_candidate")
+            )
+            if has_voiceover_audio and not explicit_aroll:
+                role = "b_roll_candidate"
+            else:
+                role = classify_clip(f.name, a_stream, quality, dur, v_idx_entry=v_idx_entry, folder_hint=f_hint)
             tags_meta = meta.get("format", {}).get("tags", {}) or v_stream.get("tags", {}) or {}
             ctime = str(tags_meta.get("creation_time", ""))[:10]
             luma_band = "dark" if (quality.get("avg_luma") or 128) < 85 else ("bright" if (quality.get("avg_luma") or 128) > 165 else "mid")
@@ -1319,6 +1587,80 @@ def inventory_directory(
         if contact_sheet_path is not None:
             _build_contact_sheet(clips, primary_frames, contact_sheet_path)
 
+    for af in audio_files:
+        try:
+            meta_a = ffprobe_media(af)
+        except Exception:
+            continue
+        streams_a = meta_a.get("streams", [])
+        a_stream = next((s for s in streams_a if s.get("codec_type") == "audio"), None)
+        if not a_stream:
+            continue
+        dur_a = float(meta_a.get("format", {}).get("duration") or a_stream.get("duration") or 0.0)
+        if dur_a < 0.5:
+            continue
+        rel_a = str(af.resolve().relative_to(input_dir.resolve())) if input_dir.resolve() in af.resolve().parents else af.name
+        clips.append({
+            "filename": af.name,
+            "rel_path": rel_a,
+            "parent_dir": af.parent.name,
+            "path": str(af.resolve()),
+            "media_type": "audio_voiceover",
+            "duration_sec": round(dur_a, 2),
+            "width": 0,
+            "height": 0,
+            "coded_width": 0,
+            "coded_height": 0,
+            "rotation_deg": 0,
+            "orientation": "audio_only",
+            "r_fps": 0.0,
+            "avg_fps": 0.0,
+            "is_vfr": False,
+            "has_audio": True,
+            "color_meta": {
+                "color_transfer": "none",
+                "color_primaries": "none",
+                "color_space": "none",
+                "pix_fmt": "none",
+                "is_hdr": False,
+                "is_10bit": False,
+            },
+            "quality": {
+                "sharpness_score": 0.0,
+                "stability_score": 1.0,
+                "silence_ratio": 0.0,
+                "dyn_range_db": 15.0,
+                "best_in_sec": 0.0,
+                "issues": [],
+            },
+            "best_in_sec": 0.0,
+            "sharpness_score": 0.0,
+            "stability_score": 1.0,
+            "motion_speed_px": 0.0,
+            "accel_jitter_px": 0.0,
+            "camera_motion": "static",
+            "shot_size": "audio_only",
+            "action_apex_sec": 0.0,
+            "issues": ["独立纯音频配音轨，将作为主声音直接驱动全片实拍画面"],
+            "suggested_role": "a_roll_candidate",
+            "usable": True,
+            "excluded_windows": [],
+            "audio_grade": "usable",
+            "video_grade": "audio_only",
+            "taboo_tags": [],
+            "scene_group": "voiceover_audio",
+            "faces": [],
+            "eye_anchor": None,
+            "saliency_bbox": None,
+            "ocr_texts": [],
+            "semantic_tags": ["配音旁白"],
+            "scene_tags_zh": [],
+            "scene_labels_source": "audio_only",
+            "manual_tags": [],
+            "description": "独立主配音音轨",
+            "visual_indexed": False,
+        })
+
     # B-roll 能不能跟台词对上，取决于素材侧有没有"主题词"（文件名/文件夹名/OCR/素材说明）。
     # 这里把没有主题词的素材列出来，并给一份可以直接填空的说明骨架，避免到剪辑时才发现对不上。
     from broll_semantics import concepts_of, describe_clip
@@ -1388,17 +1730,19 @@ def render_markdown_summary(data: Dict[str, Any]) -> str:
     ]
     for idx_c, c in enumerate(data["clips"], start=1):
         diag = "；".join(c["issues"]) if c["issues"] else "正常可用"
-        hdr_tag = "高动态(自动还原)" if c["color_meta"]["is_hdr"] else "标准"
-        vfr_tag = "变帧(需统一)" if c["is_vfr"] else "稳帧"
+        is_vo = c.get("media_type") == "audio_voiceover"
+        hdr_tag = "无" if is_vo else ("高动态(自动还原)" if c["color_meta"]["is_hdr"] else "标准")
+        vfr_tag = "纯音频" if is_vo else ("变帧(需统一)" if c["is_vfr"] else "稳帧")
         tags_str = ",".join([*c["semantic_tags"][:4], *([c["description"]] if c.get("description") else [])]) or "-"
-        face_str = f"{len(c['faces'])}人出镜" if c["faces"] else "无人物正脸"
-        dim_str = f"{c['width']}x{c['height']}" + (f"({c.get('rotation_deg',0)}°)" if c.get("rotation_deg") else "")
+        face_str = "独立主配音" if is_vo else (f"{len(c['faces'])}人出镜" if c["faces"] else "无人物正脸")
+        dim_str = "纯音频" if is_vo else (f"{c['width']}x{c['height']}" + (f"({c.get('rotation_deg',0)}°)" if c.get("rotation_deg") else ""))
         disp_name = _humanize_md_clip_name(c["filename"], clip=c, index=idx_c)
+        role_zh = "主声音（独立配音）" if is_vo else ("真人出镜说话" if c["suggested_role"] == "a_roll_candidate" else "细节特写/环境补拍")
         lines.append(
             f"| `{disp_name}` | {dim_str} | {c['duration_sec']}s | {hdr_tag}/{vfr_tag} | "
             f"{c['best_in_sec']:.2f}s | {c['sharpness_score']:.0f}/{c['stability_score']:.2f} | "
             f"{face_str}({tags_str}) | "
-            f"{'真人出镜说话' if c['suggested_role']=='a_roll_candidate' else '细节特写/环境补拍'} | {diag} |"
+            f"{role_zh} | {diag} |"
         )
     if rec.get("observed_features"):
         obs = rec["observed_features"]

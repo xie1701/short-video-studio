@@ -32,6 +32,7 @@ from common import (
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    IMAGE_EXTS,
     SAFE_ZONE,
     SUB_CROP_PAD_PX,
     SUBTITLE_CENTER_X,
@@ -59,6 +60,7 @@ from common import (
     load_subtitle_templates,
     measure_lufs_ebur128,
     maybe_reexec_in_venv,
+    media_duration_sec,
     normalize_display_glyphs,
     parse_manifest_faces,
     parse_video_stream_geometry,
@@ -1272,6 +1274,101 @@ def _manifest_lookups(manifest: Dict[str, Any]) -> Tuple[Dict[str, List[Dict[str
     return faces_by_mp4, eye_by_mp4
 
 
+def _manifest_items_by_mp4(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    items_by_mp4: Dict[str, Dict[str, Any]] = {}
+    for item in (manifest.get("items") or []):
+        mp = str(item.get("normalized_mp4") or "")
+        if not mp:
+            continue
+        for key in {mp, str(Path(mp).resolve())}:
+            items_by_mp4[key] = item
+    return items_by_mp4
+
+
+def _maybe_stabilize_broll_clip(
+    clip: Dict[str, Any],
+    stab_dir: Path,
+    manifest_item: Optional[Dict[str, Any]] = None,
+    src_hash: str = "",
+    eye_by_mp4: Optional[Dict[str, Dict[str, Any]]] = None,
+    fps: int = DEFAULT_FPS,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """对非代码 b_roll 切片按需调用轨迹稳像并缓存至 01_stabilized；不可用或无需稳像时无缝走原素材。"""
+    media_path = str(clip.get("media_path") or "")
+    if not media_path:
+        return clip, {"stabilized": False, "reason": "empty_media_path"}
+    src_p = Path(media_path)
+    is_non_code_broll = (
+        str(clip.get("track_role") or "") == "b_roll"
+        and not bool(clip.get("is_code_broll"))
+        and not bool((manifest_item or {}).get("source_is_code_scene"))
+        and src_p.suffix.lower() not in IMAGE_EXTS
+        and src_p.is_file()
+    )
+    if not is_non_code_broll:
+        return clip, {"stabilized": False, "reason": "not_target_broll"}
+
+    src_in = max(0.0, float(clip.get("source_in_sec", 0.0)))
+    if clip.get("timeline_out_frame") is not None and clip.get("timeline_in_frame") is not None:
+        clip_frames = max(1, int(clip["timeline_out_frame"]) - int(clip["timeline_in_frame"]))
+    else:
+        clip_frames = max(1, sec_to_frames(float(clip.get("duration_sec", 1.0)), fps))
+    clip_dur = frames_to_sec(clip_frames, fps)
+    src_out = float(clip.get("source_out_sec", src_in + clip_dur))
+    src_avail = max(0.1, src_out - src_in)
+    speed = clamp_speed(clip.get("speed"))
+    need_src = max(0.0, source_span_for(clip_dur, speed)) if abs(speed - 1.0) > 5e-4 else clip_dur
+    stab_dur = max(0.1, min(src_avail, need_src) if src_avail >= need_src - 0.01 else src_avail)
+
+    try:
+        from video_stabilizer import stabilize_broll_segment
+    except Exception:
+        return clip, {"stabilized": False, "reason": "stabilizer_unavailable"}
+
+    eff_hash = src_hash or sha256_file(src_p)
+    stab_key = compute_segment_cache_key({
+        "ver": 1,
+        "src_hash": eff_hash,
+        "in": round(src_in, 4),
+        "dur": round(stab_dur, 4),
+    })
+    stab_out = stab_dir / f"{stab_key}.mp4"
+    motion_prof = (manifest_item or {}).get("motion_profile")
+    try:
+        res = stabilize_broll_segment(
+            src_mp4=src_p,
+            src_in=src_in,
+            dur_sec=stab_dur,
+            out_mp4=stab_out,
+            motion_profile=motion_prof if isinstance(motion_prof, dict) else None,
+        )
+    except Exception as exc:
+        print(f"[render] [WARN] B-roll 稳像异常，无缝走原素材 ({src_p.name}): {exc}")
+        return clip, {"stabilized": False, "reason": f"exception:{exc}"}
+
+    out_p = Path(str(res.get("out_path") or ""))
+    if not res.get("stabilized") or not out_p.is_file() or out_p.stat().st_size == 0:
+        return clip, res
+
+    updated = dict(clip)
+    if not updated.get("eye_anchor") and eye_by_mp4:
+        orig_eye = eye_by_mp4.get(media_path) or eye_by_mp4.get(str(src_p.resolve()))
+        if orig_eye:
+            updated["eye_anchor"] = orig_eye
+    actual_dur = stab_dur
+    try:
+        pr = ffprobe_media(out_p)
+        probed_dur = media_duration_sec(pr)
+        if probed_dur > 0:
+            actual_dur = probed_dur
+    except Exception:
+        actual_dur = stab_dur
+    updated["media_path"] = str(out_p)
+    updated["source_in_sec"] = 0.0
+    updated["source_out_sec"] = round(actual_dur, 4)
+    return updated, res
+
+
 def _seg_frame_count(ffmpeg_bin: str, seg_path: Path) -> Optional[int]:
     """读单个分镜 mp4 的实际帧数（优先流元数据，拿不到就量时长×帧率）。"""
     ffprobe_bin = find_bin("ffprobe") or "ffprobe"
@@ -1340,10 +1437,16 @@ def _pad_short_segments(
 
 
 def _v12_code_fingerprint() -> str:
-    """将 stage.html 与 person_matting.py 源码摘要注入渲染缓存键，模板升级后自动失效旧缓存。"""
+    """将 stage.html、opus_styles.js、motion_html_renderer.py、person_matting.py 与 video_stabilizer.py 源码摘要注入渲染缓存键。"""
     h = hashlib.sha256()
     scripts_dir = Path(__file__).resolve().parent
-    for p in (scripts_dir.parent / "assets" / "motion_templates" / "stage.html", scripts_dir / "person_matting.py"):
+    for p in (
+        scripts_dir.parent / "assets" / "motion_templates" / "stage.html",
+        scripts_dir.parent / "assets" / "motion_templates" / "opus_styles.js",
+        scripts_dir / "motion_html_renderer.py",
+        scripts_dir / "person_matting.py",
+        scripts_dir / "video_stabilizer.py",
+    ):
         if p.is_file():
             h.update(p.read_bytes())
     return h.hexdigest()[:12]
@@ -1358,7 +1461,7 @@ def _compute_base_cache_key(
     eye_by_mp4: Dict[str, Any],
 ) -> str:
     payload = {
-        "version": 8,  # v8：V12 顶栏安全边距/圆窗同步/平滑抠像/stage.html 指纹
+        "version": 10,  # v10：向动效面板注入 top_safe_y 并统一指纹
         "v12_fp": _v12_code_fingerprint(),
         "edl": edl,
         "color_plan": color_plan,
@@ -1368,6 +1471,99 @@ def _compute_base_cache_key(
         "preview": preview,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+_TOP_PANEL_CARD_MODES = frozenset({
+    "dark_circle_panel_pip",
+    "dark_typewriter_card_pip",
+    "framed_box_pip",
+    "review_whiteboard_pip",
+    "paper_outline_pip",
+    "concept_diagram_pip",
+    "pinyin_hero_pip",
+    "pure_black_cutout_pip",
+    "person_behind_giant_text_pip",
+    "top_white_rounded_frame_pip",
+    "top_banner_evidence_pip",
+})
+
+
+def _collect_panel_hide_spans(edl: Dict[str, Any]) -> List[Tuple[float, float]]:
+    """收集占用上半区/全屏的动效卡片与真母本面板时段，供普通前景花字与常驻顶栏避让。"""
+    raw: List[Tuple[float, float]] = []
+    for c in (edl.get("clips") or []):
+        lay = c.get("pip_layout")
+        if not isinstance(lay, dict):
+            continue
+        mode = str(lay.get("mode") or "").strip()
+        if not (lay.get("v10_truth_beat") or mode in _TOP_PANEL_CARD_MODES):
+            continue
+        s_t = float(c.get("timeline_in_sec") or 0.0)
+        e_t = float(c.get("timeline_out_sec") or 0.0)
+        if e_t > s_t:
+            raw.append((s_t, e_t))
+    return raw
+
+
+def _subtract_time_spans(
+    s_t: float,
+    e_t: float,
+    hide_spans: List[Tuple[float, float]],
+    min_dur: float = 0.12,
+) -> List[Tuple[float, float]]:
+    """从 [s_t, e_t] 中扣除屏蔽时间窗，返回仍然可见的有序连续子区间。"""
+    if e_t - s_t < min_dur:
+        return []
+    if not hide_spans:
+        return [(s_t, e_t)]
+    merged: List[Tuple[float, float]] = []
+    for hs, he in sorted(hide_spans):
+        if he <= hs:
+            continue
+        if merged and hs <= merged[-1][1] + 1e-4:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], he))
+        else:
+            merged.append((hs, he))
+    out: List[Tuple[float, float]] = []
+    cur = s_t
+    for hs, he in merged:
+        if he <= cur:
+            continue
+        if hs >= e_t:
+            break
+        if hs - cur >= min_dur:
+            out.append((round(cur, 4), round(hs, 4)))
+        cur = max(cur, he)
+    if e_t - cur >= min_dur:
+        out.append((round(cur, 4), round(e_t, 4)))
+    return out
+
+
+def _resolve_panel_top_safe_y(pipeline_dir: Path, style_id: str) -> int:
+    """解析卡片渲染安全顶线：优先风格真值，并对齐 06_packaging.json 中常驻顶栏实际底边。"""
+    top_safe = 160
+    try:
+        from style_visual_truth import get_top_safe_y
+        top_safe = max(top_safe, int(get_top_safe_y(style_id) or 160))
+    except Exception:
+        pass
+    pkg_p = pipeline_dir / "06_packaging.json"
+    if pkg_p.is_file():
+        try:
+            pkg = read_json(pkg_p)
+            for elem_tb in (pkg.get("visual_elements") or []):
+                if str(elem_tb.get("kind") or elem_tb.get("type") or "") != "persistent_top_bar":
+                    continue
+                tb_fb = elem_tb.get("final_bbox") or elem_tb.get("bbox") or {}
+                if elem_tb.get("top_bar_mode"):
+                    tb_y0 = 164 if str(elem_tb.get("top_bar_mode")) == "s08_slash_dual_top_left" else 162
+                    tb_yb = max(356, tb_y0 + int(tb_fb.get("h") or 152) + 28)
+                else:
+                    tb_yb = int(tb_fb.get("y") or 162) + int(tb_fb.get("h") or 58) + 16
+                top_safe = max(top_safe, tb_yb)
+        except Exception:
+            pass
+    return top_safe
 
 
 def _corner_cutout_crop_expr(
@@ -2590,6 +2786,10 @@ def build_base_video_track(
     target_frames = max(1, round(master_dur * fps))
     clips = edl.get("clips") or []
     _, eye_by_mp4 = _manifest_lookups(manifest or {"items": []})
+    manifest_items_by_mp4 = _manifest_items_by_mp4(manifest or {"items": []})
+    stab_dir = pipeline_dir / "01_stabilized"
+    stab_checked = 0
+    stab_applied = 0
     paths = {str(clip["media_path"]) for clip in clips}
     lut_path = str(color_plan.get("lut_path") or "")
     if not preview and lut_path and Path(lut_path).is_file():
@@ -2689,6 +2889,7 @@ def build_base_video_track(
             "segments_rendered": len(clips) - reused, "xfade_applied": sum(1 for e in xf_edges if e),
             "xfade_transition": xf_type if use_xfade else "none",
             "pip_geometry": _pip_summary(),
+            "broll_stabilizer": {"checked": stab_checked, "stabilized": stab_applied},
             "base_elapsed_sec": round(perf_counter() - started, 4),
         })
 
@@ -2705,6 +2906,19 @@ def build_base_video_track(
     reused = 0
     render_jobs: List[Tuple[Dict[str, Any], Optional[str], int, List[str], Path, Path, Path, str]] = []
 
+    # 预注入风格安全顶线 top_safe_y 与 _style_id，确保批渲染与单分镜参数完全同步
+    base_top_safe_y = _resolve_panel_top_safe_y(pipeline_dir, style_id)
+    prepared_pip_layouts: Dict[int, Dict[str, Any]] = {}
+    for idx_pl, c_pl in enumerate(clips):
+        pl_raw = c_pl.get("pip_layout")
+        if not isinstance(pl_raw, dict):
+            continue
+        pl_eff = dict(pl_raw)
+        pl_eff["_style_id"] = style_id
+        if base_top_safe_y > 160 and not pl_eff.get("top_safe_y"):
+            pl_eff["top_safe_y"] = base_top_safe_y
+        prepared_pip_layouts[idx_pl] = pl_eff
+
     # V11.0 单浏览器 30fps HTML 真动效面板批渲染（将整条视频全部动态面板合并为 1 次 --batch-json 调用）
     v11_panel_motion_map: Dict[str, Path] = {}
     if not preview:
@@ -2713,7 +2927,7 @@ def build_base_video_track(
             panel_jobs: Dict[str, Dict[str, Any]] = {}
             clip_to_job_key: Dict[int, str] = {}
             for idx_m, c_m in enumerate(clips):
-                pl_m = c_m.get("pip_layout")
+                pl_m = prepared_pip_layouts.get(idx_m)
                 if not isinstance(pl_m, dict):
                     continue
                 gid_m = str(pl_m.get("v11_panel_group_id") or "").strip()
@@ -2748,18 +2962,8 @@ def build_base_video_track(
         extra_xf = xf_frames if (idx < len(xf_edges) and xf_edges[idx]) else 0
         seg_frames = clip_nom_frames[idx] + extra_xf
         clip_eff = dict(clip)
-        if isinstance(clip_eff.get("pip_layout"), dict):
-            _top_safe_val = 160
-            try:
-                from style_visual_truth import get_top_safe_y
-                _top_safe_val = get_top_safe_y(style_id)
-            except Exception:
-                _top_safe_val = 160
-            _pl_eff = dict(clip_eff["pip_layout"])
-            _pl_eff["_style_id"] = style_id
-            if _top_safe_val > 160 and not _pl_eff.get("top_safe_y"):
-                _pl_eff["top_safe_y"] = _top_safe_val
-            clip_eff["pip_layout"] = _pl_eff
+        if idx in prepared_pip_layouts:
+            clip_eff["pip_layout"] = dict(prepared_pip_layouts[idx])
         _m_path = v11_panel_motion_map.get(f"clip_{idx:03d}")
         if _m_path and isinstance(clip_eff.get("pip_layout"), dict):
             clip_eff["pip_layout"] = {**clip_eff["pip_layout"], "_v11_html_motion_path": str(_m_path)}
@@ -2768,6 +2972,22 @@ def build_base_video_track(
             clip_eff["timeline_out_frame"] = seg_frames
             clip_eff["source_out_sec"] = float(clip.get("source_out_sec", 0.0)) + frames_to_sec(extra_xf, fps)
 
+        stab_res: Dict[str, Any] = {"stabilized": False, "reason": "skipped_preview" if preview else "not_checked"}
+        if not preview:
+            m_item = manifest_items_by_mp4.get(media_path) or manifest_items_by_mp4.get(str(Path(media_path).resolve()))
+            if str(clip_eff.get("track_role") or "") == "b_roll" and not bool(clip_eff.get("is_code_broll")):
+                stab_checked += 1
+            clip_eff, stab_res = _maybe_stabilize_broll_clip(
+                clip_eff,
+                stab_dir=stab_dir,
+                manifest_item=m_item,
+                src_hash=source_hashes.get(media_path, ""),
+                eye_by_mp4=eye_by_mp4,
+                fps=fps,
+            )
+            if stab_res.get("stabilized"):
+                stab_applied += 1
+
         cmd = build_graded_segment_cmd(
             ffmpeg_bin, clip_eff, cf, eye_by_mp4, staged_seg, fps,
             tw=tw, th=th, preview=preview, geom_cache=geom_cache,
@@ -2775,8 +2995,14 @@ def build_base_video_track(
         sec_p = str((clip.get("pip_layout") or {}).get("secondary_media_path") or "")
         sec_hash = sha256_file(Path(sec_p)) if sec_p and Path(sec_p).is_file() else ""
         pip_mode_k = str((clip.get("pip_layout") or {}).get("mode") or "")
+        eff_media_path = str(clip_eff.get("media_path") or "")
+        stab_hash = (
+            sha256_file(Path(eff_media_path))
+            if stab_res.get("stabilized") and eff_media_path and Path(eff_media_path).is_file()
+            else ""
+        )
         seg_key = compute_segment_cache_key({
-            "ver": 7,
+            "ver": 8,
             "v12_fp": _v12_code_fingerprint(),
             "style_id": style_id,
             "cmd": cmd[:-1],
@@ -2785,6 +3011,7 @@ def build_base_video_track(
             "html_motion": _m_path.name if _m_path else "",
             "seg_frames": seg_frames,
             "source_hash": source_hashes[media_path],
+            "stab_hash": stab_hash,
             "sec_hash": sec_hash,
             "lut_hash": source_hashes.get(lut_path),
             "fps": fps,
@@ -2943,6 +3170,49 @@ def write_subtitle_cache_key(
     return sub_cache_key
 
 
+def _resolve_first_frame_cover(pipeline_dir: Path, preview: bool) -> Optional[Path]:
+    """仅正式成片且 09_cover.jpg 存在且未被显式禁用时，返回首帧封面路径。"""
+    if preview:
+        return None
+    cover_jpg = pipeline_dir / "09_cover.jpg"
+    if not cover_jpg.is_file():
+        return None
+    cover_json = pipeline_dir / "09_title_cover.json"
+    if cover_json.is_file():
+        try:
+            meta = read_json(cover_json)
+            if isinstance(meta, dict) and meta.get("first_frame_cover_enabled") is False:
+                return None
+        except Exception:
+            pass
+    else:
+        dir_plan_p = pipeline_dir / "03b_director_plan.json"
+        if dir_plan_p.is_file():
+            try:
+                dp = read_json(dir_plan_p)
+                if isinstance(dp, dict) and dp.get("first_frame_cover_enabled") is False:
+                    return None
+            except Exception:
+                pass
+    return cover_jpg
+
+
+def _record_first_frame_cover_status(pipeline_dir: Path, applied: bool) -> None:
+    """正式成片封装完成后，若 09_title_cover.json 存在则回写首帧压制结果。"""
+    cover_json = pipeline_dir / "09_title_cover.json"
+    if not cover_json.is_file():
+        return
+    try:
+        meta = read_json(cover_json)
+    except Exception:
+        return
+    if not isinstance(meta, dict):
+        return
+    meta["first_frame_cover_applied"] = bool(applied)
+    meta["first_frame_cover_frames"] = 1 if applied else 0
+    write_json(cover_json, meta)
+
+
 def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
     ffmpeg_bin = find_bin("ffmpeg")
     if not ffmpeg_bin:
@@ -3000,13 +3270,9 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             im0.resize((nw, nh), Image.Resampling.BILINEAR).save(dst_p)
         return dst_p
 
-    # 收集 V10 真母本镜面面板时段（圆窗/打字机/方窗/白板/拼音/抠像压巨字），非顶栏前景花字自动让位杜绝叠字
-    truth_panel_spans: List[Tuple[float, float]] = [
-        (float(c.get("timeline_in_sec") or 0.0), float(c.get("timeline_out_sec") or 0.0))
-        for c in (edl.get("clips") or [])
-        if isinstance(c.get("pip_layout"), dict) and c["pip_layout"].get("v10_truth_beat")
-    ]
-    # 预采集全片常驻顶栏时间窗与安全底线（用于 callout 避让与后续前景元素夹持）
+    # 收集 V10 真母本镜面面板及占用上半区卡片时段，非顶栏前景花字让位且常驻顶栏在卡片期间自动隐去
+    truth_panel_spans = _collect_panel_hide_spans(edl)
+    # 预采集全片常驻顶栏时间窗与安全底线（已扣除大卡片遮挡区间，用于 callout 避让与后续前景元素夹持）
     top_bar_windows: List[Tuple[float, float, int]] = []
     for elem_tb in (pkg_data.get("visual_elements") or []):
         if str(elem_tb.get("kind") or elem_tb.get("type") or "") != "persistent_top_bar":
@@ -3021,7 +3287,8 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             tb_yb = max(356, tb_y0 + int(tb_fb.get("h") or 152) + 28)
         else:
             tb_yb = int(tb_fb.get("y") or 162) + int(tb_fb.get("h") or 58) + 16
-        top_bar_windows.append((tb_st, tb_et, tb_yb))
+        for seg_s, seg_e in _subtract_time_spans(tb_st, tb_et, truth_panel_spans):
+            top_bar_windows.append((seg_s, seg_e, tb_yb))
 
     def _active_top_safe_y(s_sec: float, e_sec: float) -> int:
         return max(
@@ -3065,7 +3332,12 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         if e_t <= s_t:
             continue
         elem_kind_d = str(elem.get("kind") or elem.get("type") or "")
-        if elem_kind_d not in ("persistent_top_bar", "opening_profile_card") and truth_panel_spans:
+        visible_tb_spans: Optional[List[Tuple[float, float]]] = None
+        if elem_kind_d == "persistent_top_bar":
+            visible_tb_spans = _subtract_time_spans(s_t, e_t, truth_panel_spans)
+            if not visible_tb_spans:
+                continue
+        elif elem_kind_d != "opening_profile_card" and truth_panel_spans:
             if any(min(e_t, pe) - max(s_t, ps) >= 0.25 for ps, pe in truth_panel_spans):
                 continue
         # 若命中 V11 30fps 透明 HTML 动态前景花字（全屏 1080x1920 argb .mov），直接走全屏叠加（跳过与底字幕复读的花字/前景贴纸/高重合大字）
@@ -3166,7 +3438,8 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             else:
                 px = max(40, (CANVAS_WIDTH - pw) // 2)
                 py = 162
-            top_bar_windows.append((s_t, e_t, max(356, py + ph + 28)))
+            for seg_s, seg_e in (visible_tb_spans or [(s_t, e_t)]):
+                top_bar_windows.append((seg_s, seg_e, max(356, py + ph + 28)))
         elif elem_kind_s == "opening_profile_card":
             px, py = 76, 960
         elif style_id == "style_01" and (elem_kind_s == "center_burst_title" or str(elem.get("opening_mode") or "") == "store_poster_burst"):
@@ -3242,7 +3515,12 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             py = max(active_y_min if elem_kind_s != "persistent_top_bar" else 140, y_cap_ov - ph)
         blur_rect = (px, py, pw, ph) if (not preview and elem.get("overlay_mode") == "focus_blur") else None
         fade_in = bool((not preview) and (not is_video_ov) and int(elem.get("start_frame", 0)) > 0)
-        prepared_pkg_ovs.append((idx, elem, ov_path, px, py, s_t, e_t, blur_rect, fade_in, is_video_ov))
+        if visible_tb_spans is not None:
+            for seg_s, seg_e in visible_tb_spans:
+                seg_fade = bool(fade_in and abs(seg_s - s_t) <= 1e-4)
+                prepared_pkg_ovs.append((idx, elem, ov_path, px, py, seg_s, seg_e, blur_rect, seg_fade, is_video_ov))
+        else:
+            prepared_pkg_ovs.append((idx, elem, ov_path, px, py, s_t, e_t, blur_rect, fade_in, is_video_ov))
 
     # 动态花字舞台图层（style_02 等启用 kinetic_stage 时，一并接入舞台动画、压暗留底与人后弹幕夹层）
     ks_block = pkg_data.get("kinetic_stage") or {}
@@ -3513,7 +3791,8 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
     else:
         final_src, final_overlays = base_mp4, overlays
 
-    if not final_overlays:
+    first_frame_cover = _resolve_first_frame_cover(pipeline_dir, preview=preview)
+    if not final_overlays and first_frame_cover is None:
         run_cmd([
             ffmpeg_bin, "-y",
             "-i", str(final_src),
@@ -3526,12 +3805,17 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             "-movflags", "+faststart",
             str(out_mp4),
         ])
+        if not preview:
+            _record_first_frame_cover_status(pipeline_dir, False)
         return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview)
 
     _composite_layers(
         ffmpeg_bin, final_src, final_overlays, out_mp4, work_dir,
         fps=fps, preview=preview, audio_in=master_wav, dur=exact_dur, tag="f",
+        first_frame_cover=first_frame_cover,
     )
+    if not preview:
+        _record_first_frame_cover_status(pipeline_dir, first_frame_cover is not None)
     return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview)
 
 
@@ -3573,10 +3857,11 @@ def _composite_layers(
     audio_in: Optional[Path],
     dur: float,
     tag: str = "f",
+    first_frame_cover: Optional[Path] = None,
 ) -> Path:
     """把一组图层按时间窗叠到 video_in 上；audio_in 为 None 时只出画面（供字幕闭环取真底片）。"""
     out_path = Path(out_path)
-    if not overlays:
+    if not overlays and first_frame_cover is None:
         raise ValueError("_composite_layers 需要至少一个图层")
     batch_limit = 32
     if len(overlays) > batch_limit:
@@ -3590,6 +3875,7 @@ def _composite_layers(
                 fps=fps, preview=preview,
                 audio_in=(audio_in if is_last_b else None),
                 dur=dur, tag=f"{tag}b{bi}",
+                first_frame_cover=(first_frame_cover if is_last_b else None),
             )
             cur_vid = dst_b
         return out_path
@@ -3604,6 +3890,10 @@ def _composite_layers(
             cmd.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{max(0.1, e_t - s_t + 0.05):.4f}", "-i", str(ov_p)])
         else:
             cmd.extend(["-i", str(ov_p)])
+    has_ff_cover = (first_frame_cover is not None) and (not preview)
+    ff_in_idx = base_idx + len(overlays)
+    if has_ff_cover:
+        cmd.extend(["-i", str(first_frame_cover)])
 
     filter_chains: List[str] = []
     cur_label = "[0:v]"
@@ -3646,12 +3936,23 @@ def _composite_layers(
             ov_in = f"[{in_idx}:v]"
             eof_mode = "repeat"
 
-        out_label = "[vout]" if i == len(overlays) - 1 else f"[v{i}]"
+        out_label = "[vout]" if (i == len(overlays) - 1 and not has_ff_cover) else f"[v{i}]"
         filter_chains.append(
             f"{cur_label}{ov_in}overlay=x={px}:y={py}:eof_action={eof_mode}:enable='between(t,{s_t:.4f},{e_t:.4f})'{out_label}"
         )
         cur_label = out_label
         step_idx += 1
+
+    if has_ff_cover:
+        cov_lbl = f"[cov_ff_{step_idx}]"
+        filter_chains.append(
+            f"[{ff_in_idx}:v]scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT},format=rgb24,"
+            f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1{cov_lbl}"
+        )
+        filter_chains.append(
+            f"{cur_label}{cov_lbl}overlay=x=0:y=0:eof_action=repeat:enable='eq(n,0)'[vout]"
+        )
 
     filter_str = ";\n".join(filter_chains)
     filter_script = work_dir / f"overlay_filter_{tag}.txt"

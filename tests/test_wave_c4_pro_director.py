@@ -468,6 +468,19 @@ class WaveC4ProDirectorTests(unittest.TestCase):
         ])
         self.assertTrue(ana["clean"], ana)
 
+        # 跨句排比递进（同5字句首 + 不同谓语续写）放行，长句重叠或句内口吃仍拦截
+        para = QA.scan_residual_repeats([
+            {"start_sec": 47.0, "text": "一定会有人踩坑的"},
+            {"start_sec": 49.0, "text": "一定会有人走弯路我们试过"},
+        ])
+        self.assertTrue(para["clean"], para)
+
+        long_overlap = QA.scan_residual_repeats([
+            {"start_sec": 1.0, "text": "一定会有人踩这个坑的"},
+            {"start_sec": 2.5, "text": "一定会有人踩这个大坑"},
+        ])
+        self.assertFalse(long_overlap["clean"], long_overlap)
+
         retake = QA.scan_residual_repeats([
             {"start_sec": 0.2, "text": "地图上"},
             {"start_sec": 1.0, "text": "地图上看起来一模一样"},

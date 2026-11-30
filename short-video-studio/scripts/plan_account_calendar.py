@@ -186,6 +186,105 @@ INDUSTRY_DEFAULTS: Dict[str, Dict[str, str]] = {
         "material": "新旧配件当面对比、防伪码、拆下来的故障旧件",
         "pain": "怕去店里被吓唬着换一堆不该换的件",
     },
+    "coffee_bakery": {
+        "industry_cn": "茶饮咖啡与烘焙甜品店",
+        "sample_name": "青禾手冲咖啡烘焙社",
+        "offer": "现磨现萃手冲饮品、减糖现烤面包与双人下午茶",
+        "payer": "附近上班族、爱喝真鲜奶真食材的年轻街坊",
+        "years": "做豆烘焙 6 年",
+        "price": "一杯现做二三十元，配料表和动物奶油直接摆柜台看",
+        "contact": "搜店名看营业时间，路过门口可提前点好自提不排队",
+        "material": "咖啡豆烘焙曲线、现挤鲜奶与出炉切面包热气镜头",
+        "pain": "怕喝到植脂末香精勾兑、怕买到放隔夜的冷硬面包",
+    },
+    "home_furnishing": {
+        "industry_cn": "家居建材与全屋定制门店",
+        "sample_name": "安居全屋定制与家居馆",
+        "offer": "实木定制柜、耐脏擦洗沙发软床与旧房整体焕新",
+        "payer": "同城新房业主、旧房想翻新的改善家庭与本地熟客",
+        "years": "扎根家居行业 15 年",
+        "price": "板材五金与面料等级当面摊开算清，不报低价再加项",
+        "contact": "发户型尺寸或预约到展厅坐坐摸摸面料，先免费算方案",
+        "material": "沙发面料耐脏实测、柜体封边剖面图、展厅实景与客户接待现场",
+        "pain": "怕展厅看着好看装回家货不对板、怕增项不断和甲醛味重",
+    },
+    "beauty_salon": {
+        "industry_cn": "美业护肤与美发美甲养生馆",
+        "sample_name": "静安纯手法护肤养发馆",
+        "offer": "减法清洁护肤、肩颈经络理疗与不强推办卡的美发造型",
+        "payer": "注重皮肤与头皮状态的周边白领及熟客老姐们",
+        "years": "实操手艺 9 年",
+        "price": "单次体验与套餐项目明码贴墙上，不拿仪器吓唬人开大卡",
+        "contact": "到店前发想要改善的问题先帮看适合哪种项目，约好直接做",
+        "material": "一对一手法特写、当面拆封一次一换用具、做完当场自然对比",
+        "pain": "怕一进门就被围着推销办大卡、怕用到刺激性杂牌产品",
+    },
+    "retail_apparel": {
+        "industry_cn": "服装鞋包与实体零售店",
+        "sample_name": "拾月实在穿搭与百货店",
+        "offer": "微胖显瘦版型实穿搭配、真金真料日用品与实在质保选品",
+        "payer": "图合身耐穿、看重实物质感不想网上来回退货的街坊",
+        "years": "看版选品 10 年",
+        "price": "同品质线下直接试穿合身再带走，标签标死面料成分",
+        "contact": "告诉我身高体重或日常场景先给你留几套合适尺码，来店直接试",
+        "material": "不同身形真人上身试穿、凑近看走线不起球面料、细节实拍",
+        "pain": "怕网购图文严重色差、买回来版型垮塌洗两次就变形",
+    },
+    "fitness_sports": {
+        "industry_cn": "健身瑜伽与运动场馆",
+        "sample_name": "燃点体态与力量训练馆",
+        "offer": "下班后小班体态塑形、一对一零基础安全力量课与减脂陪伴",
+        "payer": "想改善腰背不适的上班族、零基础想安全动起来的附近居民",
+        "years": "带训 8 年",
+        "price": "按月/按节清晰收费，不靠签长期死合同锁客",
+        "contact": "带一双干净运动鞋就能来先做一次动作评估体验",
+        "material": "学员真实动作发力细节、教练手把手纠偏动作、前后体态变化",
+        "pain": "怕一进来只让刷卡却没人真教、怕动作做错练伤膝盖腰椎",
+    },
+    "pet_service": {
+        "industry_cn": "宠物洗护与寄养门店",
+        "sample_name": "毛爪透明洗护宠物店",
+        "offer": "全程可看透明洗护吹毛、防应激温和美容与独立消毒寄养",
+        "payer": "把猫狗当家人、对店里卫生和手法极度在意的同城养宠人",
+        "years": "专做宠物洗护 7 年",
+        "price": "按体重毛量透明写清洗护加项标准，不临时坐地起价",
+        "contact": "发宠物照片与胆小习惯提前沟通，到店错峰安排减少应激",
+        "material": "进门前垫爪消毒细节、轻柔吹水修毛画面、独立洗护台透明环境",
+        "pain": "怕洗护过程粗暴吓坏猫狗、怕交叉传染皮肤病",
+    },
+    "medical_clinic": {
+        "industry_cn": "口腔护理与中医理疗诊所",
+        "sample_name": "杏林齿科与传统调理馆",
+        "offer": "细致无恐洁牙检查、能保尽量保真牙的方案与辨证温和调理",
+        "payer": "看重医生真实经验与耐心沟通的周边家庭、长辈和年轻患者",
+        "years": "一线接诊 16 年",
+        "price": "检查片子与处理步骤拍清讲明后再做决定，不强迫升级高价项目",
+        "contact": "有具体哪里不舒服先留言问清该挂哪一类检查，避免白跑一趟",
+        "material": "诊室一次性器械当面拆封、医生拿模型或草本原材大白话讲解",
+        "pain": "怕看小毛病被过度开发一堆昂贵项目、怕医生没讲清楚就动手",
+    },
+    "education_art": {
+        "industry_cn": "教培美育与琴棋书画馆",
+        "sample_name": "墨竹美育与器乐练习社",
+        "offer": "稳打基本功的少儿书画课堂、成人零基础钢琴吉他与陪练",
+        "payer": "希望孩子踏实学出真本事、不想瞎花钱考假证的本地家长",
+        "years": "一线授课 11 年",
+        "price": "小班固定老师跟到底，不靠营销课频繁换兼职老师",
+        "contact": "带孩子周末过来坐二十分钟试试手感与课堂氛围再决定",
+        "material": "老师亲自握笔示范落笔细节、教室安静练习过程与阶段前后作业对比",
+        "pain": "怕交了一整年费用没学出真变化、怕班里孩子太多老师顾不过来",
+    },
+    "local_lifestyle": {
+        "industry_cn": "花艺摄影与茶室民宿空间",
+        "sample_name": "南山小院茶宿与花艺馆",
+        "offer": "现包不烂尾主题花束、自然不摆拍写真跟拍与周末放空茶宿",
+        "payer": "过节送礼求体面不踩雷、想找真实好去处放松的本地熟人圈",
+        "years": "主理手作与空间 9 年",
+        "price": "实物用多少枝花/住几晚包含什么当场说清，不玩模糊精修加价套路",
+        "contact": "发你的预算和喜欢的色调风格，做好先拍实图给你看再发货或留房",
+        "material": "清晨挑选新鲜花枝剪刺特写、客房床品实拍与推窗见景的实景视频",
+        "pain": "怕花到手里蔫一半、怕照片全是网图滤镜、现场空间跟图完全两码事",
+    },
 }
 
 _SHOOTING_SUGGESTIONS = (
@@ -1098,7 +1197,7 @@ def run_entry_new_planning(
 
     shots = _build_episode_shots(first_item, pure_lines, track=track)
     shot_card_md = pipeline_dir / "shot_card.md"
-    eff_ind = industry if industry in ("general", "catering", "auto_repair") else "general"
+    eff_ind = industry if industry in INDUSTRY_DEFAULTS else "general"
     generate_shot_card(
         shot_card_md,
         title=first_item["title"],
@@ -1197,7 +1296,11 @@ def main() -> None:
     parser.add_argument("--pipeline-dir", required=True, type=Path, help="项目 pipeline 目录")
     parser.add_argument("--track", choices=["store", "creator"], default="store", help="账号方向：store(门店) / creator(个人博主)")
     parser.add_argument("--account-name", default="", help="建议或已有账号名称")
-    parser.add_argument("--industry", default="general", help="行业标识（如 general / catering / auto_repair）")
+    parser.add_argument(
+        "--industry",
+        default="general",
+        help="行业标识（general / catering / coffee_bakery / home_furnishing / auto_repair / beauty_salon / retail_apparel / fitness_sports / pet_service / medical_clinic / education_art / local_lifestyle）",
+    )
     parser.add_argument("--stage", type=int, choices=[1, 2, 3], default=1, help="账号成长阶段（1冷启动/2稳态成长/3成熟复购）")
     parser.add_argument("--offer", default="", help="主打卖点/产品或服务（客户要买什么）")
     parser.add_argument("--topic", default="", help="首轮聚焦话题")

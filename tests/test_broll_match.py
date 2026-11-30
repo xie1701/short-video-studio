@@ -280,6 +280,111 @@ class Step4SemanticSelectionTests(unittest.TestCase):
         self.assertEqual(r_match["tier"], "none", r_match)
         self.assertNotIn("饮早茶", BS.describe_clip(ext_no_desc))
 
+    def test_12_offline_store_industries_match_cleanly(self):
+        """全部 12 类高频线下实体门店行业（含家居展厅沙发红毯与美业汽修等）均能语义直击 hit。"""
+        cases = [
+            ("catering", "清晨市场带回的新鲜羊排，炭火现烤", "后厨烤架炉火旺，炭火烤鲜羊排滋滋冒油", ["羊排", "炭火"]),
+            ("coffee_bakery", "店里每杯手冲拿铁都是现磨现萃，配刚出炉牛角包", "吧台咖啡师给拿铁拉花，旁边烤炉面包出炉", ["咖啡", "拉花", "烘焙"]),
+            ("home_furnishing_welcome", "红毯从门口铺进来，横幅挂了一整排", "展厅入口铺设长红毯，上方悬挂欢迎横幅迎宾", ["红毯", "横幅", "展厅"]),
+            ("home_furnishing_sofa", "一张沙发一张沙发地坐，一块面料一块面料地摸，问脏了怎么擦", "顾客在展厅真皮沙发旁伸手触摸面料并擦拭实测耐脏", ["沙发", "面料", "体验"]),
+            ("home_furnishing_visit", "本地企业商会的企业家专门来到展厅参观", "企业商会一行企业家在家居馆门前交流考察", ["企业商会", "企业家", "展厅"]),
+            ("auto_repair", "车升上举升机，机油滤芯和新旧刹车片当面核对", "汽修车间举升机升起车辆，技师拆检刹车片与滤芯", ["举升机", "刹车片", "维修"]),
+            ("beauty_salon", "不推销办卡，用温和手法清洁补水做肩颈理疗", "美容师佩戴一次手套做面部补水护理与肩颈按摩", ["护理", "补水", "按摩"]),
+            ("retail_apparel", "这件羊绒大衣上身版型很挺，黄金首饰柜台当面称重", "顾客在试衣镜前试穿外套，旁边珠宝柜台称重手镯", ["大衣", "试穿", "手镯"]),
+            ("fitness_sports", "练哑铃卧推和瑜伽拉伸，私教一对一盯着动作", "健身房力量区私教指导会员做哑铃卧推与瑜伽拉伸", ["哑铃", "拉伸", "私教"]),
+            ("pet_service", "小猫小狗进店先洗吹吹毛，修毛台全程透明看得到", "美容台上宠物师轻柔为小狗洗澡吹毛并修毛", ["小狗", "洗澡", "吹毛"]),
+            ("medical_clinic", "牙科诊室里洗牙和正畸方案都先拿模型讲透，中医把脉抓药", "口腔诊室牙椅旁医生讲解正畸牙套，药柜抓中药", ["洗牙", "正畸", "中药"]),
+            ("education_art", "少儿书法练字和钢琴教室里老师手把手教运笔弹琴", "画室与钢琴教室内老师示范毛笔练字并辅导钢琴指法", ["书法", "练字", "钢琴"]),
+            ("local_lifestyle", "清晨现包玫瑰花束，影棚拍照修图，推窗见景的民宿茶室", "花店花艺师修剪玫瑰包花束，旁为民宿茶室窗景", ["花束", "花艺", "民宿"]),
+        ]
+        for ind, line, desc, tags in cases:
+            with self.subTest(industry=ind):
+                res = BM.score_clip(line, _clip(f"c_{ind}", desc, tags))
+                self.assertEqual(res["tier"], "hit", (ind, line, desc, res))
+                self.assertTrue(res["hits"], res)
+
+    def test_open_vocab_fallback_and_strict_zero_fabrication(self):
+        """冷门行业靠具象实词交集命中；空白/纯口水词依然严格判 none，绝不编依据。"""
+        r_hit = BM.score_clip(
+            "吉他琴颈弯了，师傅用六角扳手调弦距做维修",
+            _clip("guitar", "修琴工作台技师用扳手调节吉他琴颈并检查弦距", ["乐器调音"]),
+        )
+        self.assertEqual(r_hit["tier"], "hit", r_hit)
+        self.assertTrue(any("吉他" in h or "琴颈" in h for h in r_hit["hits"]), r_hit)
+
+        r_none_fluff = BM.score_clip(
+            "今天大家觉得这个事情其实挺不容易的，真的谢谢你们",
+            _clip("scene_fluff", "明亮门店里工作人员站立走动准备忙碌", ["现场"]),
+        )
+        self.assertEqual(r_none_fluff["tier"], "none", r_none_fluff)
+        self.assertEqual(r_none_fluff["hits"], [])
+
+    def test_agent_choice_04b_filename_sentence_id_and_anti_cheat(self):
+        """04b_broll_choice 支持原文件名与 sentence_id，并执行三项防伪检查才晋升 hit。"""
+        with tempfile.TemporaryDirectory() as td:
+            pipe = Path(td)
+            write_json(pipe / BM.AGENT_CHOICE_FILE, {
+                "clips": [
+                    {
+                        "sentence_id": "s1",
+                        "filename": "IMG_9001.MOV",
+                        "why": "亲眼看过画面，红衣师傅在桌前专注整理工具箱",
+                    },
+                    {
+                        "sentence_id": "s2",
+                        "filename": "IMG_9002.MOV",
+                        "why": "太短",  # 不满4个有效汉字 -> 不可晋升 hit
+                    },
+                ]
+            })
+            choices = BM.load_agent_choices(pipe)
+            pool = [
+                {
+                    "id": "m1",
+                    "filename": "IMG_9001.MOV",
+                    "normalized_mp4": "/tmp/norm_01_IMG_9001.mp4",
+                    "role": "b_roll",
+                    "duration_sec": 8.0,
+                    "description": "工坊木桌前老师傅整理工具箱细节",
+                    "scene_tags_zh": ["工坊", "整理"],
+                    "scene_labels_source": "agent",
+                },
+                {
+                    "id": "m2",
+                    "filename": "IMG_9002.MOV",
+                    "normalized_mp4": "/tmp/norm_02_IMG_9002.mp4",
+                    "role": "b_roll",
+                    "duration_sec": 8.0,
+                    "description": "空旷走廊静态画面",
+                    "scene_tags_zh": ["走廊"],
+                    "scene_labels_source": "agent",
+                },
+            ]
+            # 1. sentence_id + 原文件名精确命中，且带 >=4 汉字视觉理由 -> 晋升 hit 并保留 rule_score
+            m1 = BM.match_broll(
+                "我做这一行十九年了",
+                pool,
+                agent_choices=choices,
+                sentence_id="s1",
+            )
+            self.assertEqual(m1["clip"]["id"], "m1")
+            self.assertEqual(m1["source"], "agent")
+            self.assertEqual(m1["tier"], "hit", m1)
+            self.assertIn("rule_score", m1)
+            self.assertEqual(m1["rule_tier"], "none")
+            self.assertIn("看图核定对位", m1["why"])
+
+            # 2. 理由不足 4 字 -> 选到它但绝不伪造 hit
+            m2 = BM.match_broll(
+                "我心里很踏实",
+                pool,
+                agent_choices=choices,
+                sentence_id="s2",
+            )
+            self.assertEqual(m2["clip"]["id"], "m2")
+            self.assertEqual(m2["source"], "agent")
+            self.assertEqual(m2["tier"], "none", m2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,8 @@ CTA_MARKERS = (
     "评论区", "留言", "私信", "主页", "关注", "点赞", "收藏", "转发", "分享",
     "到店", "来店", "店里", "地址", "电话", "团购", "领券", "优惠", "活动",
     "找我", "咨询", "问我", "报我", "扫码", "下单", "预订", "预约",
+    "来坐坐", "随时来", "门一直开着", "欢迎来", "过来看看", "来看看", "来逛逛",
+    "来喝茶", "给你们泡茶", "给你泡茶", "请你喝茶", "喝杯茶", "来试试", "来尝尝", "来体验",
 )
 # 收尾类型（框架：金句 / 感悟 / 互动 / 人设）
 ENDING_TYPES = {
@@ -91,6 +93,10 @@ def analyze_ending(
     """
     live = [s for s in segments if not s.get("is_filler") and str(s.get("text") or "").strip()]
     tail = live[-tail_n:] if tail_n > 0 else []
+    if tail and len(live) > tail_n:
+        # 末段若含极短品牌落款，容易把带完整地址的到店邀约挤出 tail_n 窗口，总字数偏少时向前回看 1 句
+        if sum(len(_clean(str(s.get("text") or ""))) for s in tail) < 18:
+            tail = live[-(tail_n + 1):]
     marks = [classify_ending(str(s.get("text") or "")) for s in tail]
     has_cta = any(m["has_cta"] for m in marks)
     last_text = _clean(str(tail[-1].get("text") or "")) if tail else ""
@@ -139,7 +145,7 @@ def analyze_ending(
         })
     candidates.append({
         "type": "人设",
-        "text": "我这人做事实在，不合适的我会当场告诉你不合适，省得你白花钱。",
+        "text": "我这人做事实在，不合适会当场说，省得你白花钱。",
     })
     candidates.append({
         "type": "金句",
@@ -175,13 +181,14 @@ def best_card_text(plan: Dict[str, Any]) -> str:
 
 def fit_card_text(text: str, max_chars: int = 24) -> str:
     """尾卡一行字放不下就按标点断开，别在半句话中间剁（"…省" 这种最难看）。"""
-    s = str(text or "").strip()
+    s = str(text or "").strip().rstrip("。")
     if len(s) <= max_chars:
         return s
     head = s[:max_chars]
+    min_cut = min(max_chars // 2, max(4, max_chars // 3))
     for sep in ("；", "，", "——", "：", "、"):
         cut = head.rfind(sep)
-        if cut >= max_chars // 2:
+        if cut >= min_cut:
             return head[:cut]
     return head.rstrip("，。？！") + "…"
 
@@ -198,12 +205,19 @@ def split_card_text(text: str, max_chars: int = 18) -> tuple:
             head, tail = s.split(dash, 1)
             if head.strip() and tail.strip():
                 return (fit_card_text(head, max_chars + 6), tail.strip().rstrip("。"))
-    if len(s) <= max_chars:
-        return (s, "")
-    cut = s.rfind("，", 0, max_chars)
-    if cut >= max_chars // 2:
-        return (s[:cut], s[cut + 1:].strip().rstrip("。"))
-    return (fit_card_text(s, max_chars), "")
+    s_no_end = s.rstrip("。")
+    if len(s_no_end) <= max_chars:
+        return (s_no_end if s.endswith("。") else s, "")
+    best_cut = -1
+    for sep in ("；", "，", "。"):
+        cut = s_no_end.rfind(sep, 0, max_chars)
+        if cut >= 4 and cut > best_cut:
+            best_cut = cut
+    if best_cut >= 4:
+        main_line = s_no_end[:best_cut].strip()
+        sub_line = fit_card_text(s_no_end[best_cut + 1 :].strip(), max_chars)
+        return (main_line, sub_line)
+    return (fit_card_text(s_no_end, max_chars), "")
 
 
 def card_frames(plan: Dict[str, Any], total_frames: int, fps: int) -> tuple:

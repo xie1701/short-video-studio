@@ -153,6 +153,8 @@ DELIVERABLE_SYNC_FILES = (
     "10_animation_audit.json",
     "10_blind_review_pack.md",
     "10_action_strips.jpg",
+    "10_audit_preview.mp4",
+    "10_multimodal_audit.md",
     "10_code_verify_evidence.json",
     "00_code_spec.json",
     "SPEC.md",
@@ -1187,6 +1189,69 @@ def generate_action_strips(
         out_jpg.parent.mkdir(parents=True, exist_ok=True)
         sheet.save(out_jpg, format="JPEG", quality=88)
         return out_jpg
+
+
+def generate_multimodal_audit_preview(
+    video_path: Path,
+    out_mp4: Path,
+) -> Optional[Path]:
+    """压出一份轻量化音画同步审片版（360x640/640x360、10fps、64k 单声道），供完整看片审片。"""
+    if not video_path.is_file():
+        return None
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return None
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    vf = (
+        "scale='if(gt(iw,ih),640,360)':'if(gt(iw,ih),360,640)':force_original_aspect_ratio=decrease,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=10"
+    )
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path),
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-ac", "1",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    res = run_cmd(cmd, check=False, capture=True)
+    if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 0:
+        return out_mp4
+    return None
+
+
+def write_multimodal_audit_checklist(
+    pipeline_dir: Path,
+    preview_mp4: Optional[Path] = None,
+) -> Path:
+    """生成大白话整片看片自检清单（交付前须逐秒看完音画同步审片版并过 5 条红线）。"""
+    out_md = pipeline_dir / "10_multimodal_audit.md"
+    has_preview = bool(preview_mp4 and preview_mp4.is_file())
+    preview_line = (
+        f"- **音画审片轻量版**：`out/{preview_mp4.name}`（约 {preview_mp4.stat().st_size / 1024.0 / 1024.0:.2f} MB）"
+        if has_preview
+        else "- **音画审片轻量版**：待生成（可直接看 `out/output_final.mp4`）"
+    )
+    lines = [
+        "# 成片整片音画审片清单",
+        "",
+        preview_line,
+        "- **审片原则**：交付给老板前，必须打开上面的音画审片版从第 0 秒完整看到结尾，禁止只看拼图或抽帧放行。",
+        "",
+        "## 必过五条红线（有一条不达标就重剪）",
+        "",
+        "- [ ] **1. 同场一致性**：整条片子是否严格来自同一地点、同一主题？有没有错切进别的门店、住宅客厅、卧室、景区或无关样板？",
+        "- [ ] **2. 真假口型检查**：凡是画外配音叠加空镜或实拍的段落，画面里有没有出现人物闭不住嘴、静音对着镜头说话的穿帮镜头？",
+        "- [ ] **3. 文图与情绪匹配**：此时说话的内容和情绪（比如严肃踩坑、工艺讲解、轻松探店），跟画面里人物表情与事件是不是严丝合缝？",
+        "- [ ] **4. 画面干净度**：有没有横屏原片被竖着硬裁导致文字或物件缺半边？有没有原片自带字幕与新字幕重叠打架？片尾收尾卡片是否完整无省略号截断？",
+        "- [ ] **5. 节奏匹配主题**：镜头停留时长和切换快慢是不是贴合这条片子的气氛（探店/故事不乱快切，音效不刺耳喧宾夺主）？",
+        "",
+    ]
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+    return out_md
 
 
 # ------------------------------------------------------------------

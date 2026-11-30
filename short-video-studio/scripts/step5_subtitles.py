@@ -1561,14 +1561,18 @@ _STUTTER_DISCOURSE_2CHAR = frozenset({
 _ABAB_PREV_MODS = frozenset({"先", "再", "去", "来", "要", "想", "可以", "好好", "一起", "互相", "彼此", "多"})
 
 
-def _drop_filler_tokens(words: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """剔掉纯语气词与紧邻重复多字口误词（绝不误删逐字流中的数字、标点、字母与中文 AA/ABAB 叠词）。"""
+def _drop_filler_tokens(
+    words: List[Dict[str, Any]],
+    keep_chars: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """剔掉纯语气词与紧邻重复多字口误词（绝不误删逐字流中的数字、标点、字母、句内明确保留字与中文 AA/ABAB 叠词）。"""
+    keep_set = {str(ch) for ch in (keep_chars or ())}
     out: List[Dict[str, Any]] = []
     for w in words:
         t = str(w.get("word") or "").strip()
         if not t:
             continue
-        if t in _FILLER_WORDS:
+        if t in _FILLER_WORDS and t not in keep_set:
             continue
         if (
             out
@@ -1610,7 +1614,11 @@ def _drop_filler_tokens(words: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def _clean_word_tokens(raw_words: List[Dict[str, Any]], strip_punct: bool) -> List[Dict[str, Any]]:
+def _clean_word_tokens(
+    raw_words: List[Dict[str, Any]],
+    strip_punct: bool,
+    keep_chars: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
     """逐词清洗标点，并保护跨 token 拆分的数字小数点/时间冒号(如 '18:' + '30')不被误杀。"""
     if not strip_punct:
         out: List[Dict[str, Any]] = []
@@ -1620,7 +1628,7 @@ def _clean_word_tokens(raw_words: List[Dict[str, Any]], strip_punct: bool) -> Li
                 cw = dict(w)
                 cw["word"] = t
                 out.append(cw)
-        return _drop_filler_tokens(out)
+        return _drop_filler_tokens(out, keep_chars=keep_chars)
 
     out = []
     n = len(raw_words)
@@ -1681,7 +1689,7 @@ def _clean_word_tokens(raw_words: List[Dict[str, Any]], strip_punct: bool) -> Li
         if sent_end:
             cw["_sent_end"] = True
         out.append(cw)
-    return _drop_filler_tokens(out)
+    return _drop_filler_tokens(out, keep_chars=keep_chars)
 
 
 def fmt_ass_time(sec: float) -> str:
@@ -3226,7 +3234,8 @@ def split_sentence_into_chunks(
     """
     clean_fn = strip_display_punctuation if strip_punct else (lambda s: str(s or "").strip())
     raw_sent_text = str(sent.get("text") or "").strip()
-    words = _clean_word_tokens(list(sent.get("words") or []), strip_punct=strip_punct)
+    keep_fillers = sorted(set(raw_sent_text) & _FILLER_WORDS) if raw_sent_text else None
+    words = _clean_word_tokens(list(sent.get("words") or []), strip_punct=strip_punct, keep_chars=keep_fillers)
     # 字符级对齐修复 ASR 漏听/同音误听（「氛→氛围」「四大王→四大天王」「四大轩王→四大天王」）
     if strip_punct and raw_sent_text:
         words = _repair_words_from_script(words, raw_sent_text)
@@ -3801,8 +3810,9 @@ def _load_semantic_subtitle_override(
     flat_sids: List[str] = []
     for sent in audio_events.get("sentences") or []:
         sid = str(sent.get("id") or "s000")
-        s_words = _clean_word_tokens(list(sent.get("words") or []), strip_punct=strip_punct)
         s_txt = str(sent.get("text") or "").strip()
+        keep_fillers = sorted(set(s_txt) & _FILLER_WORDS) if s_txt else None
+        s_words = _clean_word_tokens(list(sent.get("words") or []), strip_punct=strip_punct, keep_chars=keep_fillers)
         if strip_punct and s_txt and s_words:
             s_words = _repair_words_from_script(s_words, s_txt)
         for w in s_words:

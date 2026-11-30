@@ -246,6 +246,100 @@ def correct_text(text: str, glossary: Dict[str, Any]) -> Tuple[str, List[Tuple[s
     return out, applied
 
 
+_WORD_PUNCT_RE = re.compile(r"[，,。！？!?、；;：:\s]+")
+
+
+def _clean_token_chars(text: str) -> str:
+    return _WORD_PUNCT_RE.sub("", str(text or ""))
+
+
+def _sync_words_with_replacements(
+    words: List[Any],
+    applied: Sequence[Tuple[str, str]],
+) -> List[Any]:
+    """把文本纠错 (a -> b) 同步落回 `words` 词元列表（兼容单字切分与多字词切分）。"""
+    out: List[Any] = [dict(w) if isinstance(w, dict) else w for w in words]
+    for a, b in applied:
+        if not a:
+            continue
+        single_hit = False
+        for w in out:
+            if not isinstance(w, dict):
+                continue
+            wt = str(w.get("word") or "")
+            if wt and a in wt:
+                w["word"] = wt.replace(a, b)
+                single_hit = True
+        if single_hit:
+            continue
+
+        a_clean = _clean_token_chars(a)
+        b_clean = _clean_token_chars(b)
+        if not a_clean or not b_clean or a_clean == b_clean:
+            continue
+
+        search_from = 0
+        for _ in range(len(out) + 1):
+            spans: List[Tuple[int, int, int, str]] = []
+            cursor = 0
+            for idx, w in enumerate(out):
+                if not isinstance(w, dict):
+                    continue
+                tc = _clean_token_chars(str(w.get("word") or ""))
+                spans.append((idx, cursor, cursor + len(tc), tc))
+                cursor += len(tc)
+            joined = "".join(item[3] for item in spans)
+            pos = joined.find(a_clean, search_from)
+            if pos < 0:
+                break
+            match_end = pos + len(a_clean)
+            hit_spans = [
+                sp for sp in spans if sp[3] and max(sp[1], pos) < min(sp[2], match_end)
+            ]
+            if not hit_spans:
+                break
+            first_idx, last_idx = hit_spans[0][0], hit_spans[-1][0]
+            if last_idx - first_idx + 1 != len(hit_spans):
+                # 中间夹着非 dict 项，安全跳过本位置避免破坏结构
+                search_from = match_end
+                continue
+            slice_tokens = [out[i] for i in range(first_idx, last_idx + 1)]
+            slice_clean = joined[hit_spans[0][1] : hit_spans[-1][2]]
+            prefix = slice_clean[: pos - hit_spans[0][1]]
+            suffix = slice_clean[match_end - hit_spans[0][1] :]
+            new_chars = prefix + b_clean + suffix
+
+            if len(new_chars) == len(slice_tokens):
+                for offset, tok in enumerate(slice_tokens):
+                    tok["word"] = new_chars[offset]
+                search_from = hit_spans[0][1] + len(prefix) + len(b_clean)
+            else:
+                has_t = all(("start_sec" in t and "end_sec" in t) for t in slice_tokens)
+                t0 = float(slice_tokens[0].get("start_sec") or 0.0) if has_t else 0.0
+                t1 = float(slice_tokens[-1].get("end_sec") or t0) if has_t else 0.0
+                n = len(new_chars)
+                new_toks: List[Dict[str, Any]] = []
+                for k in range(n):
+                    src = slice_tokens[min(len(slice_tokens) - 1, int(k * len(slice_tokens) / n))]
+                    nt = dict(src)
+                    nt["word"] = new_chars[k]
+                    if has_t:
+                        nt["start_sec"] = (
+                            slice_tokens[0]["start_sec"]
+                            if k == 0
+                            else round(t0 + (t1 - t0) * (k / n), 4)
+                        )
+                        nt["end_sec"] = (
+                            slice_tokens[-1]["end_sec"]
+                            if k == n - 1
+                            else round(t0 + (t1 - t0) * ((k + 1) / n), 4)
+                        )
+                    new_toks.append(nt)
+                out[first_idx : last_idx + 1] = new_toks
+                search_from = hit_spans[0][1] + len(prefix) + len(b_clean)
+    return out
+
+
 def apply_to_transcript(segments: Iterable[Dict[str, Any]], glossary: Dict[str, Any]) -> List[Dict[str, Any]]:
     """对整篇转写做纠错：改 text、改 words，逐句留痕（asr_corrections）。"""
     log: List[Dict[str, Any]] = []
@@ -260,17 +354,9 @@ def apply_to_transcript(segments: Iterable[Dict[str, Any]], glossary: Dict[str, 
             continue
         seg["text"] = new
         seg["text_before_glossary"] = old
-        # words 是字幕的落字与时间来源，必须同步改；同一替换通常落在单个词里
-        for w in seg.get("words") or []:
-            if not isinstance(w, dict):
-                continue  # 防御：有的上游把 words 写成纯字符串列表
-            wt = str(w.get("word") or "")
-            if not wt:
-                continue
-            for a, b in applied:
-                if a in wt:
-                    w["word"] = wt.replace(a, b)
-                    wt = str(w["word"])
+        # words 是字幕的落字与时间来源，必须同步改；同时兼容 Whisper 词段与 SenseVoice 单字词元
+        if seg.get("words"):
+            seg["words"] = _sync_words_with_replacements(list(seg["words"]), applied)
         seg["asr_corrections"] = [{"from": a, "to": b} for a, b in applied]
         log.append({"id": seg.get("id"), "from": old, "to": new, "corrections": seg["asr_corrections"]})
     return log

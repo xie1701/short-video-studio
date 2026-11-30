@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=1080, height=1920, initial-scale=1.0" />
-<title>SVS V11 30fps Motion Stage</title>
+<title>SVS V12 30fps Motion Stage</title>
 <style>
   @font-face {
     font-family: "SVS-Sans";
@@ -58,7 +58,7 @@
   .font-oblique { font-family: "SVS-Oblique", "SVS-Sans", sans-serif; }
   .font-hand { font-family: "SVS-Hand", "SVS-Serif-Bold", cursive; }
 
-  /* 细腻炭墨底与纸质纹理底 */
+  /* 细腻炭墨底与纸质纹理底（传统风格兼容层） */
   .bg-charcoal {
     position: absolute; inset: 0;
     background:
@@ -120,6 +120,7 @@
 </head>
 <body>
 <div id="stage"></div>
+<script src="./opus_styles.js"></script>
 <script>
 (async function () {
   const params = new URLSearchParams(location.search);
@@ -129,15 +130,18 @@
     const res = await fetch("./" + jobFile);
     cfg = await res.json();
   } catch (e) {
-    cfg = { kind: "typewriter_quote", dur: 2.5, title: "核心真相", lines: ["核心观点拆解", "关键细节实录"] };
+    cfg = { kind: "typewriter_quote", dur: 3.2, title: "核心真相", lines: ["核心观点拆解", "关键细节实录"] };
   }
 
-  const DUR = Math.max(0.4, Number(cfg.dur || 2.8));
+  const DUR = Math.max(0.4, Number(cfg.dur || 3.2));
   const STAGE = document.getElementById("stage");
   window.__SVS_STAGE_META = { width: 1080, height: 1920, fps: Number(cfg.fps || 30), duration: DUR };
   window.DUR = DUR;
 
-  // ── 确定性缓动函数（纯函数，绝无 CSS transition / requestAnimationFrame 状态泄漏）──
+  const OS = window.OpusStyles || null;
+  const SAFE_Y_MAX = OS ? OS.SUBTITLE_SAFE_Y_MAX : 1160;
+
+  // ── 确定性缓动与辅助函数（纯函数，无壁钟/无状态泄漏）──
   const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
   const lerp = (a, b, t) => a + (b - a) * clamp(t);
   const easeOutCubic = (x) => 1 - Math.pow(1 - clamp(x), 3);
@@ -148,6 +152,19 @@
   };
   const prog = (t, t0, span) => clamp((t - t0) / Math.max(0.001, span));
   const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const safeStampText = (explicitStamp, titleStr, fallbackTag = "要点") => {
+    const st = String(explicitStamp || "").trim();
+    if (st) return st;
+    const cleanT = String(titleStr || "").trim().replace(/[，。！？、,.!?；;：“”‘’（）()\s]+/g, "");
+    const chars = Array.from(cleanT);
+    if (chars.length >= 1 && chars.length <= 4) return cleanT;
+    return fallbackTag;
+  };
+  const stagger = (t, idx, t0 = 0.08, step = 0.10, presetId = null) => {
+    if (OS && presetId) return OS.staggerProgress(t, idx, t0, step, presetId);
+    if (OS) return OS.dampedSpring(t, t0 + idx * step, 2.25, 0.60);
+    return easeOutBack(prog(t, t0 + idx * step, 0.36), 1.3);
+  };
 
   const fontClass = (role) => {
     const r = String(role || cfg.font_role || "sans");
@@ -158,6 +175,43 @@
     return "font-sans";
   };
 
+  const OPUS_ID = OS && cfg.opus_style ? OS.normalizePresetId(cfg.opus_style) : null;
+  const PRESET = OS && OPUS_ID ? OS.getPreset(OPUS_ID) : null;
+
+  function renderOpusBgHtml(useCanvas) {
+    if (!useCanvas || !PRESET) return "";
+    return '<canvas id="opus-bg" width="1080" height="1920" style="position:absolute;inset:0;pointer-events:none;z-index:0;"></canvas>';
+  }
+
+  function buildOpusHeaderChip(labelText, preset) {
+    const rawLbl = String(labelText || "").trim();
+    if (!rawLbl || !preset) return "";
+    const lbl = esc(rawLbl);
+    if (preset.id === "ink_wash") {
+      return `<div style="display:inline-flex;align-items:center;gap:12px;">
+        <span class="font-serif" style="padding:6px 14px;border:3px solid #B02E22;color:#B02E22;background:rgba(253,250,242,0.92);font-size:26px;letter-spacing:3px;border-radius:4px;">${lbl}</span>
+      </div>`;
+    }
+    if (preset.id === "swiss_motion") {
+      return `<div style="display:inline-flex;align-items:center;">
+        <span class="font-sans" style="padding:7px 18px;background:#E30613;color:#FFFFFF;font-size:26px;letter-spacing:3px;">${lbl}</span>
+      </div>`;
+    }
+    if (preset.id === "blueprint") {
+      return `<div style="display:inline-flex;align-items:center;gap:12px;">
+        <span class="font-sans" style="padding:6px 18px;border:2px solid #E7F0F9;color:#E7F0F9;background:rgba(20,44,96,0.90);font-size:25px;letter-spacing:3px;border-radius:4px;">${lbl}</span>
+      </div>`;
+    }
+    if (preset.id === "sketchnote") {
+      return `<div style="display:inline-flex;align-items:center;">
+        <span class="font-hand" style="padding:8px 24px;background:#FFCD28;color:#1E1E22;border:3px solid #1E1E22;border-radius:12px;font-size:30px;letter-spacing:2px;box-shadow:4px 5px 0 rgba(82,82,92,0.22);">${lbl}</span>
+      </div>`;
+    }
+    return `<div style="display:inline-flex;align-items:center;gap:10px;">
+      <span class="font-sans" style="padding:7px 20px;border-radius:8px;background:${preset.accentHex};color:${preset.accentTextHex};font-size:26px;letter-spacing:2px;">${lbl}</span>
+    </div>`;
+  }
+
   // 构建各模板 DOM 骨架，并返回纯函数 updater(t)
   function buildScene() {
     const kind = String(cfg.kind || "typewriter_quote");
@@ -166,56 +220,147 @@
     const subtitle = String(cfg.subtitle || "").trim();
     const lines = Array.isArray(cfg.lines) && cfg.lines.length ? cfg.lines.map(String) : [title || "核心要点"];
     const items = Array.isArray(cfg.items) ? cfg.items : [];
-    const accent = String(cfg.accent || "#FFE14D");
-    const accent2 = String(cfg.accent2 || "#EF4444");
-    const fg = String(cfg.fg || "#F8FAFC");
+    const accent = String(cfg.accent || (PRESET ? PRESET.accentHex : "#FFE14D"));
+    const accent2 = String(cfg.accent2 || (PRESET ? PRESET.accent2Hex : "#EF4444"));
+    const fg = String(cfg.fg || (PRESET ? PRESET.inkHex : "#F8FAFC"));
     const opaque = cfg.opaque !== false;
-    const fCls = fontClass(cfg.font_role);
+    const fCls = fontClass(cfg.font_role || (PRESET ? PRESET.fontRole : "sans"));
     const outFadeStart = Math.max(DUR - 0.16, DUR * 0.92);
+    const topSafeY = Number(cfg.top_safe_y || 0);
+    const safeTopFloor = topSafeY > 180 ? topSafeY + 18 : 0;
 
     // ════════════════════════════════════════════════════════════════════════
-    // 1) 真 30fps 逐字打字机引语卡（style_03 / 14 / 16 / 18 / 20）
+    // 1) 真 30fps 引语卡（typewriter_quote）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "typewriter_quote") {
       const isBlurOverlay = !opaque || variant === "s16_blur_dark_typewriter" || variant === "s18_blur_white_strip";
       const isStrip = variant === "s18_blur_white_strip";
-      const bgHtml = isBlurOverlay ? "" : `<div class="${variant.startsWith("s20") ? "bg-guofeng" : "bg-charcoal"}"></div>`;
       if (isStrip) {
-        // style_18: 虚化暗底左侧大白序号 + 白色圆角暗红引号条动态滑出+逐字显现
+        const pillBg = PRESET ? PRESET.surfaceBg : "rgba(252,252,254,0.96)";
+        const pillBorderCol = PRESET ? PRESET.accentHex : accent2;
+        const pillTxtCol = PRESET && !PRESET.isLight ? "#E7F0F9" : "#B91C1C";
+        const stripLbl = String(cfg.kicker || title || "").trim();
+        const stripHeader = PRESET
+          ? (stripLbl ? `<div style="margin-bottom:16px;">${buildOpusHeaderChip(stripLbl, PRESET)}</div>` : "")
+          : `<div id="tw-ord" class="font-serif stroke-mid" style="font-size:84px;color:#FFFFFF;letter-spacing:4px;margin-bottom:26px;opacity:0;">${esc(title || "核心洞察")}</div>`;
+        const stripTop = Math.max(430, safeTopFloor);
         STAGE.innerHTML = `
-          ${bgHtml}
-          <div id="tw-wrap" style="position:absolute;left:96px;top:490px;width:888px;">
-            <div id="tw-ord" class="font-serif stroke-mid" style="font-size:84px;color:#FFFFFF;letter-spacing:4px;margin-bottom:26px;opacity:0;">${esc(title || "核心洞察")}</div>
-            <div id="tw-pill" style="display:inline-block;max-width:860px;background:rgba(252,252,254,0.96);border-left:10px solid ${accent2};border-radius:14px;padding:24px 36px;box-shadow:0 18px 42px rgba(0,0,0,0.45);transform-origin:left center;opacity:0;">
-              <div id="tw-body" class="font-sans" style="font-size:52px;line-height:1.38;color:#B91C1C;letter-spacing:1px;"></div>
+          <div id="tw-wrap" style="position:absolute;left:90px;top:${stripTop}px;width:900px;z-index:2;">
+            ${PRESET ? `<div id="tw-ord" style="opacity:0;">${stripHeader}</div>` : stripHeader}
+            <div id="tw-pill" style="display:inline-block;max-width:880px;background:${pillBg};border-left:10px solid ${pillBorderCol};border:2px solid ${PRESET ? PRESET.surfaceBorder : "rgba(255,255,255,0.4)"};border-left-width:10px;border-radius:${PRESET ? PRESET.cardRadius : "14px"};padding:26px 36px;box-shadow:0 18px 42px rgba(0,0,0,0.42);transform-origin:left center;opacity:0;">
+              <div id="tw-body" class="${PRESET ? fontClass(PRESET.fontRole) : "font-sans"}" style="font-size:50px;line-height:1.42;color:${pillTxtCol};letter-spacing:1px;"></div>
             </div>
           </div>`;
-        const fullTxt = "“" + lines.join("，").slice(0, 26) + "”";
+        const fullTxt = "“" + lines.join("，").slice(0, 28) + "”";
         const ordEl = document.getElementById("tw-ord");
         const pillEl = document.getElementById("tw-pill");
         const bodyEl = document.getElementById("tw-body");
         return (t) => {
-          const p0 = easeOutBack(prog(t, 0.02, 0.34));
-          ordEl.style.opacity = clamp(prog(t, 0.02, 0.24));
-          ordEl.style.transform = `translateY(${lerp(36, 0, p0)}px)`;
-          const p1 = easeOutExpo(prog(t, 0.16, 0.40));
-          pillEl.style.opacity = clamp(prog(t, 0.16, 0.22));
-          pillEl.style.transform = `scaleX(${lerp(0.25, 1, p1)}) translateX(${lerp(-28, 0, p1)}px)`;
-          const tp = prog(t, 0.24, Math.min(1.5, DUR * 0.58));
+          if (ordEl) {
+            const p0 = stagger(t, 0, 0.02, 0.08, OPUS_ID);
+            ordEl.style.opacity = clamp(prog(t, 0.02, 0.24));
+            ordEl.style.transform = `translateY(${lerp(32, 0, p0)}px)`;
+          }
+          const p1 = easeOutExpo(prog(t, 0.14, 0.38));
+          pillEl.style.opacity = clamp(prog(t, 0.14, 0.22));
+          pillEl.style.transform = `scaleX(${lerp(0.28, 1, p1)}) translateX(${lerp(-24, 0, p1)}px)`;
+          const tp = prog(t, 0.20, Math.min(1.5, DUR * 0.58));
           const n = Math.max(1, Math.round(fullTxt.length * tp));
           const blink = Math.floor(t * 2.8) % 2 === 0 ? 1 : 0.12;
-          bodyEl.innerHTML = `${esc(fullTxt.slice(0, n))}<span style="display:inline-block;width:6px;height:46px;background:${accent2};margin-left:8px;vertical-align:-6px;opacity:${blink};"></span>`;
+          bodyEl.innerHTML = `${esc(fullTxt.slice(0, n))}<span style="display:inline-block;width:6px;height:44px;background:${pillBorderCol};margin-left:8px;vertical-align:-6px;opacity:${blink};"></span>`;
         };
       }
 
-      // 标准电影感逐行逐字打字机（复刻 style_16 / 03 / 14 / 20）
-      const isLeftAlign = variant === "s16_blur_dark_typewriter" || variant === "s03_black_typewriter";
-      const topY = variant === "s03_black_typewriter" ? 450 : 410;
       const citation = String(cfg.citation || "").trim();
       const dispLines = lines.slice(0, 5).map((s, i) => (i === 0 ? "“" + s : s));
       if (dispLines.length) dispLines[dispLines.length - 1] += "”";
       const totalChars = dispLines.reduce((a, b) => a + b.length, 0);
 
+      // 启用 Opus 美学预设：用纸纹/晒图/灯箱卡片重做引语卡（告别单调纯黑+大黄字）
+      if (PRESET) {
+        const useCanvasBg = !isBlurOverlay;
+        const cardSurface = isBlurOverlay
+          ? (PRESET.isLight ? "rgba(250, 249, 245, 0.92)" : "rgba(18, 42, 92, 0.88)")
+          : PRESET.surfaceBg;
+        const txtCol = PRESET.inkHex;
+        const subCol = PRESET.subInkHex;
+        const accCol = PRESET.accentHex;
+        const chipLbl = String(cfg.kicker || title || "").trim();
+        const headerChipHtml = chipLbl ? buildOpusHeaderChip(chipLbl, PRESET) : "";
+        const stampTxt = safeStampText(cfg.stamp_text, title, "要点");
+        const stampHtml = OS ? OS.buildSealOrStampHtml(PRESET.id, stampTxt) : "";
+        const headerAlign = headerChipHtml ? "space-between" : "flex-end";
+        const headerRowHtml = (headerChipHtml || stampHtml)
+          ? `<div style="display:flex;align-items:center;justify-content:${headerAlign};margin-bottom:26px;">
+              ${headerChipHtml}
+              ${stampHtml}
+            </div>`
+          : "";
+        const cardTop = Math.max(isBlurOverlay ? 310 : 270, safeTopFloor);
+        const cardMaxH = Math.max(320, SAFE_Y_MAX - cardTop - 28); // 保证 y < 1160 硬隔离
+        const hasFooter = Boolean(subtitle || citation);
+        const footerHtml = hasFooter
+          ? `<div id="tw-cite" class="font-serif-bold" style="margin-top:26px;padding-top:18px;border-top:1.5px dashed ${PRESET.surfaceBorder};display:flex;justify-content:space-between;align-items:center;font-size:30px;color:${subCol};letter-spacing:2px;opacity:0;">
+              <span>${esc(subtitle)}</span>
+              <span style="color:${accCol};">${esc(citation)}</span>
+            </div>`
+          : "";
+
+        STAGE.innerHTML = `
+          ${renderOpusBgHtml(useCanvasBg)}
+          <div id="tw-card" style="position:absolute;left:76px;top:${cardTop}px;width:928px;max-height:${cardMaxH}px;background:${cardSurface};border:2.5px solid ${PRESET.surfaceBorder};border-radius:${PRESET.cardRadius};padding:42px 46px;box-shadow:${PRESET.shadowCss};z-index:2;overflow:hidden;">
+            ${headerRowHtml}
+            <div id="tw-accent-bar" style="width:120px;height:5px;border-radius:3px;background:${accCol};margin-bottom:28px;transform-origin:left center;"></div>
+            <div style="display:flex;align-items:flex-start;gap:18px;">
+              <div class="font-serif" style="font-size:96px;line-height:0.85;color:${accCol};opacity:0.85;flex-shrink:0;">“</div>
+              <div id="tw-lines" class="${fontClass(PRESET.fontRole)}" style="font-size:${totalChars > 34 ? 44 : 52}px;line-height:1.52;color:${txtCol};letter-spacing:1.5px;flex:1;"></div>
+            </div>
+            ${footerHtml}
+          </div>`;
+
+        const cardEl = document.getElementById("tw-card");
+        const barEl = document.getElementById("tw-accent-bar");
+        const linesEl = document.getElementById("tw-lines");
+        const citeEl = document.getElementById("tw-cite");
+        const typeEnd = Math.min(DUR * 0.62, Math.max(1.2, totalChars * 0.045));
+        const initChars = Math.min(totalChars, Math.max(4, Math.round(totalChars * 0.18)));
+
+        return (t) => {
+          const cpCard = stagger(t, 0, 0.0, 0.08, OPUS_ID);
+          cardEl.style.opacity = clamp(0.88 + 0.12 * prog(t, 0.0, 0.18));
+          cardEl.style.transform = `translateY(${lerp(18, 0, cpCard)}px) scale(${lerp(0.97, 1, cpCard)})`;
+
+          const bp = easeOutExpo(prog(t, 0.02, 0.30));
+          barEl.style.transform = `scaleX(${Math.max(0.28, bp)})`;
+
+          const tp = prog(t, 0.03, Math.max(0.5, typeEnd - 0.03));
+          let rem = Math.max(initChars, Math.round(initChars + (totalChars - initChars) * tp));
+          const blink = Math.floor(t * 2.6) % 2 === 0 ? 0.95 : 0.10;
+          const cursorSpan = `<span style="display:inline-block;width:16px;height:${totalChars > 34 ? 40 : 48}px;background:${accCol};margin-left:8px;vertical-align:-7px;border-radius:2px;opacity:${blink};"></span>`;
+          let html = "";
+          let placedCursor = false;
+          for (let i = 0; i < dispLines.length; i++) {
+            const ln = dispLines[i];
+            if (rem <= 0) break;
+            const take = Math.min(ln.length, rem);
+            rem -= take;
+            const isLastShown = rem <= 0 || i === dispLines.length - 1;
+            const curStr = isLastShown && !placedCursor ? ((placedCursor = true), cursorSpan) : "";
+            html += `<div style="margin-bottom:10px;">${esc(ln.slice(0, take))}${curStr}</div>`;
+          }
+          linesEl.innerHTML = html;
+
+          if (citeEl) {
+            const cp = easeOutCubic(prog(t, typeEnd * 0.75, 0.38));
+            citeEl.style.opacity = cp;
+          }
+        };
+      }
+
+      // 传统保留契约路径（style_03 / style_17 等未启用 opus_style 时）
+      const bgHtml = isBlurOverlay ? "" : `<div class="${variant.startsWith("s20") ? "bg-guofeng" : "bg-charcoal"}"></div>`;
+      const isLeftAlign = variant === "s16_blur_dark_typewriter" || variant === "s03_black_typewriter";
+      const topY = Math.max(variant === "s03_black_typewriter" ? 450 : 410, safeTopFloor);
       STAGE.innerHTML = `
         ${bgHtml}
         <div id="tw-box" style="position:absolute;left:98px;top:${topY}px;width:884px;text-align:${isLeftAlign ? "left" : "center"};">
@@ -261,10 +406,10 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 2) style_15 原母本真魂：米白纸底大纲清单白板（左上圆窗 + 英文拼音副标 + 逐条条目）
+    // 2) 纸底大纲清单白板 / 工程要点卡（paper_outline_whiteboard）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "paper_outline_whiteboard") {
-      const pySub = String(cfg.pinyin_sub || subtitle || "CORE FRAMEWORK").toUpperCase();
+      const pySub = String(cfg.pinyin_sub || subtitle || "").trim().toUpperCase();
       const bullets = items.length
         ? items.slice(0, 4)
         : lines.slice(0, 3).map((ln, i) => ({
@@ -276,28 +421,43 @@
       const cy = Number(cfg.circle_cy || 216);
       const cr = Number(cfg.circle_r || 106);
 
+      const useOpusPaper = Boolean(PRESET && PRESET.isLight);
+      const ringBorderCol = useOpusPaper ? PRESET.inkHex : "#262932";
+      const headInk = useOpusPaper ? PRESET.inkHex : "#181A20";
+      const subInk = useOpusPaper ? PRESET.subInkHex : "#646B7A";
+      const cardBg = useOpusPaper ? PRESET.surfaceBg : "rgba(255,255,255,0.88)";
+      const cardBd = useOpusPaper ? PRESET.surfaceBorder : "rgba(24,26,32,0.12)";
+      const activeAcc = useOpusPaper ? PRESET.accentHex : "#C88A16";
+      const activeBg = useOpusPaper && PRESET.id === "sketchnote" ? "rgba(255, 248, 214, 0.96)" : "rgba(255,252,242,0.96)";
+      const isFourItems = bullets.length >= 4;
+      const poHeadTop = Math.max(368, safeTopFloor);
+      const poListTop = safeTopFloor
+        ? Math.max(isFourItems ? 560 : 608, poHeadTop + (pySub ? 186 : 148))
+        : (isFourItems ? 566 : 608);
+      const poListMaxH = Math.max(340, SAFE_Y_MAX - poListTop - 24);
+      const poGapPx = isFourItems ? 16 : (safeTopFloor ? 20 : 34);
+      const poPadCss = isFourItems ? "18px 28px" : (safeTopFloor ? "20px 28px" : "24px 32px");
+      const poItemFs = isFourItems ? 42 : 46;
+      const poOrdFs = isFourItems ? 44 : 48;
+
       STAGE.innerHTML = `
-        <div class="bg-paper"></div>
-        <div class="paper-grain"></div>
-        <!-- 左上角主播圆形小窗细框（留洞交由 FFmpeg 叠实拍圆窗） -->
-        <div id="po-ring" style="position:absolute;left:${cx - cr - 8}px;top:${cy - cr - 8}px;width:${(cr + 8) * 2}px;height:${(cr + 8) * 2}px;border-radius:50%;border:5px solid #262932;box-shadow:0 12px 32px rgba(0,0,0,0.16);opacity:1;"></div>
-        <!-- 顶部纸张页眉装饰线 -->
-        <div id="po-head" style="position:absolute;left:72px;top:368px;width:936px;text-align:center;opacity:1;">
-          <div class="font-sans" style="font-size:${(title || "").length >= 8 ? 64 : 82}px;color:#181A20;letter-spacing:4px;line-height:1.15;">${esc(title || "核心三要素")}</div>
-          <div class="font-sans" style="margin-top:16px;font-size:28px;color:#646B7A;letter-spacing:5px;font-weight:700;">${esc(pySub)}</div>
-          <div id="po-rule" style="margin:26px auto 0 auto;width:360px;height:4px;background:linear-gradient(90deg,transparent,#1E222B,transparent);transform-origin:center;"></div>
+        ${useOpusPaper ? renderOpusBgHtml(true) : '<div class="bg-paper"></div><div class="paper-grain"></div>'}
+        <div id="po-ring" style="position:absolute;left:${cx - cr - 8}px;top:${cy - cr - 8}px;width:${(cr + 8) * 2}px;height:${(cr + 8) * 2}px;border-radius:50%;border:5px solid ${ringBorderCol};box-shadow:0 12px 32px rgba(0,0,0,0.14);opacity:1;z-index:2;"></div>
+        <div id="po-head" style="position:absolute;left:72px;top:${poHeadTop}px;width:936px;text-align:center;opacity:1;z-index:2;">
+          <div class="${useOpusPaper ? fontClass(PRESET.fontRole) : "font-sans"}" style="font-size:${(title || "").length >= 8 ? 64 : 80}px;color:${headInk};letter-spacing:4px;line-height:1.15;">${esc(title || "核心三要素")}</div>
+          ${pySub ? `<div class="font-sans" style="margin-top:16px;font-size:26px;color:${subInk};letter-spacing:5px;font-weight:700;">${esc(pySub)}</div>` : ""}
+          <div id="po-rule" style="margin:24px auto 0 auto;width:380px;height:5px;background:linear-gradient(90deg,transparent,${activeAcc},transparent);transform-origin:center;"></div>
         </div>
-        <!-- 逐条展开的大纲条目区 -->
-        <div id="po-list" style="position:absolute;left:108px;top:620px;width:864px;">
+        <div id="po-list" style="position:absolute;left:96px;top:${poListTop}px;width:888px;max-height:${poListMaxH}px;overflow:hidden;z-index:2;">
           ${bullets
             .map(
               (b, idx) => `
-            <div id="po-item-${idx}" style="margin-bottom:44px;padding:28px 34px;border-radius:18px;background:rgba(255,255,255,0.88);border:2px solid rgba(24,26,32,0.12);box-shadow:0 10px 26px rgba(24,26,32,0.06);opacity:${idx === 0 ? 0.92 : 0};">
+            <div id="po-item-${idx}" style="margin-bottom:${poGapPx}px;padding:${poPadCss};border-radius:${useOpusPaper ? PRESET.cardRadius : "18px"};background:${cardBg};border:2.5px solid ${cardBd};box-shadow:${useOpusPaper ? PRESET.shadowCss : "0 10px 26px rgba(24,26,32,0.06)"};opacity:${idx === 0 ? 0.94 : 0};">
               <div style="display:flex;align-items:baseline;gap:14px;">
-                <span class="font-serif" style="font-size:50px;color:#C88A16;flex-shrink:0;">${esc(b.ord || `${idx + 1}、`)}</span>
-                <span class="font-sans" style="font-size:50px;color:#181A20;line-height:1.35;letter-spacing:1px;">${esc(b.text || b)}</span>
+                <span class="font-serif" style="font-size:${poOrdFs}px;color:${useOpusPaper && PRESET.id === "sketchnote" ? "#D97706" : activeAcc};flex-shrink:0;">${esc(b.ord || `${idx + 1}、`)}</span>
+                <span class="font-sans" style="font-size:${poItemFs}px;color:${headInk};line-height:1.32;letter-spacing:1px;">${esc(b.text || b)}</span>
               </div>
-              ${b.sub ? `<div class="font-serif-bold" style="margin-top:12px;margin-left:78px;font-size:34px;color:#525866;">${esc(b.sub)}</div>` : ""}
+              ${b.sub ? `<div class="font-serif-bold" style="margin-top:10px;margin-left:76px;font-size:32px;color:${subInk};">${esc(b.sub)}</div>` : ""}
             </div>`
             )
             .join("")}
@@ -307,7 +467,7 @@
       const headEl = document.getElementById("po-head");
       const ruleEl = document.getElementById("po-rule");
       const itemEls = bullets.map((_, idx) => document.getElementById(`po-item-${idx}`));
-      const stagger = Math.min(0.45, (DUR * 0.48) / Math.max(1, bullets.length));
+      const staggerSpan = Math.min(0.42, (DUR * 0.48) / Math.max(1, bullets.length));
 
       return (t) => {
         const rp = easeOutBack(prog(t, 0.0, 0.30));
@@ -320,37 +480,53 @@
         ruleEl.style.transform = `scaleX(${lerp(0.65, 1, easeOutExpo(prog(t, 0.0, 0.32)))})`;
 
         itemEls.forEach((el, idx) => {
-          const t0 = idx * stagger;
-          const ip = easeOutBack(prog(t, t0, 0.32), 1.2);
-          el.style.opacity = idx === 0 ? clamp(0.90 + 0.10 * prog(t, 0.0, 0.18)) : clamp(prog(t, t0, 0.22));
-          el.style.transform = `translateX(${lerp(idx === 0 ? -14 : -36, 0, ip)}px)`;
-          const active = t >= t0 && (idx === itemEls.length - 1 || t < t0 + stagger * 1.15);
-          el.style.borderColor = active ? "rgba(200,138,22,0.85)" : "rgba(24,26,32,0.12)";
-          el.style.background = active ? "rgba(255,252,242,0.96)" : "rgba(255,255,255,0.88)";
+          const t0 = idx * staggerSpan;
+          const ip = stagger(t, idx, 0.0, staggerSpan, OPUS_ID);
+          el.style.opacity = idx === 0 ? clamp(0.92 + 0.08 * prog(t, 0.0, 0.18)) : clamp(prog(t, t0, 0.22));
+          el.style.transform = `translateX(${lerp(idx === 0 ? -12 : -32, 0, ip)}px)`;
+          const active = t >= t0 && (idx === itemEls.length - 1 || t < t0 + staggerSpan * 1.15);
+          el.style.borderColor = active ? activeAcc : cardBd;
+          el.style.background = active ? activeBg : cardBg;
         });
       };
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 3) style_24 原母本真魂：浅灰杂志纸底多图测评白板
+    // 3) 工程简报实拍白板（magazine_review_whiteboard）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "magazine_review_whiteboard") {
       const cards = items.length ? items.slice(0, 3) : lines.slice(0, 2).map((ln) => ({ text: ln, badge: "重点" }));
+      const useOpusBoard = Boolean(PRESET && PRESET.isLight);
+      const boardInk = useOpusBoard ? "#181A20" : "#181A20";
+      const boardBd = useOpusBoard ? "#20232B" : "#262932";
+      const boardAcc = "#F59E0B";
+      const boardAcc2 = "#262932";
+      const boardTag = String(cfg.kicker || subtitle || "").trim();
+      const boardStamp = String(cfg.stamp_text || "").trim();
+      const headTop = safeTopFloor ? safeTopFloor : 92;
+      const headTagHtml = useOpusBoard && (boardTag || boardStamp)
+        ? `<div style="position:absolute;left:96px;top:${headTop}px;width:888px;display:flex;justify-content:space-between;align-items:center;z-index:2;">${boardTag ? `<span class="font-sans" style="padding:7px 20px;border-radius:8px;background:#F59E0B;color:#111318;font-size:26px;letter-spacing:2px;font-weight:800;">${esc(boardTag)}</span>` : "<span></span>"}${boardStamp ? `<span class="font-sans" style="font-size:24px;color:${PRESET.subInkHex};letter-spacing:2px;">${esc(boardStamp)}</span>` : ""}</div>`
+        : "";
+      const mrTitleTop = safeTopFloor ? (headTagHtml ? safeTopFloor + 58 : safeTopFloor) : 148;
+      const mrTitleFs = safeTopFloor ? 86 : 108;
+      const mrSlotTop = safeTopFloor ? Math.max(310, mrTitleTop + 104) : 310;
+      const mrSlotH = safeTopFloor ? 340 : 512;
+      const mrCardsTop = safeTopFloor ? Math.max(mrSlotTop + mrSlotH + 24, SAFE_Y_MAX - 290) : 862;
+      const mrCardPad = safeTopFloor ? "16px 26px" : "20px 30px";
+      const mrCardMb = safeTopFloor ? 14 : 22;
+
       STAGE.innerHTML = `
-        <div class="bg-magazine"></div>
-        <div class="paper-grain"></div>
-        <!-- 顶部黄蓝斜体冲击大标题 -->
-        <div id="mr-title" class="font-oblique stroke-blue" style="position:absolute;left:60px;top:148px;width:960px;text-align:center;font-size:112px;color:#FFE033;letter-spacing:4px;opacity:1;">${esc(title || "实测痛点")}</div>
-        <!-- 中央圆角实拍/主播视频卡槽装饰框（实拍内容由 FFmpeg 嵌在 110,316 尺寸 860x500） -->
-        <div id="mr-slot" style="position:absolute;left:104px;top:310px;width:872px;height:512px;border-radius:32px;border:6px solid #FFFFFF;box-shadow:0 22px 48px rgba(15,23,42,0.22);background:rgba(15,23,42,0.06);opacity:1;"></div>
-        <!-- 下方带图标徽章的要点/痛点测评卡片 -->
-        <div style="position:absolute;left:96px;top:866px;width:888px;">
+        ${useOpusBoard ? renderOpusBgHtml(true) : '<div class="bg-magazine"></div><div class="paper-grain"></div>'}
+        ${headTagHtml}
+        <div id="mr-title" class="font-oblique ${useOpusBoard ? "" : "stroke-blue"}" style="position:absolute;left:60px;top:${mrTitleTop}px;width:960px;text-align:center;font-size:${mrTitleFs}px;color:${useOpusBoard ? boardInk : "#FFE033"};letter-spacing:4px;opacity:1;z-index:2;${useOpusBoard ? "text-shadow:0 4px 0 rgba(29,78,216,0.18);" : ""}">${esc(title || "实测痛点")}</div>
+        <div id="mr-slot" style="position:absolute;left:104px;top:${mrSlotTop}px;width:872px;height:${mrSlotH}px;border-radius:26px;border:5px solid ${useOpusBoard ? boardBd : "#FFFFFF"};box-shadow:0 20px 44px rgba(15,23,42,0.18);background:rgba(15,23,42,0.06);opacity:1;z-index:2;"></div>
+        <div style="position:absolute;left:96px;top:${mrCardsTop}px;width:888px;max-height:${Math.max(200, SAFE_Y_MAX - mrCardsTop)}px;overflow:hidden;z-index:2;">
           ${cards
             .map(
               (c, idx) => `
-            <div id="mr-card-${idx}" style="display:flex;align-items:center;gap:26px;margin-bottom:28px;padding:24px 32px;border-radius:24px;background:rgba(255,255,255,0.96);border:3px solid #262932;box-shadow:0 12px 28px rgba(15,23,42,0.12);opacity:${idx === 0 ? 0.92 : idx === 1 ? 0.82 : 0};">
-              <div style="width:74px;height:74px;border-radius:50%;background:linear-gradient(135deg,#F59E0B,#D97706);display:flex;align-items:center;justify-content:center;color:#FFFFFF;font-size:38px;font-weight:900;flex-shrink:0;box-shadow:0 6px 14px rgba(217,119,6,0.32);" class="font-sans">${idx + 1}</div>
-              <div class="font-oblique" style="font-size:52px;color:#181A20;line-height:1.25;letter-spacing:1px;">${esc(c.text || c)}</div>
+            <div id="mr-card-${idx}" style="display:flex;align-items:center;gap:24px;margin-bottom:${mrCardMb}px;padding:${mrCardPad};border-radius:${useOpusBoard ? PRESET.cardRadius : "24px"};background:rgba(255,255,255,0.96);border:3px solid ${boardBd};box-shadow:0 12px 26px rgba(15,23,42,0.10);opacity:${idx === 0 ? 0.94 : idx === 1 ? 0.85 : 0};">
+              <div style="width:68px;height:68px;border-radius:50%;background:${idx % 2 === 0 ? boardAcc : boardAcc2};display:flex;align-items:center;justify-content:center;color:#FFFFFF;font-size:36px;font-weight:900;flex-shrink:0;" class="font-sans">${idx + 1}</div>
+              <div class="font-oblique" style="font-size:48px;color:${boardInk};line-height:1.25;letter-spacing:1px;">${esc(c.text || c)}</div>
             </div>`
             )
             .join("")}
@@ -362,27 +538,27 @@
       return (t) => {
         const tp = easeOutBack(prog(t, 0.0, 0.30), 1.4);
         tEl.style.opacity = clamp(0.92 + 0.08 * prog(t, 0.0, 0.16));
-        tEl.style.transform = `scale(${lerp(0.92, 1, tp)}) translateY(${lerp(-10, 0, tp)}px)`;
+        tEl.style.transform = `scale(${lerp(0.92, 1, tp)}) translateY(${lerp(12, 0, tp)}px)`;
 
         const sp = easeOutCubic(prog(t, 0.0, 0.28));
         sEl.style.opacity = clamp(0.90 + 0.10 * sp);
         sEl.style.transform = `scale(${lerp(0.97, 1, sp)})`;
 
         cEls.forEach((el, i) => {
-          const t0 = i * 0.28;
-          const cp = easeOutBack(prog(t, t0, 0.32), 1.3);
+          const t0 = i * 0.24;
+          const cp = stagger(t, i, 0.0, 0.24, OPUS_ID);
           el.style.opacity = i === 0
-            ? clamp(0.92 + 0.08 * prog(t, 0.0, 0.18))
+            ? clamp(0.94 + 0.06 * prog(t, 0.0, 0.18))
             : i === 1
-            ? clamp(0.82 + 0.18 * prog(t, t0, 0.22))
+            ? clamp(0.85 + 0.15 * prog(t, t0, 0.22))
             : clamp(prog(t, t0, 0.20));
-          el.style.transform = `translateY(${lerp(i === 0 ? 12 : i === 1 ? 18 : 36, 0, cp)}px) scale(${lerp(0.95, 1, cp)})`;
+          el.style.transform = `translateY(${lerp(i === 0 ? 10 : i === 1 ? 16 : 32, 0, cp)}px) scale(${lerp(0.96, 1, cp)})`;
         });
       };
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 4) style_09 / 19 / 22 纪实纯黑双区面板（左下柔圆主播 + 上半区引号高亮/卷宗/证据框）
+    // 4) 实证卡片 / 档案看片双区面板（doc_evidence_panel）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "doc_evidence_panel") {
       const cx = Number(cfg.circle_cx || 205);
@@ -393,29 +569,68 @@
       const isDossier = variant === "bottom_left_dossier";
       const isEvidenceFrame = variant === "bottom_left_doc" && Boolean(cfg.has_sec);
 
+      const useOpusDoc = Boolean(PRESET);
+      const ringCol = useOpusDoc ? PRESET.accentHex : accent;
+      const tagTextCol = useOpusDoc ? PRESET.inkHex : "#F8FAFC";
+      const cardSurface = useOpusDoc ? PRESET.surfaceBg : "rgba(28,31,42,0.92)";
+      const cardBorder = useOpusDoc ? PRESET.surfaceBorder : "#D1CCC0";
+      const stampBadge = useOpusDoc && OS ? OS.buildSealOrStampHtml(PRESET.id, safeStampText(cfg.stamp_text, title, "实证")) : "";
+
       let topHtml = "";
       if (isEvidenceFrame) {
+        const evCol = useOpusDoc ? PRESET.accentHex : "#CCA966";
+        const evTagBg = useOpusDoc ? PRESET.accentHex : "#15161C";
+        const evTagFg = useOpusDoc ? PRESET.accentTextHex : "#F3D37A";
+        const evTop = Math.max(248, safeTopFloor);
         topHtml = `
-          <div id="doc-frame" style="position:absolute;left:76px;top:248px;width:928px;height:534px;border:4px solid #CCA966;border-radius:10px;box-shadow:0 18px 46px rgba(0,0,0,0.55);opacity:0;">
-            <div style="position:absolute;left:24px;top:-22px;background:#15161C;padding:4px 18px;border:2px solid #CCA966;border-radius:6px;color:#F3D37A;font-size:28px;letter-spacing:3px;" class="font-serif-bold">${esc(subtitle || "实景证据")}</div>
+          <div id="doc-frame" style="position:absolute;left:76px;top:${evTop}px;width:928px;height:${Math.min(534, Math.max(360, SAFE_Y_MAX - evTop - 220))}px;border:4px solid ${evCol};border-radius:${useOpusDoc ? PRESET.cardRadius : "10px"};box-shadow:0 18px 46px rgba(0,0,0,0.28);opacity:0;z-index:2;">
+            <div style="position:absolute;left:24px;top:-24px;background:${evTagBg};padding:6px 20px;border:2px solid ${evCol};border-radius:6px;color:${evTagFg};font-size:28px;letter-spacing:3px;" class="font-serif-bold">${esc(subtitle || "实景证据")}</div>
+            <div style="position:absolute;right:20px;top:-22px;">${stampBadge}</div>
           </div>`;
       } else if (isDossier) {
-        // 复刻 style_09 17.0s 白纸黑字核心线索卷宗卡
+        const dosBg = useOpusDoc ? PRESET.surfaceBg : "#F6F4EE";
+        const dosTop = useOpusDoc ? PRESET.accentHex : "#B91C1C";
+        const dosInk = useOpusDoc ? PRESET.inkHex : "#111318";
+        const cardTop = Math.max(210, safeTopFloor);
         topHtml = `
-          <div id="doc-card" style="position:absolute;left:128px;top:220px;width:824px;min-height:560px;background:#F6F4EE;border-radius:14px;padding:44px 48px;box-shadow:0 24px 60px rgba(0,0,0,0.65);border-top:12px solid #B91C1C;opacity:0;">
-            <div class="font-serif" style="text-align:center;font-size:48px;color:#111318;letter-spacing:4px;padding-bottom:20px;border-bottom:3px solid #D1CCC0;">${esc(title || "关键拆解档案")}</div>
-            <div style="margin-top:32px;">
+          <div id="doc-card" style="position:absolute;left:108px;top:${cardTop}px;width:864px;max-height:${Math.max(420, SAFE_Y_MAX - cardTop - 240)}px;overflow:hidden;background:${dosBg};border-radius:${useOpusDoc ? PRESET.cardRadius : "14px"};padding:40px 46px;box-shadow:${useOpusDoc ? PRESET.shadowCss : "0 24px 60px rgba(0,0,0,0.65)"};border:2px solid ${cardBorder};border-top:12px solid ${dosTop};opacity:0;z-index:2;">
+            <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:18px;border-bottom:3px solid ${cardBorder};">
+              <div class="font-serif" style="font-size:44px;color:${dosInk};letter-spacing:3px;">${esc(title || "关键拆解档案")}</div>
+              ${stampBadge}
+            </div>
+            <div style="margin-top:26px;">
               ${lines
                 .slice(0, 4)
                 .map(
                   (ln, i) => `
-                <div id="doc-ln-${i}" class="font-sans" style="font-size:42px;line-height:1.52;color:#1E222B;margin-bottom:22px;padding:10px 18px;border-radius:8px;opacity:0;">${esc(ln)}</div>`
+                <div id="doc-ln-${i}" class="font-sans" style="font-size:40px;line-height:1.48;color:${dosInk};margin-bottom:18px;padding:10px 18px;border-radius:8px;opacity:0;">${esc(ln)}</div>`
                 )
                 .join("")}
             </div>
           </div>`;
+      } else if (useOpusDoc) {
+        const qBadge = isRedQuote ? PRESET.accent2Hex : PRESET.accentHex;
+        const qFg = "#FFFFFF";
+        const baseLnCol = PRESET.inkHex;
+        const cardTop = Math.max(206, safeTopFloor);
+        topHtml = `
+          <div id="doc-card" style="position:absolute;left:76px;top:${cardTop}px;width:928px;max-height:${Math.max(420, SAFE_Y_MAX - cardTop - 240)}px;overflow:hidden;background:${cardSurface};border:2.5px solid ${cardBorder};border-radius:${PRESET.cardRadius};padding:38px 44px;box-shadow:${PRESET.shadowCss};opacity:0;z-index:2;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
+              <div id="doc-q1" class="font-serif" style="display:inline-flex;align-items:center;justify-content:center;width:74px;height:62px;background:${qBadge};border-radius:8px;font-size:58px;color:${qFg};line-height:1;opacity:0;">“</div>
+              ${stampBadge}
+            </div>
+            <div>
+              ${lines
+                .slice(0, 4)
+                .map(
+                  (ln, i) => `
+                <div id="doc-ln-${i}" class="${fontClass(PRESET.fontRole)}" style="font-size:${lines.length >= 4 ? 44 : 50}px;line-height:1.48;color:${baseLnCol};margin-bottom:16px;padding:8px 14px;border-radius:8px;letter-spacing:1px;opacity:0;">${esc(ln)}</div>`
+                )
+                .join("")}
+            </div>
+            <div id="doc-q2" class="font-serif" style="text-align:right;font-size:64px;color:${qBadge};line-height:0.8;margin-top:6px;opacity:0;">”</div>
+          </div>`;
       } else {
-        // 复刻 style_09 / 19 / 22 红底引号或大白双引号 + 逐句点亮高亮核心观点
         const qBg = isRedQuote ? "#DC2626" : "transparent";
         const qColor = isRedQuote ? "#FFFFFF" : "#E5E7EB";
         const qSize = isRedQuote ? 64 : 112;
@@ -438,13 +653,12 @@
       }
 
       STAGE.innerHTML = `
-        <div class="bg-charcoal"></div>
+        ${useOpusDoc ? renderOpusBgHtml(true) : '<div class="bg-charcoal"></div>'}
         ${topHtml}
-        <!-- 左下正圆主播窗光环 + 右侧核心标签与动态伸展底线 -->
-        <div id="doc-ring" style="position:absolute;left:${cx - cr - 6}px;top:${cy - cr - 6}px;width:${(cr + 6) * 2}px;height:${(cr + 6) * 2}px;border-radius:50%;border:5px solid ${accent};box-shadow:0 0 24px rgba(204,169,102,0.35);opacity:0;"></div>
-        <div id="doc-tag" style="position:absolute;left:${cx + cr + 42}px;top:${cy - 44}px;width:580px;opacity:0;">
-          <div class="font-sans" style="font-size:48px;color:#F8FAFC;letter-spacing:2px;">${esc(title.slice(0, 10) || "核心焦点")}</div>
-          <div id="doc-underline" style="margin-top:16px;width:360px;height:5px;border-radius:3px;background:${accent};transform-origin:left center;"></div>
+        <div id="doc-ring" style="position:absolute;left:${cx - cr - 6}px;top:${cy - cr - 6}px;width:${(cr + 6) * 2}px;height:${(cr + 6) * 2}px;border-radius:50%;border:5px solid ${ringCol};box-shadow:0 0 24px rgba(0,0,0,0.22);opacity:0;z-index:2;"></div>
+        <div id="doc-tag" style="position:absolute;left:${cx + cr + 42}px;top:${cy - 44}px;width:580px;opacity:0;z-index:2;">
+          <div class="font-sans" style="font-size:46px;color:${tagTextCol};letter-spacing:2px;">${esc(title.slice(0, 10) || "核心焦点")}</div>
+          <div id="doc-underline" style="margin-top:16px;width:360px;height:5px;border-radius:3px;background:${ringCol};transform-origin:left center;"></div>
         </div>`;
 
       const ringEl = document.getElementById("doc-ring");
@@ -472,9 +686,9 @@
           frameEl.style.transform = `scale(${lerp(0.95, 1, fp)})`;
         }
         if (cardEl) {
-          const cp = easeOutBack(prog(t, 0.04, 0.42), 1.15);
-          cardEl.style.opacity = clamp(prog(t, 0.04, 0.24));
-          cardEl.style.transform = `translateY(${lerp(40, 0, cp)}px)`;
+          const cp = stagger(t, 0, 0.02, 0.1, OPUS_ID);
+          cardEl.style.opacity = clamp(prog(t, 0.02, 0.20));
+          cardEl.style.transform = `translateY(${lerp(32, 0, cp)}px)`;
         }
         if (q1El) {
           const qp = easeOutBack(prog(t, 0.04, 0.32));
@@ -485,17 +699,22 @@
           q2El.style.opacity = clamp(prog(t, 0.26, 0.30));
         }
 
-        const step = Math.min(0.95, (DUR * 0.68) / Math.max(1, lnEls.length));
+        const step = Math.min(0.85, (DUR * 0.65) / Math.max(1, lnEls.length));
         lnEls.forEach((el, i) => {
           const t0 = 0.10 + i * step;
-          const p = easeOutCubic(prog(t, t0, 0.42));
+          const p = easeOutCubic(prog(t, t0, 0.38));
           el.style.opacity = Math.max(i === 0 ? 0.55 : 0.0, p);
-          el.style.transform = `translateY(${lerp(24, 0, p)}px)`;
+          el.style.transform = `translateY(${lerp(20, 0, p)}px)`;
           const curIdx = Math.min(lnEls.length - 1, Math.floor(clamp(t / Math.max(0.4, DUR * 0.94)) * lnEls.length));
-          if (isDossier) {
-            el.style.background = i === curIdx
-              ? "rgba(254, 240, 138, 0.78)"
-              : (i < curIdx ? "rgba(254, 240, 138, 0.25)" : "transparent");
+          if (isDossier || useOpusDoc) {
+            const hlBg = useOpusDoc && !PRESET.isLight
+              ? "rgba(231, 240, 249, 0.18)"
+              : (useOpusDoc && PRESET.id === "archive_lighttable" ? "rgba(255, 90, 31, 0.14)" : "rgba(254, 240, 138, 0.72)");
+            const doneBg = useOpusDoc && !PRESET.isLight ? "rgba(231, 240, 249, 0.06)" : "rgba(254, 240, 138, 0.22)";
+            el.style.background = i === curIdx ? hlBg : (i < curIdx ? doneBg : "transparent");
+            if (useOpusDoc) {
+              el.style.borderLeft = i === curIdx ? `6px solid ${PRESET.accentHex}` : "6px solid transparent";
+            }
           } else {
             el.style.color = i === curIdx ? (isRedQuote ? "#FFE14D" : "#FFFFFF") : (isYellowQuote ? "#FACC15" : "rgba(248,250,252,0.58)");
             el.style.transform = `translateY(${lerp(24, 0, p)}px) scale(${i === curIdx ? 1.03 : 0.98})`;
@@ -505,7 +724,7 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 5) 顶置/右上柔和圆窗聚焦看板（style_03/07/12/13/14/17/18/20/23）
+    // 5) 圆窗焦点卡（circle_focus_panel）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "circle_focus_panel") {
       const cx = Number(cfg.circle_cx || 540);
@@ -517,7 +736,10 @@
       const isGuofeng = variant === "top_guofeng_gold";
       const isS18Red = variant === "s18_circle_red_quote";
 
-      const bgDiv = isBlurBg ? "" : `<div class="${isGuofeng ? "bg-guofeng" : "bg-charcoal"}"></div>`;
+      // 注意：top_red_pain 必须严格保留 #FF6B6B 与 #FF8787 暗底 WCAG AA 对比度
+      const useOpusFocus = Boolean(PRESET && !isRedPain);
+      const bgDiv = isBlurBg ? "" : (useOpusFocus ? renderOpusBgHtml(true) : `<div class="${isGuofeng ? "bg-guofeng" : "bg-charcoal"}"></div>`);
+
       const qmarksHtml = isQmark
         ? [
             { ang: -142, rot: -26, d: 0.08 },
@@ -529,29 +751,45 @@
               const rad = (q.ang * Math.PI) / 180;
               const qx = Math.round(cx + (cr + 84) * Math.cos(rad));
               const qy = Math.round(cy + (cr + 84) * Math.sin(rad));
-              return `<div id="cf-q-${i}" class="font-sans stroke-mid" style="position:absolute;left:${qx - 40}px;top:${qy - 50}px;width:80px;text-align:center;font-size:84px;color:#FFFFFF;opacity:0;" data-rot="${q.rot}" data-d="${q.d}">?</div>`;
+              return `<div id="cf-q-${i}" class="font-sans stroke-mid" style="position:absolute;left:${qx - 40}px;top:${qy - 50}px;width:80px;text-align:center;font-size:84px;color:${useOpusFocus ? PRESET.accentHex : "#FFFFFF"};opacity:0;z-index:3;" data-rot="${q.rot}" data-d="${q.d}">?</div>`;
             })
             .join("")
         : "";
 
-      const c1 = isRedPain ? "#FF6B6B" : isGuofeng || variant === "top_blur_gold" ? "#F3D37A" : "#FFFFFF";
-      const c2 = isRedPain ? "#FF8787" : accent;
-      const textTopY = cy + cr + 68;
+      const c1 = isRedPain ? "#FF6B6B" : (useOpusFocus ? PRESET.inkHex : (isGuofeng || variant === "top_blur_gold" ? "#F3D37A" : "#FFFFFF"));
+      const c2 = isRedPain ? "#FF8787" : (useOpusFocus ? (PRESET.id === "sketchnote" ? "#B45309" : PRESET.accentHex) : accent);
+      const rawTextTop = cy + cr + 48;
+      const textTopY = Math.max(Math.min(rawTextTop, SAFE_Y_MAX - 290), safeTopFloor);
       const l1 = lines[0] || title || "核心洞察";
       const l2 = lines[1] || subtitle || "";
+      const focusChipLbl = String(cfg.kicker || (Array.from(title).length <= 12 ? title : "")).trim();
+
+      const ringColor = isRedPain ? "rgba(248,250,252,0.55)" : (useOpusFocus ? PRESET.accentHex : accent);
+      const outerTechRing = useOpusFocus
+        ? `<svg id="cf-tech-ring" width="${(cr + 26) * 2}" height="${(cr + 26) * 2}" viewBox="0 0 ${(cr + 26) * 2} ${(cr + 26) * 2}" style="position:absolute;left:${cx - cr - 26}px;top:${cy - cr - 26}px;pointer-events:none;z-index:2;opacity:0;">
+             <circle cx="${cr + 26}" cy="${cr + 26}" r="${cr + 20}" fill="none" stroke="${PRESET.surfaceBorder}" stroke-width="2.5" stroke-dasharray="12 10"/>
+           </svg>`
+        : "";
+
+      const cardBoxStyle = useOpusFocus
+        ? `background:${isBlurBg ? (PRESET.isLight ? "rgba(252,250,245,0.92)" : "rgba(18,42,92,0.88)") : PRESET.surfaceBg};border:2.5px solid ${PRESET.surfaceBorder};border-radius:${PRESET.cardRadius};padding:26px 34px;box-shadow:${PRESET.shadowCss};`
+        : "";
+      const textStrokeCls = useOpusFocus ? "" : "stroke-mid";
 
       STAGE.innerHTML = `
         ${bgDiv}
-        <!-- 圆窗细腻外环（内区留空交由 FFmpeg 叠柔和径向羽化主播圆窗） -->
-        <div id="cf-ring" style="position:absolute;left:${cx - cr - 8}px;top:${cy - cr - 8}px;width:${(cr + 8) * 2}px;height:${(cr + 8) * 2}px;border-radius:50%;border:5px solid ${isRedPain ? "rgba(248,250,252,0.55)" : accent};box-shadow:0 0 36px ${isRedPain ? "rgba(255,107,107,0.35)" : "rgba(255,225,77,0.28)"};opacity:0;"></div>
+        ${outerTechRing}
+        <div id="cf-ring" style="position:absolute;left:${cx - cr - 8}px;top:${cy - cr - 8}px;width:${(cr + 8) * 2}px;height:${(cr + 8) * 2}px;border-radius:50%;border:5px solid ${ringColor};box-shadow:0 0 34px ${isRedPain ? "rgba(255,107,107,0.35)" : "rgba(0,0,0,0.20)"};opacity:0;z-index:2;"></div>
         ${qmarksHtml}
-        <div style="position:absolute;left:74px;top:${textTopY}px;width:932px;text-align:center;">
-          ${isS18Red ? `<div id="cf-s18q" class="font-serif" style="font-size:96px;color:#DC2626;line-height:0.6;margin-bottom:14px;text-align:left;padding-left:64px;opacity:0;">“</div>` : ""}
-          <div id="cf-l1" class="${fCls} stroke-mid" style="font-size:${l1.length > 9 ? 60 : 74}px;color:${c1};letter-spacing:3px;line-height:1.28;opacity:0;">${esc(l1)}</div>
-          ${l2 ? `<div id="cf-l2" class="${fCls} stroke-mid" style="margin-top:22px;font-size:${l2.length > 9 ? 62 : 76}px;color:${c2};letter-spacing:3px;line-height:1.28;opacity:0;">${esc(l2)}</div>` : ""}
+        <div id="cf-card" style="position:absolute;left:74px;top:${textTopY}px;width:932px;max-height:${Math.max(220, SAFE_Y_MAX - textTopY - 16)}px;overflow:hidden;text-align:center;z-index:2;${cardBoxStyle}">
+          ${useOpusFocus && focusChipLbl ? `<div style="margin-bottom:14px;">${buildOpusHeaderChip(focusChipLbl, PRESET)}</div>` : ""}
+          ${isS18Red ? `<div id="cf-s18q" class="font-serif" style="font-size:88px;color:#DC2626;line-height:0.6;margin-bottom:10px;text-align:left;padding-left:24px;opacity:0;">“</div>` : ""}
+          <div id="cf-l1" class="${fCls} ${textStrokeCls}" style="font-size:${l1.length > 9 ? 54 : 66}px;color:${c1};letter-spacing:2px;line-height:1.25;opacity:0;">${esc(l1)}</div>
+          ${l2 ? `<div id="cf-l2" class="${fCls} ${textStrokeCls}" style="margin-top:16px;font-size:${l2.length > 9 ? 54 : 66}px;color:${c2};letter-spacing:2px;line-height:1.25;opacity:0;">${esc(l2)}</div>` : ""}
         </div>`;
 
       const ringEl = document.getElementById("cf-ring");
+      const techRingEl = document.getElementById("cf-tech-ring");
       const l1El = document.getElementById("cf-l1");
       const l2El = document.getElementById("cf-l2");
       const s18qEl = document.getElementById("cf-s18q");
@@ -562,6 +800,10 @@
         const breathe = 1 + 0.015 * Math.sin(t * 3.2);
         ringEl.style.opacity = clamp(prog(t, 0.0, 0.24));
         ringEl.style.transform = `scale(${lerp(0.82, 1, rp) * breathe})`;
+        if (techRingEl) {
+          techRingEl.style.opacity = clamp(prog(t, 0.06, 0.28));
+          techRingEl.style.transform = `rotate(${(t * 14).toFixed(2)}deg)`;
+        }
 
         qEls.forEach((el) => {
           const d = Number(el.dataset.d || 0.1);
@@ -573,20 +815,20 @@
         });
 
         if (s18qEl) s18qEl.style.opacity = clamp(prog(t, 0.08, 0.25));
-        const p1 = easeOutBack(prog(t, 0.12, 0.40), 1.25);
-        l1El.style.opacity = clamp(prog(t, 0.12, 0.24));
-        l1El.style.transform = `translateY(${lerp(36, 0, p1)}px) scale(${lerp(0.9, 1, p1)})`;
+        const p1 = stagger(t, 0, 0.10, 0.12, OPUS_ID);
+        l1El.style.opacity = clamp(prog(t, 0.10, 0.22));
+        l1El.style.transform = `translateY(${lerp(28, 0, p1)}px) scale(${lerp(0.92, 1, p1)})`;
 
         if (l2El) {
-          const p2 = easeOutBack(prog(t, 0.32, 0.42), 1.35);
-          l2El.style.opacity = clamp(prog(t, 0.32, 0.24));
-          l2El.style.transform = `translateY(${lerp(38, 0, p2)}px) scale(${lerp(0.9, 1, p2)})`;
+          const p2 = stagger(t, 1, 0.14, 0.16, OPUS_ID);
+          l2El.style.opacity = clamp(prog(t, 0.28, 0.22));
+          l2El.style.transform = `translateY(${lerp(30, 0, p2)}px) scale(${lerp(0.92, 1, p2)})`;
         }
       };
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 6) 黑屏圆角方窗 / 双卡对比（style_04 / 05 / 10 / 13 / 17 / 24）
+    // 6) 圆角方窗 / 双卡对比（framed_box_panel）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "framed_box_panel") {
       const fx = Number(cfg.fx || 130);
@@ -601,20 +843,29 @@
       const isDual = variant === "s17_dual_compare_cards";
       const isS24Impact = variant === "s24_rounded_impact";
 
+      const useOpusFrame = Boolean(PRESET);
+      // s04_focus_giant_word 需要确保 y=880..896 为深底且文字于 896..1056 清晰，blueprint 深蓝天生符合
+      const forceDarkCanvas = isFocusGiant && PRESET && PRESET.isLight;
+      const bgMarkup = useOpusFrame && !forceDarkCanvas ? renderOpusBgHtml(true) : '<div class="bg-charcoal"></div>';
+      const titleCol = useOpusFrame && !forceDarkCanvas ? PRESET.inkHex : accent;
+
       let contentHtml = "";
       if (isDual) {
+        const bCol = useOpusFrame ? PRESET.surfaceBorder : "rgba(255,255,255,0.42)";
         contentHtml = `
-          <div id="fb-box1" style="position:absolute;left:96px;top:166px;width:888px;height:388px;border-radius:26px;border:4px solid rgba(255,255,255,0.42);opacity:0;"></div>
-          <div id="fb-box2" style="position:absolute;left:96px;top:581px;width:888px;height:388px;border-radius:26px;border:4px solid rgba(255,255,255,0.42);opacity:0;"></div>
-          <div id="fb-t1" class="font-sans stroke-heavy" style="position:absolute;left:80px;top:330px;width:920px;text-align:center;font-size:74px;color:#FFFFFF;opacity:0;">${esc(lines[0] || title)}</div>
-          <div id="fb-t2" class="font-sans stroke-heavy" style="position:absolute;left:80px;top:745px;width:920px;text-align:center;font-size:74px;color:#FFE14D;opacity:0;">${esc(lines[1] || subtitle || "实拍对比")}</div>`;
+          <div id="fb-box1" style="position:absolute;left:96px;top:166px;width:888px;height:388px;border-radius:26px;border:4px solid ${bCol};opacity:0;z-index:2;"></div>
+          <div id="fb-box2" style="position:absolute;left:96px;top:581px;width:888px;height:388px;border-radius:26px;border:4px solid ${bCol};opacity:0;z-index:2;"></div>
+          <div id="fb-t1" class="font-sans ${useOpusFrame ? "" : "stroke-heavy"}" style="position:absolute;left:80px;top:330px;width:920px;text-align:center;font-size:74px;color:${useOpusFrame ? PRESET.inkHex : "#FFFFFF"};opacity:0;z-index:2;">${esc(lines[0] || title)}</div>
+          <div id="fb-t2" class="font-sans ${useOpusFrame ? "" : "stroke-heavy"}" style="position:absolute;left:80px;top:745px;width:920px;text-align:center;font-size:74px;color:${useOpusFrame ? PRESET.accentHex : "#FFE14D"};opacity:0;z-index:2;">${esc(lines[1] || subtitle || "实拍对比")}</div>`;
       } else {
         const borderStyle = isRedWarn
-          ? "5px solid rgba(248,250,252,0.88)"
+          ? `5px solid ${useOpusFrame ? PRESET.accent2Hex : "rgba(248,250,252,0.88)"}`
+          : isFocusGiant
+          ? `4px solid rgba(255,255,255,0.20)`
           : isS05Pip
-          ? "3px solid rgba(255,255,255,0.32)"
-          : "4px solid rgba(255,255,255,0.22)";
-        contentHtml = `<div id="fb-frame" style="position:absolute;left:${fx - 4}px;top:${fy - 4}px;width:${fw + 8}px;height:${fh + 8}px;border-radius:${rad + 4}px;border:${borderStyle};box-shadow:0 24px 60px rgba(0,0,0,0.55);opacity:0;"></div>`;
+          ? `3px solid ${useOpusFrame ? PRESET.surfaceBorder : "rgba(255,255,255,0.32)"}`
+          : `4px solid ${useOpusFrame ? PRESET.accentHex : "rgba(255,255,255,0.22)"}`;
+        contentHtml = `<div id="fb-frame" style="position:absolute;left:${fx - 4}px;top:${fy - 4}px;width:${fw + 8}px;height:${fh + 8}px;border-radius:${rad + 4}px;border:${borderStyle};box-shadow:0 24px 60px rgba(0,0,0,0.42);opacity:0;z-index:2;"></div>`;
         if (isFocusGiant) {
           const titleChars = Array.from(title);
           let dispLines = [];
@@ -639,27 +890,26 @@
           const lhFocus = isTwoLines ? 1.12 : 1.08;
           const topFocus = isTwoLines ? (maxLineLen <= 7 ? 906 : 908) : (fsFocus >= 100 ? 916 : 924);
           const bodyHtml = dispLines.map((ln) => `<div style="white-space:nowrap;">${esc(ln)}</div>`).join("");
-          contentHtml += `<div id="fb-t1" class="font-sans" style="position:absolute;left:60px;top:${topFocus}px;width:960px;text-align:center;font-size:${fsFocus}px;line-height:${lhFocus};color:#FFFFFF;letter-spacing:${lsFocus}px;opacity:0;">${bodyHtml}</div>`;
+          contentHtml += `<div id="fb-t1" class="font-sans" style="position:absolute;left:60px;top:${topFocus}px;width:960px;text-align:center;font-size:${fsFocus}px;line-height:${lhFocus};color:#FFFFFF;letter-spacing:${lsFocus}px;opacity:0;z-index:2;">${bodyHtml}</div>`;
         } else if (isRedWarn) {
           const fsWarn = title.length <= 5 ? 112 : title.length <= 8 ? 84 : 68;
           contentHtml += `
-            <div id="fb-sub" class="font-serif-bold" style="position:absolute;left:134px;top:188px;font-size:48px;color:#F8FAFC;letter-spacing:4px;opacity:0;">${esc(subtitle || "一定要警惕")}</div>
-            <div id="fb-t1" class="font-serif stroke-mid" style="position:absolute;left:130px;top:256px;width:820px;font-size:${fsWarn}px;line-height:1.15;color:#EF4444;letter-spacing:4px;word-break:break-word;opacity:0;">${esc(title)}</div>`;
+            <div id="fb-sub" class="font-serif-bold" style="position:absolute;left:134px;top:188px;font-size:46px;color:${useOpusFrame ? PRESET.inkHex : "#F8FAFC"};letter-spacing:4px;opacity:0;z-index:2;">${esc(subtitle || "一定要警惕")}</div>
+            <div id="fb-t1" class="font-serif ${useOpusFrame ? "" : "stroke-mid"}" style="position:absolute;left:130px;top:256px;width:820px;font-size:${fsWarn}px;line-height:1.15;color:${useOpusFrame ? PRESET.accent2Hex : "#EF4444"};letter-spacing:4px;word-break:break-word;opacity:0;z-index:2;">${esc(title)}</div>`;
         } else if (isGreenTag) {
-          contentHtml += `<div id="fb-t1" class="font-sans" style="position:absolute;left:50%;top:${fy + fh + 52}px;transform:translateX(-50%);background:#16A34A;color:#FFFFFF;padding:18px 42px;border-radius:12px;font-size:${title.length > 8 ? 46 : 56}px;letter-spacing:3px;box-shadow:0 12px 30px rgba(22,163,74,0.40);white-space:nowrap;opacity:0;">${esc(title.slice(0, 12))}</div>`;
+          contentHtml += `<div id="fb-t1" class="font-sans" style="position:absolute;left:50%;top:${Math.min(fy + fh + 52, SAFE_Y_MAX - 108)}px;transform:translateX(-50%);background:#16A34A;color:#FFFFFF;padding:18px 42px;border-radius:12px;font-size:${title.length > 8 ? 46 : 56}px;letter-spacing:3px;box-shadow:0 12px 30px rgba(22,163,74,0.40);white-space:nowrap;opacity:0;z-index:2;">${esc(title.slice(0, 12))}</div>`;
         } else if (isS05Pip) {
-          contentHtml += `<div id="fb-t1" class="font-serif-bold" style="position:absolute;left:80px;top:${fy + fh + 54}px;width:920px;text-align:center;font-size:50px;color:#F8FAFC;letter-spacing:4px;opacity:0;">${esc(lines[0] || title)}</div>`;
+          contentHtml += `<div id="fb-t1" class="font-serif-bold" style="position:absolute;left:80px;top:${Math.min(fy + fh + 44, SAFE_Y_MAX - 96)}px;width:920px;text-align:center;font-size:50px;color:${useOpusFrame ? PRESET.inkHex : "#F8FAFC"};letter-spacing:4px;opacity:0;z-index:2;">${esc(lines[0] || title)}</div>`;
         } else if (isS24Impact) {
           const fsImp = title.length <= 6 ? 116 : title.length <= 9 ? 88 : 72;
-          contentHtml += `<div id="fb-t1" class="font-oblique stroke-blue" style="position:absolute;left:60px;top:${fy + fh + 42}px;width:960px;text-align:center;font-size:${fsImp}px;line-height:1.18;color:#FFE135;letter-spacing:4px;word-break:break-word;opacity:0;">${esc(title)}</div>`;
+          contentHtml += `<div id="fb-t1" class="font-oblique ${useOpusFrame ? "" : "stroke-blue"}" style="position:absolute;left:60px;top:${Math.min(fy + fh + 36, SAFE_Y_MAX - 140)}px;width:960px;text-align:center;font-size:${fsImp}px;line-height:1.18;color:${useOpusFrame ? PRESET.accentHex : "#FFE135"};letter-spacing:4px;word-break:break-word;opacity:0;z-index:2;">${esc(title)}</div>`;
         } else {
-          // s04_dual_yellow_header / s17_black_top_square
           const fsHdr = title.length <= 6 ? 108 : title.length <= 9 ? 84 : 68;
-          contentHtml += `<div id="fb-t1" class="${fCls} stroke-mid" style="position:absolute;left:60px;top:${title.length > 8 ? 196 : 218}px;width:960px;text-align:center;font-size:${fsHdr}px;line-height:1.16;color:${accent};letter-spacing:4px;word-break:break-word;opacity:0;">${esc(title)}</div>`;
+          contentHtml += `<div id="fb-t1" class="${fCls} ${useOpusFrame ? "" : "stroke-mid"}" style="position:absolute;left:60px;top:${title.length > 8 ? 196 : 218}px;width:960px;text-align:center;font-size:${fsHdr}px;line-height:1.16;color:${titleCol};letter-spacing:4px;word-break:break-word;opacity:0;z-index:2;">${esc(title)}</div>`;
         }
       }
 
-      STAGE.innerHTML = `<div class="bg-charcoal"></div>${contentHtml}`;
+      STAGE.innerHTML = `${bgMarkup}${contentHtml}`;
       const fEl = document.getElementById("fb-frame");
       const b1 = document.getElementById("fb-box1");
       const b2 = document.getElementById("fb-box2");
@@ -695,116 +945,155 @@
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 7) 商业口播视觉密度核武器：风格自适应动态概念图解卡（compare / trio / chain）
+    // 7) 概念对照卡 & 工程工序卡（concept_diagram_card: compare / trio / chain / process）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "concept_diagram_card") {
-      const mode = String(cfg.diagram_mode || "compare"); // compare | trio | chain
-      const lightTheme = Boolean(cfg.light_theme);
+      const mode = String(cfg.diagram_mode || "compare"); // compare | trio | chain | process
+      const lightTheme = PRESET ? PRESET.isLight : Boolean(cfg.light_theme);
       const isLightHex = (hx) => {
         const m = String(hx || "").replace("#", "");
         if (m.length !== 6) return false;
         const r = parseInt(m.slice(0, 2), 16), g = parseInt(m.slice(2, 4), 16), b = parseInt(m.slice(4, 6), 16);
         return (0.299 * r + 0.587 * g + 0.114 * b) > 155;
       };
-      const accentInk = isLightHex(accent) ? "#111318" : "#FFFFFF";
-      const accent2Ink = isLightHex(accent2) ? "#111318" : "#FFFFFF";
-      const bgCls = lightTheme ? "bg-paper" : "bg-charcoal";
-      const cardBg = lightTheme ? "rgba(255,255,255,0.92)" : "rgba(28,31,42,0.92)";
-      const cardBorder = lightTheme ? "rgba(24,26,32,0.14)" : "rgba(255,255,255,0.16)";
-      const bodyColor = lightTheme ? "#181A20" : "#F8FAFC";
-      const subColor = lightTheme ? "#525866" : "#CBD5E1";
-      const headColor = lightTheme ? "#181A20" : (isLightHex(accent) ? accent : "#F8FAFC");
+      const useAcc = PRESET ? PRESET.accentHex : accent;
+      const useAcc2 = PRESET ? PRESET.accent2Hex : accent2;
+      const accentInk = PRESET ? PRESET.accentTextHex : (isLightHex(useAcc) ? "#111318" : "#FFFFFF");
+      const accent2Ink = PRESET ? PRESET.accent2TextHex : (isLightHex(useAcc2) ? "#111318" : "#FFFFFF");
+      const bgHtml = PRESET
+        ? renderOpusBgHtml(true)
+        : `<div class="${lightTheme ? "bg-paper" : "bg-charcoal"}"></div>${lightTheme ? '<div class="paper-grain"></div>' : ""}`;
+      const cardBg = PRESET ? PRESET.surfaceBg : (lightTheme ? "rgba(255,255,255,0.92)" : "rgba(28,31,42,0.92)");
+      const cardBorder = PRESET ? PRESET.surfaceBorder : (lightTheme ? "rgba(24,26,32,0.14)" : "rgba(255,255,255,0.16)");
+      const bodyColor = PRESET ? PRESET.inkHex : (lightTheme ? "#181A20" : "#F8FAFC");
+      const subColor = PRESET ? PRESET.subInkHex : (lightTheme ? "#525866" : "#CBD5E1");
+      const headColor = PRESET ? PRESET.inkHex : (lightTheme ? "#181A20" : (isLightHex(useAcc) ? useAcc : "#F8FAFC"));
+      const cardRadius = PRESET ? PRESET.cardRadius : "22px";
+      const cardShadow = PRESET ? PRESET.shadowCss : "0 16px 38px rgba(0,0,0,0.22)";
+
       const cx = Number(cfg.circle_cx || 888);
       const cy = Number(cfg.circle_cy || 220);
       const cr = Number(cfg.circle_r || 98);
       const showCircle = Boolean(cfg.with_anchor_circle);
 
+      const topSafe = Number(cfg.top_safe_y || 0);
+      const hasTopGuard = topSafe > 180;
+      const dgContentTop = Math.max(hasTopGuard ? topSafe + 18 : 0, showCircle ? (hasTopGuard ? 416 : 316) : (hasTopGuard ? 376 : 250));
+      const maxBodyH = Math.max(360, SAFE_Y_MAX - dgContentTop - 16);
+
       let bodyHtml = "";
       if (mode === "compare") {
         const leftObj = items[0] || { label: "表面做法", points: [lines[0] || "盲目照搬形式", "忽略实际条件"] };
         const rightObj = items[1] || { label: "底层逻辑", points: [lines[1] || "先看核心前提", "因地制宜落地"] };
+        const badBorder = PRESET && PRESET.id === "ink_wash" ? "rgba(42,41,38,0.26)" : "rgba(220,38,38,0.68)";
+        const badBg = PRESET && PRESET.id === "ink_wash" ? "#4A4842" : "#DC2626";
+        const okCol = PRESET && PRESET.id === "sketchnote" ? "#D97706" : useAcc;
         bodyHtml = `
-          <div style="display:flex;gap:28px;margin-top:44px;">
-            <div id="dg-c0" style="flex:1;background:${cardBg};border:3px solid rgba(239,68,68,0.65);border-radius:24px;padding:34px 26px;opacity:0;">
-              <div class="font-sans" style="display:inline-block;background:#DC2626;color:#FFFFFF;font-size:34px;padding:8px 22px;border-radius:10px;margin-bottom:28px;">✕ ${esc(leftObj.label)}</div>
-              ${(leftObj.points || []).slice(0, 3).map((p) => `<div class="font-sans" style="font-size:36px;color:${bodyColor};line-height:1.42;margin-bottom:20px;">· ${esc(p)}</div>`).join("")}
+          <div style="display:flex;gap:26px;margin-top:34px;position:relative;">
+            <div id="dg-c0" style="flex:1;background:${cardBg};border:3px solid ${badBorder};border-radius:${cardRadius};padding:30px 24px;box-shadow:${cardShadow};opacity:0;">
+              <div class="font-sans" style="display:inline-block;background:${badBg};color:#FFFFFF;font-size:32px;padding:8px 20px;border-radius:8px;margin-bottom:24px;">✕ ${esc(leftObj.label)}</div>
+              ${(leftObj.points || []).slice(0, 3).map((p) => `<div class="font-sans" style="font-size:34px;color:${bodyColor};line-height:1.42;margin-bottom:16px;">· ${esc(p)}</div>`).join("")}
             </div>
-            <div id="dg-c1" style="flex:1;background:${cardBg};border:3px solid ${accent};border-radius:24px;padding:34px 26px;box-shadow:0 16px 38px rgba(0,0,0,0.28);opacity:0;">
-              <div class="font-sans" style="display:inline-block;background:${accent};color:${accentInk};font-size:34px;padding:8px 22px;border-radius:10px;margin-bottom:28px;">✓ ${esc(rightObj.label)}</div>
-              ${(rightObj.points || []).slice(0, 3).map((p) => `<div class="font-sans" style="font-size:36px;color:${bodyColor};line-height:1.42;margin-bottom:20px;">· ${esc(p)}</div>`).join("")}
+            <div id="dg-vs-pill" class="font-sans" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:54px;height:54px;border-radius:50%;background:${useAcc2};color:${accent2Ink};display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:900;box-shadow:0 8px 20px rgba(0,0,0,0.22);z-index:3;opacity:0;">VS</div>
+            <div id="dg-c1" style="flex:1;background:${cardBg};border:3px solid ${okCol};border-radius:${cardRadius};padding:30px 24px;box-shadow:${cardShadow};opacity:0;">
+              <div class="font-sans" style="display:inline-block;background:${useAcc};color:${accentInk};font-size:32px;padding:8px 20px;border-radius:8px;margin-bottom:24px;">✓ ${esc(rightObj.label)}</div>
+              ${(rightObj.points || []).slice(0, 3).map((p) => `<div class="font-sans" style="font-size:34px;color:${bodyColor};line-height:1.42;margin-bottom:16px;">· ${esc(p)}</div>`).join("")}
             </div>
           </div>`;
       } else {
-        // trio 或 chain 纵排递进拆解
+        // trio / chain / process 工程工序卡（带 SVG 工艺导轨与阻尼交错节点）
+        const isChain = mode === "chain" || mode === "process";
         const rows = items.length
           ? items.slice(0, 3)
           : lines.slice(0, 3).map((ln, i) => ({ ord: `0${i + 1}`, label: ln, desc: "" }));
+        const railSvg = isChain && rows.length > 1
+          ? `<svg viewBox="0 0 36 460" style="position:absolute;left:16px;top:36px;width:36px;height:460px;pointer-events:none;z-index:1;">
+               <path id="dg-rail" d="M 18 14 L 18 446" fill="none" stroke="${useAcc}" stroke-width="5" stroke-dasharray="440" stroke-dashoffset="440" stroke-linecap="round"/>
+             </svg>`
+          : "";
         bodyHtml = `
-          <div style="margin-top:42px;">
+          <div style="margin-top:34px;position:relative;${isChain ? "padding-left:56px;" : ""}">
+            ${railSvg}
             ${rows
               .map(
                 (r, i) => `
-              <div id="dg-c${i}" style="display:flex;align-items:center;gap:26px;margin-bottom:${mode === "chain" ? 18 : 30}px;padding:28px 34px;border-radius:22px;background:${cardBg};border:3px solid ${cardBorder};opacity:0;">
-                <div class="font-sans" style="width:80px;height:80px;border-radius:18px;background:${i === rows.length - 1 ? accent : accent2};color:${i === rows.length - 1 ? accentInk : accent2Ink};display:flex;align-items:center;justify-content:center;font-size:40px;font-weight:900;flex-shrink:0;">${esc(r.ord || `0${i + 1}`)}</div>
-                <div>
-                  <div class="font-sans" style="font-size:46px;color:${bodyColor};line-height:1.28;">${esc(r.label || r.text || r)}</div>
-                  ${r.desc ? `<div class="font-serif-bold" style="margin-top:8px;font-size:32px;color:${subColor};">${esc(r.desc)}</div>` : ""}
+              <div id="dg-c${i}" style="display:flex;align-items:center;gap:24px;margin-bottom:${isChain ? 16 : 24}px;padding:24px 30px;border-radius:${cardRadius};background:${cardBg};border:2.5px solid ${cardBorder};box-shadow:${cardShadow};opacity:0;position:relative;z-index:2;">
+                <div class="font-sans" style="width:74px;height:74px;border-radius:${PRESET && PRESET.id === "swiss_motion" ? "4px" : "18px"};background:${i === rows.length - 1 ? useAcc : useAcc2};color:${i === rows.length - 1 ? accentInk : accent2Ink};display:flex;align-items:center;justify-content:center;font-size:36px;font-weight:900;flex-shrink:0;">${esc(r.ord || `0${i + 1}`)}</div>
+                <div style="min-width:0;flex:1;">
+                  <div class="font-sans" style="font-size:42px;color:${bodyColor};line-height:1.28;">${esc(r.label || r.text || r)}</div>
+                  ${r.desc || r.subtitle ? `<div class="font-serif-bold" style="margin-top:6px;font-size:29px;color:${subColor};">${esc(r.desc || r.subtitle)}</div>` : ""}
                 </div>
               </div>
-              ${mode === "chain" && i < rows.length - 1 ? `<div id="dg-arr-${i}" style="text-align:center;font-size:38px;color:${accent};margin:-6px 0 12px 0;opacity:0;">▼</div>` : ""}`
+              ${isChain && i < rows.length - 1 ? `<div id="dg-arr-${i}" style="text-align:center;font-size:32px;color:${useAcc};margin:-6px 0 8px 0;opacity:0;">▼</div>` : ""}`
               )
               .join("")}
           </div>`;
       }
 
-      const topSafe = Number(cfg.top_safe_y || 0);
-      const dgContentTop = Math.max(topSafe > 160 ? topSafe + 20 : 0, showCircle ? (topSafe > 160 ? 416 : 330) : (topSafe > 160 ? 376 : 260));
+      const dgKickerLbl = String(cfg.kicker || subtitle || "").trim();
+      const kickerDom = !dgKickerLbl
+        ? ""
+        : (PRESET
+            ? `<div id="dg-kicker" style="opacity:0;">${buildOpusHeaderChip(dgKickerLbl, PRESET)}</div>`
+            : `<div id="dg-kicker" class="font-sans" style="display:inline-block;padding:8px 22px;border-radius:8px;background:${useAcc2};color:${accent2Ink};font-size:30px;letter-spacing:3px;opacity:0;">${esc(dgKickerLbl)}</div>`);
+
       STAGE.innerHTML = `
-        <div class="${bgCls}"></div>
-        ${lightTheme ? '<div class="paper-grain"></div>' : ""}
-        ${showCircle ? `<div id="dg-ring" style="position:absolute;left:${cx - cr - 6}px;top:${cy - cr - 6}px;width:${(cr + 6) * 2}px;height:${(cr + 6) * 2}px;border-radius:50%;border:5px solid ${accent};opacity:0;"></div>` : ""}
-        <div style="position:absolute;left:76px;top:${dgContentTop}px;width:928px;">
-          <div id="dg-kicker" class="font-sans" style="display:inline-block;padding:8px 22px;border-radius:8px;background:${accent2};color:${accent2Ink};font-size:30px;letter-spacing:3px;opacity:0;">${esc(subtitle || "核心结构拆解")}</div>
-          <div id="dg-title" class="${fCls}" style="margin-top:20px;font-size:74px;color:${headColor};letter-spacing:3px;line-height:1.2;opacity:0;">${esc(title || "本质拆解")}</div>
+        ${bgHtml}
+        ${showCircle ? `<div id="dg-ring" style="position:absolute;left:${cx - cr - 6}px;top:${cy - cr - 6}px;width:${(cr + 6) * 2}px;height:${(cr + 6) * 2}px;border-radius:50%;border:5px solid ${useAcc};opacity:0;z-index:2;"></div>` : ""}
+        <div style="position:absolute;left:76px;top:${dgContentTop}px;width:928px;max-height:${maxBodyH}px;z-index:2;">
+          ${kickerDom}
+          <div id="dg-title" class="${fCls}" style="margin-top:${kickerDom ? 18 : 0}px;font-size:${title.length > 8 ? 60 : 70}px;color:${headColor};letter-spacing:2px;line-height:1.18;opacity:0;">${esc(title || "本质拆解")}</div>
           ${bodyHtml}
         </div>`;
 
       const ringEl = document.getElementById("dg-ring");
       const kEl = document.getElementById("dg-kicker");
       const tEl = document.getElementById("dg-title");
+      const vsPillEl = document.getElementById("dg-vs-pill");
+      const railEl = document.getElementById("dg-rail");
       const cEls = [0, 1, 2].map((i) => document.getElementById(`dg-c${i}`)).filter(Boolean);
       const aEls = [0, 1].map((i) => document.getElementById(`dg-arr-${i}`)).filter(Boolean);
 
       return (t) => {
         if (ringEl) ringEl.style.opacity = clamp(prog(t, 0.0, 0.25));
-        const kp = easeOutCubic(prog(t, 0.02, 0.30));
-        kEl.style.opacity = kp;
-        kEl.style.transform = `translateX(${lerp(-28, 0, kp)}px)`;
+        if (kEl) {
+          const kp = easeOutCubic(prog(t, 0.02, 0.30));
+          kEl.style.opacity = kp;
+          kEl.style.transform = `translateX(${lerp(-24, 0, kp)}px)`;
+        }
 
-        const tp = easeOutBack(prog(t, 0.08, 0.36), 1.25);
-        tEl.style.opacity = clamp(prog(t, 0.08, 0.22));
-        tEl.style.transform = `translateY(${lerp(24, 0, tp)}px)`;
+        const tp = stagger(t, 0, 0.06, 0.08, OPUS_ID);
+        tEl.style.opacity = clamp(prog(t, 0.06, 0.20));
+        tEl.style.transform = `translateY(${lerp(20, 0, tp)}px)`;
 
-        const step = Math.min(0.42, (DUR * 0.50) / Math.max(1, cEls.length));
+        if (railEl) {
+          const rp = easeOutExpo(prog(t, 0.16, 0.52));
+          railEl.setAttribute("stroke-dashoffset", String(Math.round(440 * (1 - rp))));
+        }
+
+        const step = Math.min(0.36, (DUR * 0.45) / Math.max(1, cEls.length));
         cEls.forEach((el, i) => {
-          const t0 = 0.20 + i * step;
-          const p = easeOutBack(prog(t, t0, 0.40), 1.3);
+          const t0 = 0.16 + i * step;
+          const p = stagger(t, i, 0.16, step, OPUS_ID);
           el.style.opacity = clamp(prog(t, t0, 0.22));
-          el.style.transform = `translateY(${lerp(40, 0, p)}px) scale(${lerp(0.92, 1, p)})`;
+          el.style.transform = `translateY(${lerp(34, 0, p)}px) scale(${lerp(0.94, 1, p)})`;
         });
+        if (vsPillEl) {
+          const vp = stagger(t, 1, 0.28, 0.10, OPUS_ID);
+          vsPillEl.style.opacity = clamp(prog(t, 0.28, 0.20));
+          vsPillEl.style.transform = `translate(-50%,-50%) scale(${lerp(0.4, 1, vp)})`;
+        }
         aEls.forEach((el, i) => {
-          el.style.opacity = clamp(prog(t, 0.38 + i * step, 0.22));
+          el.style.opacity = clamp(prog(t, 0.32 + i * step, 0.22));
         });
       };
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // 8) 全透明 30fps 动态前景花字（覆盖全部常规镜头的高潮砸屏/气泡/诗句/竖排大黄字）
+    // 8) 全透明 30fps 动态前景花字（kinetic_callout）
     // ════════════════════════════════════════════════════════════════════════
     if (kind === "kinetic_callout") {
-      // 全部走透明底（--alpha），直接叠在实拍口播视频上
       if (variant === "s24_vertical_yellow") {
-        // style_24 左侧竖排黑边大黄手写字（复刻原片 28.4s「耗油」）
         const chars = Array.from((title || "重磅").slice(0, 4));
         STAGE.innerHTML = `
           <div style="position:absolute;left:78px;top:310px;display:flex;flex-direction:column;gap:8px;">
@@ -826,7 +1115,6 @@
       }
 
       if (variant === "s22_floating_tags") {
-        // style_22 悬浮白色概念卡片（复刻原片 18.3s「城市 / 院校 / 专业」）
         const tags = (items.length ? items : lines).slice(0, 3).map((x) => String(x.text || x).slice(0, 6));
         const slots = [
           { x: 112, y: 840, rot: -3 },
@@ -853,7 +1141,6 @@
       }
 
       if (variant === "s12_pill_bubbles") {
-        // style_12 黑白胶囊信息小标签气泡（复刻原片 17.1s「关键信息 / 音效」）
         const pills = (items.length ? items : lines).slice(0, 2).map((x) => String(x.text || x).slice(0, 6));
         STAGE.innerHTML = `
           <div id="kc-p0" class="font-sans" style="position:absolute;left:92px;top:980px;background:rgba(15,17,22,0.92);color:#FFFFFF;font-size:38px;padding:14px 30px;border-radius:999px;border:3px solid rgba(255,255,255,0.35);box-shadow:0 12px 26px rgba(0,0,0,0.4);opacity:0;">${esc(pills[0] || title)}</div>
@@ -874,7 +1161,6 @@
       }
 
       if (variant === "s06_vertical_poem") {
-        // style_06 尾段右侧竖排诗意暖金宋体（确保落入 x<=880 安全区且避让顶栏）
         const txt = (title || lines[0] || "行稳致远").slice(0, 9);
         const topSafePoem = Math.max(390, Number(cfg.top_safe_y || cfg.y || 390));
         STAGE.innerHTML = `
@@ -889,7 +1175,6 @@
       }
 
       if (variant === "s21_lime_arrow") {
-        // style_21 荧光黄绿超大粗字 + 红色动态指向箭矢（按 cfg.y 定位并带真实箭头端帽）
         const yTop = Math.max(160, Math.min(1100, Number(cfg.y || 240)));
         STAGE.innerHTML = `
           <div style="position:absolute;left:70px;top:${yTop}px;width:940px;text-align:center;">
@@ -916,7 +1201,6 @@
       }
 
       if (variant === "s20_crimson_plate") {
-        // style_20 国风胸口暗红发光底块白字重点（复刻原片 1.2s/16.0s/27.6s）
         STAGE.innerHTML = `
           <div id="kc-cp" style="position:absolute;left:50%;top:1030px;transform:translateX(-50%);background:linear-gradient(90deg,rgba(153,27,27,0.92),rgba(185,28,28,0.96),rgba(153,27,27,0.92));padding:20px 54px;border-radius:10px;border:2px solid rgba(243,211,122,0.55);box-shadow:0 12px 34px rgba(153,27,27,0.55);opacity:0;">
             <div class="font-serif" style="font-size:66px;color:#FFFDF7;letter-spacing:6px;white-space:nowrap;">${esc(title.slice(0, 9))}</div>
@@ -930,7 +1214,6 @@
         };
       }
 
-      // 通用满屏/胸口动态大花字砸屏（涵盖 s05 胸口暗红/白大字、s06 胸口发光暖金、s08 满屏白大字、s15 胸口发光白大字等）
       const isBehindPerson = String(cfg.z_layer || "") === "behind_person";
       const yPos = isBehindPerson ? Math.max(170, Number(cfg.y || 280)) : Number(cfg.y || 960);
       const isGlowWhite = variant === "s15_glow_white" || variant === "s16_glow_white";
@@ -970,7 +1253,8 @@
   }
 
   const update = buildScene();
-  // 中性消色差双相位呼吸微光 + 3px 细线阅读进度条（仅对不透明动态面板生效，R=G=B 零色偏且稳定通过防冻帧检测）
+  const bgCanvas = document.getElementById("opus-bg");
+  // 中性消色差双相位呼吸微光 + 3px 细线阅读进度条（y < 1160 隔离，R=G=B 零色偏且稳定通过防冻帧检测）
   let ambientLayer = null;
   let breathTop = null;
   let breathBot = null;
@@ -979,14 +1263,19 @@
   if (cfg.opaque !== false && String(cfg.kind || "") !== "kinetic_callout") {
     ambientLayer = document.createElement("div");
     ambientLayer.id = "ed-micro-motion";
-    ambientLayer.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:99;overflow:hidden;";
-    isLightBg = Boolean(cfg.light_theme) || String(cfg.kind || "") === "paper_outline_whiteboard" || String(cfg.kind || "") === "magazine_review_whiteboard";
+    ambientLayer.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:1;overflow:hidden;";
+    isLightBg = Boolean(
+      (PRESET && PRESET.isLight) ||
+      cfg.light_theme ||
+      String(cfg.kind || "") === "paper_outline_whiteboard" ||
+      String(cfg.kind || "") === "magazine_review_whiteboard"
+    );
     const trackBg = isLightBg ? "rgba(24,24,24,0.10)" : "rgba(255,255,255,0.10)";
     const fillBg = isLightBg ? "rgba(24,24,24,0.34)" : "rgba(255,255,255,0.42)";
     ambientLayer.innerHTML = `
       <div id="ed-breath-top" style="position:absolute;left:60px;top:370px;width:960px;height:360px;border-radius:50%;"></div>
       <div id="ed-breath-bot" style="position:absolute;left:60px;top:730px;width:960px;height:370px;border-radius:50%;"></div>
-      <div id="ed-progress-track" style="position:absolute;left:96px;top:1112px;width:888px;height:3px;border-radius:2px;background:${trackBg};overflow:hidden;">
+      <div id="ed-progress-track" style="position:absolute;left:96px;top:1148px;width:888px;height:3px;border-radius:2px;background:${trackBg};overflow:hidden;">
         <div id="ed-progress-fill" style="width:0%;height:100%;background:${fillBg};border-radius:2px;"></div>
       </div>
     `;
@@ -998,6 +1287,9 @@
 
   window.seek = (t) => {
     const tc = Math.max(0, Math.min(DUR, Number(t || 0)));
+    if (bgCanvas && OS && OPUS_ID) {
+      OS.renderBackdropCanvas(bgCanvas, OPUS_ID, tc, { kind: cfg.kind, variant: cfg.variant });
+    }
     update(tc);
     if (ambientLayer && breathTop && breathBot && progressFill) {
       const u = DUR > 0.01 ? tc / DUR : 0;

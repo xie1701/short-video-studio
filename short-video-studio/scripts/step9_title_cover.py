@@ -94,6 +94,42 @@ def _fit_text(
     )
 
 
+_HERO_COVER_SCENE_TAGS = (
+    "门头", "招牌", "迎宾", "红毯", "横幅", "展厅", "门店", "外景",
+    "真人出镜", "全景", "主角", "招牌菜", "成品", "特写", "logo", "大堂",
+)
+_DOC_CLUTTER_SCENE_TAGS = ("折页", "画册", "纸质", "表单", "清单")
+
+
+def _load_visual_index_tags(pipeline_dir: Path) -> Dict[str, List[str]]:
+    vi_p = pipeline_dir / "00_visual_index.json"
+    out: Dict[str, List[str]] = {}
+    if not vi_p.is_file():
+        return out
+    try:
+        clips = read_json(vi_p).get("clips") or []
+    except Exception:
+        return out
+    for vc in clips:
+        if not isinstance(vc, dict):
+            continue
+        tags: List[str] = []
+        for field in ("semantic_tags", "tags"):
+            vals = vc.get(field)
+            if isinstance(vals, list):
+                tags.extend(str(v).strip() for v in vals if str(v).strip())
+        desc = str(vc.get("description") or "").strip()
+        if desc:
+            tags.append(desc)
+        if not tags:
+            continue
+        for k_name in ("filename", "file", "source_path"):
+            raw = str(vc.get(k_name) or "").strip()
+            if raw:
+                out[_norm_media_key(raw)] = tags
+    return out
+
+
 def pick_best_cover_frame(
     edl: Dict[str, Any],
     pipeline_dir: Path,
@@ -212,6 +248,8 @@ def pick_best_cover_frame(
         bool(_filter_primary_faces((vis_map.get(str(p), {}) or {}).get("faces") or []))
         for p, _, _, _, _ in candidates
     )
+    vi_tags_by_key = _load_visual_index_tags(pipeline_dir) if not has_clear_face_cands else {}
+    opening_cids = {c.get("clip_id") for c in pool[:2] if c.get("clip_id")} if len(pool) >= 2 else set()
 
     best_idx = 0
     best_score = -1.0
@@ -250,7 +288,20 @@ def pick_best_cover_frame(
                 fy_c /= float(CANVAS_HEIGHT)
             comp_score = 1.0 if 0.22 <= fy_c <= 0.65 else 0.55
 
-        total = 0.42 * s_norm + 0.43 * face_score + 0.15 * comp_score
+        scene_bonus = 0.0
+        if not has_clear_face_cands:
+            if vi_tags_by_key:
+                clip_blob = " ".join(vi_tags_by_key.get(_norm_media_key(str(mp_s or "")), []))
+                clip_blob_l = clip_blob.lower()
+                hero_hits = sum(1 for kw in _HERO_COVER_SCENE_TAGS if kw in clip_blob_l)
+                if hero_hits > 0:
+                    scene_bonus += min(0.18, 0.06 * hero_hits)
+                elif any(kw in clip_blob_l for kw in _DOC_CLUTTER_SCENE_TAGS):
+                    scene_bonus -= 0.05
+            if cid in opening_cids:
+                scene_bonus += 0.04
+
+        total = 0.42 * s_norm + 0.43 * face_score + 0.15 * comp_score + scene_bonus
         if total > best_score:
             best_score = total
             best_idx = idx
@@ -611,8 +662,10 @@ def build_publish_copy_pack(
     return pack
 
 
-_COVER_DANGLING_CHARS = set("的了着是在和与把被让从对向比将给但而并及也就只得地过更很最太挺超才")
+_COVER_DANGLING_CHARS = set("的了着是在和与把被让从对向比将给但而并及也就只得地过更很最太挺超才这那每某")
 _COVER_DANGLING_WORDS = (
+    "来了一", "挂了一", "铺了一", "坐了一", "买了一", "做了一", "说了一", "问了一", "拍了一", "换了一",
+    "了一个", "有一个", "是一个", "了一", "有一", "是一", "这一", "那一", "一个", "一些", "一种", "一番", "一下",
     "真的", "非常", "十分", "比较", "更加", "特别", "相当", "极其",
     "已经", "正在", "能够", "可以", "关于", "对于", "通过",
     "由于", "因为", "所以", "而且", "但是", "如果", "只要",
@@ -620,6 +673,9 @@ _COVER_DANGLING_WORDS = (
     "就能", "就会", "才能", "才会", "不能", "不会", "不要",
     "还要", "也要", "都要", "把人", "让人", "不是", "而是",
     "才是", "就是", "只是", "还是", "也是", "都是",
+)
+_LEADING_TIME_SCENE_PREFIX_RE = re.compile(
+    r"^(?:今天上午|今天下午|今天早上|今天晚上|昨天上午|昨天下午|前两天|刚才|刚刚|这时候|当时)"
 )
 _COVER_ZHEN_PROTECT_PREV = set("保逼传纯天失认写果当较求仿修返本童清归率")
 _COVER_NUM_UNIT_RE = re.compile(
@@ -818,6 +874,13 @@ def _strip_cover_dangling_tail(text: str, min_len: int = 3) -> str:
         if matched_w:
             out = out[: -len(matched_w)]
             continue
+        if (
+            len(out) >= min_len + 2
+            and out[-1] in "一二两三四五六七八九十几"
+            and out[-2] in "了有是来去挂铺坐买做说问拍换给打放摆拿"
+        ):
+            out = out[:-1]
+            continue
         if out[-1] in _COVER_DANGLING_CHARS:
             out = out[:-1]
             continue
@@ -856,6 +919,9 @@ def _semantic_phrase_trim(text: str, max_chars: int = 12) -> str:
         return ""
     if len(s) <= max_chars:
         return s
+    no_time = _LEADING_TIME_SCENE_PREFIX_RE.sub("", s).strip(" ，,。！？!?、；;：:.,~-|…—～·｜")
+    if no_time and 4 <= len(no_time) <= max_chars:
+        return _strip_cover_dangling_tail(no_time, min_len=3)
     clauses = [c.strip() for c in re.split(r"[，。！？；：、·｜|]+", s) if c.strip()]
     if clauses:
         if len(clauses[0]) <= max_chars:
@@ -879,7 +945,14 @@ def _semantic_phrase_trim(text: str, max_chars: int = 12) -> str:
             else:
                 break
         if len(buf) >= 3:
-            return _strip_cover_dangling_tail(buf, min_len=3)
+            trimmed_tok = _strip_cover_dangling_tail(buf, min_len=3)
+            if (
+                len(trimmed_tok) >= 4
+                and trimmed_tok[-1] in "一二两三四五六七八九十几"
+                and trimmed_tok[-2] in "了有是来去挂铺坐买做说问拍换给打放摆拿"
+            ):
+                trimmed_tok = _strip_cover_dangling_tail(trimmed_tok[:-1], min_len=3)
+            return trimmed_tok
     # 不得停在虚词、副词、介词或单字碎词上
     cut = s[:max_chars]
     return _strip_cover_dangling_tail(cut, min_len=3)
@@ -891,7 +964,15 @@ _COVER_FILLER_KWS = {
     "观众", "常见", "有用", "重要", "关键", "明显", "直接", "简单",
     "没有", "不是", "还是", "可以", "能够", "已经", "正在", "非常", "真的", "比较",
     "特别", "知道", "觉得", "感觉", "所有人", "一句话", "时候", "东西", "地方", "事情",
+    "不太会", "不会", "不能", "不要", "不太", "不想", "不敢", "不懂", "一直", "专门",
+    "本来", "原来", "结果", "后来", "说实话", "老实说", "老实讲", "今天", "昨天",
+    "明天", "上午", "下午", "今天上午", "今天下午", "进来", "出去", "过去", "过来",
+    "坐坐", "喝杯", "一趟", "一下",
 }
+_EMPTY_MODAL_VERBS = {
+    "会", "能", "要", "想", "敢", "去", "来", "做", "说", "讲", "看", "给", "把", "让", "叫", "到", "太", "不", "没",
+}
+_EMPTY_POS_TAGS = {"d", "r", "c", "p", "u", "uj", "ul", "y", "f", "t"}
 _LEADING_QUANTIFIER_RE = re.compile(r"^(?:这|那|一)[个条种次句段张块位套项款批组版]$")
 _LEADING_FILLER_PREFIX_RE = re.compile(
     r"^(?:其实|而且|但是|所以|因为|然后|就是|如果|只要|虽然|关于|对于|通过|而是)"
@@ -994,15 +1075,15 @@ def _clean_cover_keywords(
     sentences: List[Dict[str, Any]],
     raw_kps: Optional[List[str]] = None,
 ) -> List[str]:
-    candidates: List[str] = []
+    tagged_candidates: List[Tuple[str, bool]] = []
     if raw_kps:
-        candidates.extend(str(k or "") for k in raw_kps)
+        tagged_candidates.extend((str(k or ""), True) for k in raw_kps)
     for sent in (sentences or [])[:6]:
         for kw in (sent.get("keywords") or []):
-            candidates.append(str(kw or ""))
+            tagged_candidates.append((str(kw or ""), False))
     script_blob = _build_script_blob(sentences)
 
-    def _clean_one(raw_kw: str) -> str:
+    def _clean_one(raw_kw: str, from_raw: bool = False) -> str:
         s = re.sub(r"[\[\]【】（）()《》\"'“”‘’\s]+", "", str(raw_kw or "")).strip("，,。！？!?、；;：:.,~…·—-｜|")
         if not s or s in _CTA_STOP_KWS or any(cta in s for cta in _CTA_STOP_KWS):
             return ""
@@ -1022,12 +1103,27 @@ def _clean_cover_keywords(
                 s = s[m_lead.end():]
                 continue
             break
+        for adv_tail in ("专门", "一直", "本来", "其实"):
+            if s.endswith(adv_tail) and len(s) - len(adv_tail) >= 2:
+                s = s[:-len(adv_tail)]
         s = _strip_cover_dangling_tail(s, min_len=2)
         s = _strip_leading_quantifier(s)
         if len(s) < 2 or s in _COVER_FILLER_KWS or s in _CTA_STOP_KWS or any(cta in s for cta in _CTA_STOP_KWS):
             return ""
         if _is_raw_asset_token(s, script_blob) or _is_chopped_asr_fragment(s, sentences):
             return ""
+        # 来自已保存 audio_events 的旧错词：纯中文且不在当前 script_blob 时，需达到半数以上 2 字连续子串命中，否则视作旧转写残留剔除
+        if (
+            not from_raw
+            and script_blob
+            and re.fullmatch(r"[\u4e00-\u9fff]+", s)
+            and s not in script_blob
+        ):
+            total_bi = max(1, len(s) - 1)
+            hit_bi = sum(1 for i in range(total_bi) if s[i:i + 2] in script_blob)
+            req_bi = 1 if len(s) <= 2 else (total_bi // 2 + 1)
+            if hit_bi < req_bi:
+                return ""
         if len(s) > 10:
             s = _semantic_phrase_trim(s, 8)
             if len(s) < 2:
@@ -1043,10 +1139,16 @@ def _clean_cover_keywords(
                 return ""
             if len(pairs) == 1 and pairs[0][1] in ("a", "ad", "d") and s not in ("极简", "对比"):
                 return ""
+            if all(
+                (f in _EMPTY_POS_TAGS or w in _EMPTY_MODAL_VERBS or w in _COVER_FILLER_KWS)
+                for w, f in pairs
+            ):
+                return ""
             has_content = any(
                 f.startswith(("n", "v", "a", "l", "i", "eng", "x"))
                 and w not in _COVER_FILLER_KWS
                 and w not in _COVER_DANGLING_CHARS
+                and w not in _EMPTY_MODAL_VERBS
                 for w, f in pairs
             )
             if not has_content:
@@ -1057,18 +1159,18 @@ def _clean_cover_keywords(
 
     cleaned: List[str] = []
     seen: set[str] = set()
-    for raw_kw in candidates:
-        ck = _clean_one(raw_kw)
+    for raw_kw, from_raw in tagged_candidates:
+        ck = _clean_one(raw_kw, from_raw=from_raw)
         if ck and ck not in seen:
             cleaned.append(ck)
             seen.add(ck)
 
-    if len(cleaned) < 2 and sentences:
+    if len(cleaned) < 4 and sentences:
         try:
             import jieba.posseg as pseg  # type: ignore
             import jieba  # type: ignore
             jieba.setLogLevel(60)
-            for sent in (sentences or [])[:6]:
+            for sent in (sentences or [])[:8]:
                 stxt = _normalize_unpunctuated_copula(str(sent.get("text") or "").strip())
                 if not stxt:
                     continue
@@ -1081,21 +1183,50 @@ def _clean_cover_keywords(
                         if idx_p + 1 < len(pairs) and pairs[idx_p + 1][1].startswith(("n", "vn", "eng")) and len(phrase + pairs[idx_p + 1][0]) <= 6:
                             phrase = phrase + pairs[idx_p + 1][0]
                             idx_p += 1
-                        ck = _clean_one(phrase)
+                        ck = _clean_one(phrase, from_raw=False)
                         if ck and ck not in seen and not any(ck in ex for ex in cleaned):
                             cleaned.append(ck)
                             seen.add(ck)
                     elif f in ("a", "m") and idx_p + 1 < len(pairs) and pairs[idx_p + 1][1].startswith(("n", "vn")):
                         phrase = w + pairs[idx_p + 1][0]
                         if not _LEADING_QUANTIFIER_RE.fullmatch(w) and 2 <= len(phrase) <= 6:
-                            ck = _clean_one(phrase)
+                            ck = _clean_one(phrase, from_raw=False)
                             if ck and ck not in seen and not any(ck in ex for ex in cleaned):
                                 cleaned.append(ck)
                                 seen.add(ck)
                         idx_p += 1
                     idx_p += 1
-                    if len(cleaned) >= 6:
+                    if len(cleaned) >= 8:
                         break
+        except Exception:
+            pass
+
+    if cleaned and script_blob:
+        try:
+            import jieba.posseg as pseg  # type: ignore
+            import jieba  # type: ignore
+            jieba.setLogLevel(60)
+
+            def _entity_rank(kw: str, idx_orig: int) -> Tuple[int, int]:
+                in_script = kw in script_blob
+                ps = [(p.word, p.flag) for p in pseg.lcut(kw) if p.word.strip()]
+                has_proper = any(f in ("nr", "ns", "nt", "nz", "eng") for _, f in ps)
+                has_noun = any(f.startswith(("n", "vn", "eng")) for _, f in ps)
+                vague_tail = kw.endswith(("话", "里", "事"))
+                if in_script and has_proper and len(kw) >= 2:
+                    return (0, idx_orig)
+                if in_script and has_noun and len(kw) >= 3 and not vague_tail:
+                    return (0, idx_orig)
+                if in_script and has_noun and not vague_tail:
+                    return (1, idx_orig)
+                return (2, idx_orig)
+
+            cleaned = [
+                kw for _, kw in sorted(
+                    ((_entity_rank(kw, i), kw) for i, kw in enumerate(cleaned)),
+                    key=lambda x: x[0],
+                )
+            ]
         except Exception:
             pass
     return cleaned
@@ -1270,8 +1401,203 @@ _GBRO_BANNED_FX = ("全息投影", "粒子效果", "发光特效")
 
 
 def _norm_media_key(path_or_name: str) -> str:
-    name = Path(str(path_or_name or "").replace("\\", "/")).name
-    return re.sub(r"^norm_[0-9]+_", "", name)
+    stem = Path(str(path_or_name or "").replace("\\", "/")).stem
+    return re.sub(r"^norm_[0-9]+_", "", stem).lower()
+
+
+def _open_image_any(path: Path, work_dir: Optional[Path] = None) -> Image.Image:
+    """读取常见位图及 macOS HEIC 照片并矫正 EXIF 方向，返回 RGB 图像。"""
+    src = Path(path).expanduser()
+    try:
+        with Image.open(src) as im:
+            return ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:
+        sips_bin = find_bin("sips") or shutil.which("sips")
+        if src.suffix.lower() not in (".heic", ".heif") or not sips_bin:
+            raise
+        if work_dir is not None:
+            tmp_jpg = Path(work_dir) / f"_heic_{src.stem}.jpg"
+            run_cmd([sips_bin, "-s", "format", "jpeg", str(src), "--out", str(tmp_jpg)], check=True)
+            with Image.open(tmp_jpg) as im:
+                return ImageOps.exif_transpose(im).convert("RGB")
+        with tempfile.TemporaryDirectory(prefix="svs_heic_") as td:
+            tmp_jpg = Path(td) / f"{src.stem}.jpg"
+            run_cmd([sips_bin, "-s", "format", "jpeg", str(src), "--out", str(tmp_jpg)], check=True)
+            with Image.open(tmp_jpg) as im:
+                return ImageOps.exif_transpose(im).convert("RGB")
+
+
+def _find_account_dir_from_pipeline(pipeline_dir: Path) -> Optional[Path]:
+    try:
+        res = Path(pipeline_dir).resolve()
+        # 标准工作区结构：<ws>/accounts/<account_slug>/projects/<project_id>/pipeline
+        if (
+            res.name == "pipeline"
+            and len(res.parents) >= 4
+            and res.parents[1].name == "projects"
+            and res.parents[3].name == "accounts"
+        ):
+            return res.parents[2]
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_cover_photo_config(
+    pipeline_dir: Path,
+    cover_photo: Optional[Path] = None,
+    cover_group_photo: Optional[Path] = None,
+    hero_photo: Optional[Path] = None,
+) -> Dict[str, Optional[Path]]:
+    """解析封面主角照/合照/账号常驻形象照，优先级：显式参数 > 00_cover_config.json > 账号配置。"""
+    pipe_dir = Path(pipeline_dir)
+    proj_cfg_p = pipe_dir / "00_cover_config.json"
+    proj_cfg = read_json(proj_cfg_p) if proj_cfg_p.is_file() else {}
+    acc_dir = _find_account_dir_from_pipeline(pipe_dir)
+    acc_cfg_p = (acc_dir / "account_cover_config.json") if acc_dir else None
+    acc_cfg = read_json(acc_cfg_p) if (acc_cfg_p and acc_cfg_p.is_file()) else {}
+
+    def _valid(raw: Any) -> Optional[Path]:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        p = Path(s).expanduser()
+        return p if p.is_file() else None
+
+    eff_cover = _valid(cover_photo) or _valid(proj_cfg.get("cover_photo"))
+    eff_group = _valid(cover_group_photo) or _valid(proj_cfg.get("cover_group_photo"))
+    eff_hero = _valid(hero_photo) or _valid(proj_cfg.get("hero_photo")) or _valid(acc_cfg.get("hero_photo"))
+    if eff_hero is None and acc_dir is not None:
+        for ext in ("png", "jpg", "jpeg", "heic"):
+            cand = acc_dir / f"hero_portrait.{ext}"
+            if cand.is_file():
+                eff_hero = cand
+                break
+    return {
+        "cover_photo": eff_cover,
+        "cover_group_photo": eff_group,
+        "hero_photo": eff_hero,
+    }
+
+
+def _extend_34_to_916_soft(crop_3x4: Image.Image) -> Image.Image:
+    """将 3:4 封面等比 2D 扩放 + 高斯虚化 + 上下 28px 柔羽化延展为 1080x1920 竖屏首帧。"""
+    bg_916 = ImageOps.fit(crop_3x4, (CANVAS_WIDTH, CANVAS_HEIGHT), method=Image.Resampling.BICUBIC)
+    bg_916 = bg_916.filter(ImageFilter.GaussianBlur(radius=42))
+    top_edge_arr = np.asarray(crop_3x4.crop((0, 0, CANVAS_WIDTH, 48)), dtype=np.float32)
+    bot_edge_arr = np.asarray(crop_3x4.crop((0, 1440 - 48, CANVAS_WIDTH, 1440)), dtype=np.float32)
+    edge_arr = np.concatenate([top_edge_arr, bot_edge_arr], axis=0)
+    mean_luma = float(np.mean(0.2126 * edge_arr[:, :, 0] + 0.7152 * edge_arr[:, :, 1] + 0.0722 * edge_arr[:, :, 2]))
+    if mean_luma >= 170.0:
+        soft_bg = ImageEnhance.Brightness(bg_916).enhance(0.94).convert("RGBA")
+        veil = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (255, 255, 255, 16))
+        composed_rgba = Image.alpha_composite(soft_bg, veil)
+    else:
+        composed_rgba = ImageEnhance.Brightness(bg_916).enhance(0.68).convert("RGBA")
+    alpha_mask = Image.new("L", (CANVAS_WIDTH, 1440), 255)
+    am_draw = ImageDraw.Draw(alpha_mask)
+    fade_h = 28
+    for i_f in range(fade_h):
+        val = int(round(255.0 * (i_f + 1) / float(fade_h)))
+        am_draw.line([(0, i_f), (CANVAS_WIDTH, i_f)], fill=val)
+        am_draw.line([(0, 1440 - 1 - i_f), (CANVAS_WIDTH, 1440 - 1 - i_f)], fill=val)
+    fg_34 = crop_3x4.convert("RGBA")
+    fg_34.putalpha(alpha_mask)
+    composed_rgba.alpha_composite(fg_34, dest=(0, 240))
+    return composed_rgba.convert("RGB")
+
+
+def _build_custom_cover_base(
+    cover_photo: Optional[Path],
+    cover_group_photo: Optional[Path],
+    work_dir: Path,
+) -> Tuple[Optional[Path], Dict[str, Any]]:
+    """根据用户指定的高清主角照 / 活动合照构建封面底图，严格落在 3:4 安全窗内。"""
+    if cover_photo and cover_group_photo:
+        hero_im = _open_image_any(cover_photo, work_dir=work_dir)
+        grp_im = _open_image_any(cover_group_photo, work_dir=work_dir)
+
+        bg = ImageOps.fit(grp_im, (CANVAS_WIDTH, CANVAS_HEIGHT), method=Image.Resampling.BICUBIC)
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=38))
+        bg = ImageEnhance.Brightness(bg).enhance(0.32).convert("RGBA")
+        scrim = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (8, 10, 14, 70))
+        canvas = Image.alpha_composite(bg, scrim)
+
+        def _make_rounded_card(im: Image.Image, w: int, h: int, radius: int, border_rgba: Tuple[int, int, int, int], centering: Tuple[float, float]) -> Image.Image:
+            fitted = ImageOps.fit(im, (w, h), method=Image.Resampling.LANCZOS, centering=centering).convert("RGBA")
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, w, h], radius=radius, fill=255)
+            fitted.putalpha(mask)
+            card = Image.new("RGBA", (w + 16, h + 16), (0, 0, 0, 0))
+            sh = Image.new("RGBA", (w + 16, h + 16), (0, 0, 0, 0))
+            ImageDraw.Draw(sh).rounded_rectangle([6, 8, w + 12, h + 14], radius=radius, fill=(0, 0, 0, 150))
+            sh = sh.filter(ImageFilter.GaussianBlur(radius=6))
+            card = Image.alpha_composite(card, sh)
+            card.alpha_composite(fitted, dest=(8, 6))
+            ImageDraw.Draw(card).rounded_rectangle([8, 6, w + 8, h + 6], radius=radius, outline=border_rgba, width=4)
+            return card
+
+        gx0, gy0, gw, gh = 68, 456, 944, 532
+        grp_card = _make_rounded_card(grp_im, gw, gh, 24, (245, 214, 123, 235), (0.5, 0.56))
+        canvas.alpha_composite(grp_card, dest=(gx0 - 8, gy0 - 6))
+
+        px0, py0, pw, ph = 536, 1012, 476, 568
+        hero_card = _make_rounded_card(hero_im, pw, ph, 26, (255, 225, 53, 245), (0.5, 0.22))
+        canvas.alpha_composite(hero_card, dest=(px0 - 8, py0 - 6))
+
+        out_p = work_dir / "custom_group_hero_base.png"
+        canvas.convert("RGB").save(out_p, quality=95)
+        return out_p, {
+            "score": 0.98,
+            "detail": "custom_group_and_hero_collage",
+            "has_real_face": True,
+            "graded_matched": True,
+            "custom_layout": "group_hero_split",
+            "group_box": {"x": gx0, "y": gy0, "w": gw, "h": gh},
+            "hero_box": {"x": px0, "y": py0, "w": pw, "h": ph},
+            "face_bbox": {"x": (px0 + 95) / float(CANVAS_WIDTH), "y": (py0 + 60) / float(CANVAS_HEIGHT), "w": 280 / float(CANVAS_WIDTH), "h": 280 / float(CANVAS_HEIGHT)},
+        }
+
+    single_p = cover_photo or cover_group_photo
+    if single_p is None:
+        return None, {"score": 0.0, "face_bbox": None, "reason": "no_custom_photo"}
+
+    src_im = _open_image_any(single_p, work_dir=work_dir)
+    crop_3x4 = ImageOps.fit(src_im, (CANVAS_WIDTH, 1440), method=Image.Resampling.LANCZOS, centering=(0.5, 0.25))
+    full_916 = _extend_34_to_916_soft(crop_3x4)
+    out_p = work_dir / "custom_hero_base.png"
+    full_916.save(out_p, quality=95)
+
+    face_bbox: Optional[Dict[str, Any]] = None
+    try:
+        vmap = inspect_images([out_p])
+        faces = (vmap.get(str(out_p)) or {}).get("faces") or []
+        if faces:
+            f0 = max(
+                faces,
+                key=lambda b: float((b.get("bbox") if isinstance(b.get("bbox"), dict) else b).get("w", 0.0))
+                * float((b.get("bbox") if isinstance(b.get("bbox"), dict) else b).get("h", 0.0)),
+            )
+            bb = f0.get("bbox") if isinstance(f0.get("bbox"), dict) else f0
+            face_bbox = {
+                "x": float(bb.get("x", 0.30)),
+                "y": float(bb.get("y", 0.24)),
+                "w": float(bb.get("w", 0.28)),
+                "h": float(bb.get("h", 0.22)),
+            }
+    except Exception:
+        face_bbox = None
+
+    if face_bbox is None and cover_photo is not None:
+        face_bbox = {"x": 0.30, "y": 0.25, "w": 0.32, "h": 0.22}
+
+    return out_p, {
+        "score": 0.97,
+        "detail": "custom_hero_photo" if cover_photo else "custom_group_photo",
+        "has_real_face": True,
+        "graded_matched": True,
+        "face_bbox": face_bbox,
+    }
 
 
 def extract_content_ref_frames(
@@ -1279,6 +1605,7 @@ def extract_content_ref_frames(
     subject_hint: str = "",
     style_id: Optional[str] = None,
     max_refs: int = 2,
+    group_photo: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """
     从实拍 B-roll（04_edl.json 优先，回退 01_manifest.json）结合 00_visual_index.json 与 03_audio_events.json
@@ -1286,9 +1613,33 @@ def extract_content_ref_frames(
     纯单机口播无实拍 B-roll 时返回 []。
     """
     pipeline_dir = Path(pipeline_dir)
+    refs_out: List[Dict[str, Any]] = []
+    cfg_photos = _resolve_cover_photo_config(pipeline_dir, cover_group_photo=group_photo)
+    eff_group_p = cfg_photos.get("cover_group_photo")
+    if eff_group_p is not None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="svs_grp_ref_") as td_g:
+                grp_rgb = _open_image_any(eff_group_p, work_dir=Path(td_g))
+                grp_3x4 = ImageOps.fit(grp_rgb, (CANVAS_WIDTH, 1440), method=Image.Resampling.LANCZOS, centering=(0.5, 0.50))
+                dest_grp = pipeline_dir / "09_content_ref_01.png"
+                grp_3x4.save(dest_grp)
+            refs_out.append({
+                "path": str(dest_grp.resolve()),
+                "source_media": str(eff_group_p.resolve()),
+                "time_sec": 0.0,
+                "tags": ["合影主视觉", "实体门店", "真人实拍"],
+                "description": "指定活动合影/主视觉现场参考照片",
+                "score": 180.0,
+            })
+        except Exception:
+            pass
+
+    if len(refs_out) >= max(1, int(max_refs)):
+        return refs_out
+
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
-        return []
+        return refs_out
 
     man_p = pipeline_dir / "01_manifest.json"
     edl_p = pipeline_dir / "04_edl.json"
@@ -1365,7 +1716,7 @@ def extract_content_ref_frames(
         })
 
     if not candidates:
-        return []
+        return refs_out
 
     query_terms: List[str] = []
     hint_clean = re.sub(r"[\s，。！？、,.!?]+", "", str(subject_hint or "")).strip()
@@ -1501,9 +1852,10 @@ def extract_content_ref_frames(
             else:
                 non_face_picks.append((fpath, cand))
 
-        final_picks = (non_face_picks or face_picks)[:max(1, int(max_refs))]
-        for idx_out, (fpath, cand) in enumerate(final_picks, start=1):
-            dest = pipeline_dir / f"09_content_ref_{idx_out:02d}.png"
+        final_picks = (non_face_picks or face_picks)[:max(0, int(max_refs) - len(refs_out))]
+        start_idx = len(refs_out) + 1
+        for offset_i, (fpath, cand) in enumerate(final_picks):
+            dest = pipeline_dir / f"09_content_ref_{start_idx + offset_i:02d}.png"
             shutil.copy2(fpath, dest)
             refs_out.append({
                 "path": str(dest.resolve()),
@@ -1516,11 +1868,42 @@ def extract_content_ref_frames(
     return refs_out
 
 
-def extract_best_host_face_frame(pipeline_dir: Path) -> Optional[Dict[str, Any]]:
+def extract_best_host_face_frame(
+    pipeline_dir: Path,
+    hero_photo: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
     """
-    从 A-roll 口播素材中自动筛选主播五官最清晰、角度端正、曝光自然的一帧，
-    保存为 pipeline/09_host_face_ref.png，作为 gbro-cover-design 封面制作的图1人脸垫图。
+    优先采用用户指定的封面主角照或账号常驻形象照作为图1人脸参考；
+    未指定时从 A-roll 口播素材中自动筛选五官最清晰、曝光自然的一帧，保存为 pipeline/09_host_face_ref.png。
     """
+    pipeline_dir = Path(pipeline_dir)
+    cfg_photos = _resolve_cover_photo_config(pipeline_dir, hero_photo=hero_photo)
+    eff_hero = cfg_photos.get("hero_photo") if hero_photo is not None else (cfg_photos.get("cover_photo") or cfg_photos.get("hero_photo"))
+    if eff_hero is not None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="svs_hero_ref_") as td_h:
+                im_rgb = _open_image_any(eff_hero, work_dir=Path(td_h))
+                im_rgb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                ref_out = pipeline_dir / "09_host_face_ref.png"
+                im_rgb.save(ref_out)
+            face_meta: Dict[str, Any] = {"has_face": True, "source_kind": "user_hero_photo"}
+            try:
+                vmap = inspect_images([ref_out])
+                faces = (vmap.get(str(ref_out)) or {}).get("faces") or []
+                if faces:
+                    face_meta["face_bbox"] = faces[0]
+            except Exception:
+                pass
+            return {
+                "path": str(ref_out.resolve()),
+                "source_media": str(eff_hero.resolve()),
+                "time_sec": 0.0,
+                "score": 98.0,
+                **face_meta,
+            }
+        except Exception:
+            pass
+
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
         return None
@@ -1531,9 +1914,12 @@ def extract_best_host_face_frame(pipeline_dir: Path) -> Optional[Dict[str, Any]]
 
     if man_p.is_file():
         for it in (read_json(man_p).get("items") or []):
-            if it.get("role") != "a_roll" or it.get("usable") is False or it.get("video_grade") == "ng":
+            if it.get("role") != "a_roll" or it.get("usable") is False or it.get("video_grade") in ("ng", "audio_only") or it.get("media_type") == "audio_only":
                 continue
-            mp = Path(str(it.get("normalized_mp4") or it.get("source_path") or ""))
+            mp_str = str(it.get("normalized_mp4") or it.get("source_path") or "").strip()
+            if not mp_str:
+                continue
+            mp = Path(mp_str)
             if mp.is_file() and str(mp.resolve()) not in seen_paths:
                 seen_paths.add(str(mp.resolve()))
                 aroll_sources.append((mp, 0.25, max(0.8, float(it.get("duration_sec") or 4.0) - 0.25), list(it.get("excluded_windows") or [])))
@@ -1779,6 +2165,8 @@ def build_gbro_cover_handoff(
     gbro_style: Optional[str] = None,
     dish_or_subject: str = "",
     dir_plan: Optional[Dict[str, Any]] = None,
+    hero_photo: Optional[Path] = None,
+    group_photo: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     通用衔接内置 `gbro-cover-design` 10 风格多参考图封面制作技能：
@@ -1831,12 +2219,13 @@ def build_gbro_cover_handoff(
         else raw_subject_cand
     )
 
-    face_ref = extract_best_host_face_frame(pipeline_dir)
+    face_ref = extract_best_host_face_frame(pipeline_dir, hero_photo=hero_photo)
     content_refs = extract_content_ref_frames(
         pipeline_dir,
         subject_hint=eff_subject,
         style_id=eff_style_id,
         max_refs=2,
+        group_photo=group_photo,
     )
 
     cand_style = str(
@@ -2001,6 +2390,9 @@ def run_step9(
     style_id: Optional[str] = None,
     code_cover_4k: bool = False,
     agent: Optional[str] = None,
+    cover_photo: Optional[Path] = None,
+    cover_group_photo: Optional[Path] = None,
+    hero_photo: Optional[Path] = None,
 ) -> Dict[str, Any]:
     audio_events = read_json(pipeline_dir / "03_audio_events.json")
     edl = read_json(pipeline_dir / "04_edl.json")
@@ -2303,26 +2695,68 @@ def run_step9(
     cover_3x4_path = pipeline_dir / "09_cover_3x4.jpg"
     ui_preview_path = pipeline_dir / "09_ui_safe_preview.jpg"
 
-    gbro_i2i_raw = str(dir_plan.get("gbro_cover_3x4_path") or "").strip()
-    gbro_i2i_p: Optional[Path] = Path(gbro_i2i_raw).expanduser() if gbro_i2i_raw else None
-    if not (gbro_i2i_p and gbro_i2i_p.is_file()):
-        for cand_name in ("09_gbro_i2i_cover_3x4.png", "09_gbro_i2i_cover_3x4.jpg"):
+    gbro_i2i_p: Optional[Path] = None
+    is_gbro_9x16 = False
+    for raw_key, cands, cand_is_9x16 in (
+        ("gbro_cover_9x16_path", ("09_gbro_i2i_cover_9x16.png", "09_gbro_i2i_cover_9x16.jpg", "09_gbro_i2i_cover_9x16.jpeg"), True),
+        ("gbro_cover_3x4_path", ("09_gbro_i2i_cover_3x4.png", "09_gbro_i2i_cover_3x4.jpg", "09_gbro_i2i_cover_3x4.jpeg"), False),
+    ):
+        raw_p = str(dir_plan.get(raw_key) or "").strip()
+        cand_p: Optional[Path] = Path(raw_p).expanduser() if raw_p else None
+        if cand_p and cand_p.is_file():
+            gbro_i2i_p = cand_p
+            is_gbro_9x16 = cand_is_9x16
+            break
+        for cand_name in cands:
             cp = pipeline_dir / cand_name
             if cp.is_file():
                 gbro_i2i_p = cp
+                is_gbro_9x16 = cand_is_9x16
                 break
-        else:
-            gbro_i2i_p = None
+        if gbro_i2i_p is not None:
+            break
 
     person_cutout_applied = False
     person_mask_img: Optional[Image.Image] = None
-    best_meta: Dict[str, Any] = {"score": 0.96, "detail": "gbro_i2i_cover", "graded_matched": True}
+    best_meta: Dict[str, Any] = {
+        "score": 0.98 if is_gbro_9x16 else 0.96,
+        "detail": "gbro_i2i_cover_9x16" if is_gbro_9x16 else "gbro_i2i_cover",
+        "graded_matched": True,
+    }
     cover_mode = "template_composite"
+    cover_aspect = "9x16_composite"
+    first_frame_cover_enabled = False if dir_plan.get("first_frame_cover_enabled") is False else True
 
-    if gbro_i2i_p is not None:
-        # V11 真图生图 gbro-cover-design 封面直出路径：保持原图文字与人像零二次压字污染，
+    if gbro_i2i_p is not None and is_gbro_9x16:
+        # 9:16 原生封面直出路径：无模糊填边高质量输出 1080x1920，再严格居中裁切中央 1080x1440 安全区。
+        cover_mode = "gbro_i2i_generated"
+        cover_aspect = "9x16_native"
+        with Image.open(gbro_i2i_p) as src_im:
+            src_rgb = src_im.convert("RGB")
+        if src_rgb.size == (CANVAS_WIDTH, CANVAS_HEIGHT):
+            composed = src_rgb
+        else:
+            composed = ImageOps.fit(
+                src_rgb,
+                (CANVAS_WIDTH, CANVAS_HEIGHT),
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.5),
+            )
+        composed.save(cover_path, quality=95)
+
+        safe_y0 = (CANVAS_HEIGHT - 1440) // 2
+        crop_3x4 = composed.crop((0, safe_y0, CANVAS_WIDTH, safe_y0 + 1440))
+        crop_3x4.save(cover_3x4_path, quality=94)
+
+        fit_sub = cover_sub
+        card_y = 260
+        thumb_eval_box = (80, 260, 1000, 760)
+        font_path = find_commercial_font(["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "NotoSansSC-Bold.ttf"])
+    elif gbro_i2i_p is not None:
+        # V11 真图生图 gbro-cover-design 3:4 回退路径：保持原图文字与人像零二次压字污染，
         # 标准输出 3:4 (1080x1440) 并柔化上下延展成 9:16 (1080x1920) 完整海报。
         cover_mode = "gbro_i2i_generated"
+        cover_aspect = "3x4_extended"
         with Image.open(gbro_i2i_p) as src_im:
             src_rgb = src_im.convert("RGB")
         sw, sh = src_rgb.size
@@ -2340,32 +2774,7 @@ def run_step9(
         crop_3x4 = src_rgb.resize((CANVAS_WIDTH, 1440), Image.Resampling.LANCZOS)
         crop_3x4.save(cover_3x4_path, quality=94)
 
-        # 9:16 满屏首帧延展：以完整 3:4 画面做 2D 等比扩放裁切 + 强高斯虚化(r=42) + 自适应亮度柔化，
-        # 彻底消灭 12px 边缘条 23.3 倍拉伸导致的横向/纵向条纹块
-        bg_916 = ImageOps.fit(crop_3x4, (CANVAS_WIDTH, CANVAS_HEIGHT), method=Image.Resampling.BICUBIC)
-        bg_916 = bg_916.filter(ImageFilter.GaussianBlur(radius=42))
-        top_edge_arr = np.asarray(crop_3x4.crop((0, 0, CANVAS_WIDTH, 48)), dtype=np.float32)
-        bot_edge_arr = np.asarray(crop_3x4.crop((0, 1440 - 48, CANVAS_WIDTH, 1440)), dtype=np.float32)
-        edge_arr = np.concatenate([top_edge_arr, bot_edge_arr], axis=0)
-        mean_luma = float(np.mean(0.2126 * edge_arr[:, :, 0] + 0.7152 * edge_arr[:, :, 1] + 0.0722 * edge_arr[:, :, 2]))
-        if mean_luma >= 170.0:
-            soft_bg = ImageEnhance.Brightness(bg_916).enhance(0.94).convert("RGBA")
-            veil = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (255, 255, 255, 16))
-            composed_rgba = Image.alpha_composite(soft_bg, veil)
-        else:
-            composed_rgba = ImageEnhance.Brightness(bg_916).enhance(0.68).convert("RGBA")
-        # 给 3:4 上下边缘加 28px 柔羽化 Alpha 完美融入延展底
-        alpha_mask = Image.new("L", (CANVAS_WIDTH, 1440), 255)
-        am_draw = ImageDraw.Draw(alpha_mask)
-        fade_h = 28
-        for i_f in range(fade_h):
-            val = int(round(255.0 * (i_f + 1) / float(fade_h)))
-            am_draw.line([(0, i_f), (CANVAS_WIDTH, i_f)], fill=val)
-            am_draw.line([(0, 1440 - 1 - i_f), (CANVAS_WIDTH, 1440 - 1 - i_f)], fill=val)
-        fg_34 = crop_3x4.convert("RGBA")
-        fg_34.putalpha(alpha_mask)
-        composed_rgba.alpha_composite(fg_34, dest=(0, 240))
-        composed = composed_rgba.convert("RGB")
+        composed = _extend_34_to_916_soft(crop_3x4)
         composed.save(cover_path, quality=94)
 
         fit_sub = cover_sub
@@ -2373,15 +2782,33 @@ def run_step9(
         thumb_eval_box = (80, 260, 1000, 760)
         font_path = find_commercial_font(["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "NotoSansSC-Bold.ttf"])
     else:
+        photo_cfg = _resolve_cover_photo_config(
+            pipeline_dir,
+            cover_photo=cover_photo,
+            cover_group_photo=cover_group_photo,
+            hero_photo=hero_photo,
+        )
+        eff_custom_hero = photo_cfg["cover_photo"] or photo_cfg["hero_photo"]
+        eff_custom_group = photo_cfg["cover_group_photo"]
+
         with tempfile.TemporaryDirectory(prefix="svs_cover_") as td:
             td_p = Path(td)
-            best_frame_p, best_meta = pick_best_cover_frame(
-                edl, pipeline_dir, td_p, color_plan=color_plan, audio_events=audio_events
-            )
+            if not is_code_video and (eff_custom_hero is not None or eff_custom_group is not None):
+                best_frame_p, best_meta = _build_custom_cover_base(eff_custom_hero, eff_custom_group, td_p)
+                cover_mode = str(best_meta.get("detail") or "custom_hero_photo")
+            else:
+                best_frame_p, best_meta = pick_best_cover_frame(
+                    edl, pipeline_dir, td_p, color_plan=color_plan, audio_events=audio_events
+                )
             if best_frame_p and best_frame_p.exists():
                 base_img = Image.open(best_frame_p).convert("RGBA")
                 # 决策 2A：若存在真人人脸主体且本机支持 macOS 原生 Apple Vision 前景人像分割，预提取人物前景蒙版用于主体压字纵深海报
-                if best_meta.get("has_real_face", True) and best_meta.get("face_bbox") and not is_code_video:
+                if (
+                    best_meta.get("has_real_face", True)
+                    and best_meta.get("face_bbox")
+                    and not is_code_video
+                    and best_meta.get("custom_layout") != "group_hero_split"
+                ):
                     mask_p = td_p / "person_mask.png"
                     if segment_person_mask(best_frame_p, mask_p):
                         try:
@@ -2401,19 +2828,22 @@ def run_step9(
         style_entry = load_style_spectrum_entry(eff_style) if eff_style else None
         cover_layout_id = str(((style_entry or {}).get("title_cover_layout") or {}).get("layout_id") or "")
         is_code_cover_layout = bool((is_code_video or best_meta.get("is_code_broll")) and not best_meta.get("has_real_face"))
-        use_gbro_poster = (not is_code_cover_layout) and (
-            bool(cov_spec)
+        is_custom_group_split = (not is_code_cover_layout) and (best_meta.get("custom_layout") == "group_hero_split")
+        has_custom_hero_single = (not is_code_cover_layout) and (not is_custom_group_split) and str(best_meta.get("detail") or "").startswith("custom_")
+        use_gbro_poster = (not is_code_cover_layout) and (not is_custom_group_split) and (
+            has_custom_hero_single
+            or bool(cov_spec)
             or dir_plan_p.is_file()
             or eff_style == "style_02"
             or cover_layout_id not in ("four_corner_editorial",)
         )
-        use_jianying_poster = (not is_code_cover_layout) and (not use_gbro_poster) and (cover_layout_id == "jianying_poster_4zone")
+        use_jianying_poster = (not is_code_cover_layout) and (not is_custom_group_split) and (not use_gbro_poster) and (cover_layout_id == "jianying_poster_4zone")
         sub_spec = (style_entry or {}).get("subtitle_spec") or {}
         style_font_cands = sub_spec.get("font_candidates") or pal.get("font_candidates")
-        if is_code_cover_layout or use_gbro_poster or is_unified_s02:
-            # 狗哥爆款封面 / 纯代码封面：超粗无衬线方正黑体，硬朗高点击视觉冲击
+        if is_code_cover_layout or is_custom_group_split or use_gbro_poster or is_unified_s02:
+            # 狗哥爆款封面 / 自定义主角拼版 / 纯代码封面：超粗无衬线方正黑体，硬朗高点击视觉冲击
             style_font_cands = ["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "NotoSansSC-Bold.ttf"]
-        kw_hex_style = "#FFE135" if (use_gbro_poster or is_code_cover_layout) else str(sub_spec.get("keyword_color") or pal.get("accent_hex") or "#FFBF17")
+        kw_hex_style = "#FFE135" if (use_gbro_poster or is_code_cover_layout or is_custom_group_split) else str(sub_spec.get("keyword_color") or pal.get("accent_hex") or "#FFBF17")
 
         card_x1, card_x2 = 80, SAFE_ZONE["x_max"] - 20  # [80, 860] -> w=780
         card_h = 340
@@ -2500,6 +2930,83 @@ def run_step9(
                 min(860, max(safe_x + 360, int(l1_bb[2]) + 16)),
                 524,
             )
+        elif is_custom_group_split:
+            # 双焦点拼版封面：顶部横幅标题 + 中上活动/实景大合照画框 + 左下亮黄焦点词卡 + 右下主角高清肖像
+            for gy in range(0, 460, 4):
+                a = int(170 * (1.0 - gy / 460.0))
+                scrim_draw.rectangle([0, gy, CANVAS_WIDTH, gy + 4], fill=(8, 10, 14, a))
+
+            safe_x = 76
+            top_safe_w = SAFE_ZONE["x_max"] - safe_x - 16
+            fit_sub = cover_sub
+            if cover_sub:
+                f_sub_s, fit_sub = _fit_text(
+                    draw, cover_sub, font_path, 34, top_safe_w, min_size=22,
+                    stroke_width=4, shadow_dx=2, draw_x=safe_x,
+                )
+                draw.text((safe_x + 2, 266 + 3), fit_sub, fill=(0, 0, 0, 220), font=f_sub_s, stroke_width=4, stroke_fill=(0, 0, 0, 220))
+                draw.text((safe_x, 266), fit_sub, fill=(255, 225, 53, 255), font=f_sub_s, stroke_width=4, stroke_fill=(0, 0, 0, 255))
+
+            f_l1, fit_l1 = _fit_text(
+                draw, cover_main_l1, font_path, 92, top_safe_w, min_size=48,
+                stroke_width=6, shadow_dx=4, draw_x=safe_x,
+            )
+            l1_y = 318
+            draw.text((safe_x + 4, l1_y + 5), fit_l1, fill=(0, 0, 0, 235), font=f_l1, stroke_width=6, stroke_fill=(0, 0, 0, 235))
+            draw.text((safe_x, l1_y), fit_l1, fill=(255, 255, 255, 255), font=f_l1, stroke_width=6, stroke_fill=(0, 0, 0, 255))
+            l1_bb = draw.textbbox((safe_x, l1_y), fit_l1, font=f_l1, stroke_width=6)
+
+            # 左下区严格限定在 [76, 508] 内，绝不触碰右侧 536px 主角像框
+            left_col_w = 432
+            if len(re.sub(r"\s+", "", cover_main_l2)) >= 6:
+                split_lines = _split_balanced_hero_lines(cover_main_l2, max_chars=5)
+                l2_lines = [ln for ln in split_lines if ln][:2] or [cover_main_l2]
+            else:
+                l2_lines = [cover_main_l2]
+
+            fitted_lines: List[Tuple[Any, str, Tuple[int, int, int, int]]] = []
+            max_line_w = 0
+            tot_line_h = 0
+            for ln_txt in l2_lines:
+                f_ln, s_ln = _fit_text(draw, ln_txt, font_path, 72 if len(l2_lines) > 1 else 78, left_col_w - 44, min_size=36)
+                bb_ln = draw.textbbox((0, 0), s_ln, font=f_ln)
+                lw_i = int(bb_ln[2] - bb_ln[0])
+                lh_i = max(52, int(bb_ln[3] - bb_ln[1]))
+                fitted_lines.append((f_ln, s_ln, (bb_ln[0], bb_ln[1], lw_i, lh_i)))
+                max_line_w = max(max_line_w, lw_i)
+                tot_line_h += lh_i
+
+            line_gap = 18 if len(fitted_lines) > 1 else 0
+            pill_w = min(left_col_w, max(220, max_line_w + 48))
+            pill_h = tot_line_h + line_gap + 44
+            pill_x = safe_x
+            pill_y = 1130 if len(fitted_lines) > 1 else 1170
+            draw.rounded_rectangle([pill_x + 4, pill_y + 6, pill_x + pill_w + 4, pill_y + pill_h + 6], radius=16, fill=(0, 0, 0, 185))
+            draw.rounded_rectangle([pill_x, pill_y, pill_x + pill_w, pill_y + pill_h], radius=16, fill=(255, 225, 53, 255))
+            cur_y = pill_y + 22
+            for f_ln, s_ln, (bx0, by0, lw_i, lh_i) in fitted_lines:
+                draw.text(
+                    (pill_x + pill_w // 2, cur_y + lh_i // 2 - int(by0 // 3)),
+                    s_ln, fill=(14, 14, 18, 255), font=f_ln, anchor="mm",
+                )
+                cur_y += lh_i + line_gap
+
+            extra_tag = sub_topic or (cover_sub.split("·")[-1].strip() if "·" in cover_sub else "")
+            if extra_tag and extra_tag not in cover_main_l2 and extra_tag not in cover_main_l1:
+                f_ex, s_ex = _fit_text(draw, f"现场实拍 · {extra_tag}", font_path, 32, left_col_w - 8, min_size=22, stroke_width=4, shadow_dx=2)
+                ex_y = pill_y + pill_h + 28
+                if ex_y + 44 <= 1560:
+                    draw.rounded_rectangle([pill_x, ex_y, pill_x + 72, ex_y + 5], radius=3, fill=(245, 214, 123, 235))
+                    draw.text((pill_x + 2, ex_y + 22), s_ex, fill=(0, 0, 0, 220), font=f_ex, stroke_width=4, stroke_fill=(0, 0, 0, 220))
+                    draw.text((pill_x, ex_y + 20), s_ex, fill=(245, 245, 248, 255), font=f_ex, stroke_width=4, stroke_fill=(0, 0, 0, 255))
+
+            card_y = l1_y
+            thumb_eval_box = (
+                safe_x - 8,
+                260,
+                min(860, max(safe_x + 360, int(l1_bb[2]) + 16)),
+                min(448, int(l1_bb[3]) + 12),
+            )
         elif use_gbro_poster:
             # gbro-cover-design 统一爆款封面：深色柔焦渐变背景 + 清晰正脸人物立体前置 + 上方超粗白字 + 高饱和亮黄警示色块黑字（10% 四边安全区）
             if person_mask_img is not None:
@@ -2511,8 +3018,15 @@ def run_step9(
                 fg_p.putalpha(person_mask_img)
                 base_img = Image.alpha_composite(base_rgb, fg_p)
                 person_cutout_applied = True
+            top_band_arr = np.asarray(base_img.convert("RGB").crop((0, 240, CANVAS_WIDTH, 420)), dtype=np.float32)
+            top_band_luma = float(np.mean(0.2126 * top_band_arr[:, :, 0] + 0.7152 * top_band_arr[:, :, 1] + 0.0722 * top_band_arr[:, :, 2]))
+            top_peak_a = 215 if top_band_luma >= 140.0 else 175
             for gy in range(0, 620, 4):
-                a = int(175 * (1.0 - gy / 620.0))
+                if gy <= 300:
+                    a = top_peak_a if top_band_luma >= 140.0 else int(top_peak_a * (1.0 - gy / 620.0))
+                else:
+                    ratio_g = (gy - 300) / 320.0 if top_band_luma >= 140.0 else (gy / 620.0)
+                    a = int(top_peak_a * max(0.0, 1.0 - ratio_g))
                 scrim_draw.rectangle([0, gy, CANVAS_WIDTH, gy + 4], fill=(10, 12, 18, a))
             for gy in range(1120, CANVAS_HEIGHT, 4):
                 a = int(195 * min(1.0, (gy - 1120) / 480.0))
@@ -2553,10 +3067,11 @@ def run_step9(
             l2_th = max(56, int(l2_bb[3] - l2_bb[1]))
             pill_w = min(safe_w, l2_tw + 52)
             pill_h = l2_th + 30
-            if face_top_px >= l1_y + l1_h + pill_h + 44:
+            head_clear = 92 if has_custom_hero_single else 44
+            if face_top_px >= l1_y + l1_h + pill_h + head_clear:
                 pill_y = l1_y + l1_h + 24
             else:
-                pill_y = max(int(face_bot_px) + 34 if face_bot_px > 0 else 1180, 1210)
+                pill_y = max(int(face_bot_px) + (52 if has_custom_hero_single else 34) if face_bot_px > 0 else 1180, 1210)
                 pill_y = min(1450 - pill_h, pill_y)
             draw.rounded_rectangle(
                 [safe_x + 4, pill_y + 5, safe_x + pill_w + 4, pill_y + pill_h + 5],
@@ -2572,7 +3087,7 @@ def run_step9(
             )
 
             fit_sub = cover_sub
-            if cover_sub and face_top_px < 560 and pill_y >= 1150:
+            if cover_sub and (has_custom_hero_single or face_top_px < 560) and pill_y >= 1150:
                 f_sub_p, fit_sub = _fit_text(
                     draw, cover_sub, font_path, 38, safe_w, min_size=24,
                     stroke_width=4, shadow_dx=2, draw_x=safe_x,
@@ -2583,11 +3098,16 @@ def run_step9(
                     draw.text((safe_x, sub_y), fit_sub, fill=(245, 245, 248, 255), font=f_sub_p, stroke_width=4, stroke_fill=(0, 0, 0, 255))
 
             card_y = l1_y
+            eval_bot_y = (
+                l1_y + l1_h + 16
+                if (pill_y - (l1_y + l1_h)) > 120
+                else max(l1_y + l1_h, pill_y + pill_h) + 12
+            )
             thumb_eval_box = (
                 safe_x - 8,
-                min(l1_y, pill_y) - 8,
+                l1_y - 8,
                 min(860, max(safe_x + 360, safe_x + max(int(l1_bb[2] - l1_bb[0]), pill_w) + 16)),
-                max(l1_y + l1_h, pill_y + pill_h) + 12,
+                eval_bot_y,
             )
         elif use_jianying_poster:
             # 四区高低错落无闷框爆款封面（底图压暗渐变留在主体图层下方，保人物清晰）
@@ -3021,6 +3541,8 @@ def run_step9(
         gbro_style=str(_dp_gbro.get("gbro_style") or _dp_cov.get("gbro_style") or "").strip() or None,
         dish_or_subject=str(_dp_gbro.get("dish_or_subject") or _dp_cov.get("dish_or_subject") or "").strip(),
         dir_plan=dir_plan,
+        hero_photo=cover_photo or hero_photo,
+        group_photo=cover_group_photo,
     )
 
     out = {
@@ -3037,6 +3559,8 @@ def run_step9(
         "thumb_180_contrast_ratio": measured_cover_wcag,
         "person_cutout_applied": person_cutout_applied,
         "cover_mode": cover_mode,
+        "cover_aspect": cover_aspect,
+        "first_frame_cover_enabled": first_frame_cover_enabled,
         "gbro_cover_source": str(gbro_i2i_p.resolve()) if gbro_i2i_p is not None else None,
         "cover_jpg": str(cover_path.resolve()),
         "cover_3x4_jpg": str(cover_3x4_path.resolve()),

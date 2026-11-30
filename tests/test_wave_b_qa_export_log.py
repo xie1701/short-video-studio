@@ -329,6 +329,26 @@ class WaveBQATests(unittest.TestCase):
         )
         self.assertEqual(two_res["sync_ratio"], 1.0, two_res)
 
+        # 1e) 相位+增益双不变净通量差：中高频连续人声受编码器相移和响度缩放(1.25x)影响时，仍能定位精确 1.000s 音效并拦截 1.012s 偏移
+        pdir_phase = self.root / "sfx_phase_shift"
+        pdir_phase.mkdir()
+        bg_hf_ref = np.column_stack([0.08 * np.sin(2.0 * np.pi * 3400.0 * t_ax)] * 2).astype(np.float32)
+        bg_hf_shifted = np.column_stack([1.25 * 0.08 * np.sin(2.0 * np.pi * 3400.0 * t_ax + 1.35)] * 2).astype(np.float32)
+        _write_stereo_wav(pdir_phase / "08_stem_nosfx.wav", bg_hf_ref, sr=sr)
+        write_json(pdir_phase / "06_packaging.json", {
+            "style_id": "style_17",
+            "sfx_cues": [{"id": "sfx_1", "time_sec": 1.0, "onset_time_sec": 1.0, "peak_time_sec": 1.0}],
+        })
+        res_ph_ok = IV.verify_sfx_in_window_blackbox(
+            {"audio_48k": bg_hf_shifted + _make_crisp_sfx(1.000), "sr": sr}, pdir_phase
+        )
+        self.assertEqual(res_ph_ok["status"], "PASS", f"相移人声不应干扰 0ms 对齐 SFX: {res_ph_ok}")
+        res_ph_bad = IV.verify_sfx_in_window_blackbox(
+            {"audio_48k": bg_hf_shifted + _make_crisp_sfx(1.012), "sr": sr}, pdir_phase
+        )
+        self.assertEqual(res_ph_bad["status"], "FAIL", f"相移修复后 12ms 偏移仍须严格拦截: {res_ph_bad}")
+        self.assertEqual(res_ph_bad["onset_sync_ratio"], 0.0)
+
         # 2) SenseVoice 在无 faster-whisper 缓存干净新机上不得被 L1660 短路，且区分粤语自考与普通话回落
         pdir_asr = self.root / "asr_sv"
         pdir_asr.mkdir()
@@ -918,6 +938,76 @@ class WaveBQATests(unittest.TestCase):
 
         audit = CBA.audit_edl_cut_boundaries(str(cs1), edl_ex)
         self.assertEqual(audit.get("freeze_tail_clips") or [], [], audit)
+
+    def test_first_3s_changes_follows_edit_grammar_opening_cuts(self) -> None:
+        """first_3s_changes 须跟随风格白盒 edit_grammar 开场刀数真值（无 style_id 时回落 EDIT_PROFILES）。"""
+        pdir = self.root / "opening_cuts_grammar"
+        mp4 = self._seed_minimal_pipeline(pdir, dur=4.0)
+        evt_frames = {"e1": 24, "e2": 48, "e3": 72}
+        write_json(pdir / "03_audio_events.json", {
+            "locked_duration_sec": 4.0,
+            "locked_duration_frames": 120,
+            "sentences": [{"id": "s1", "text": "今天实拍给你讲清楚关键细节", "start_sec": 0.1, "end_sec": 3.8}],
+            "events": [
+                {"id": eid, "type": "sentence_start", "time_sec": round(fr / 30.0, 4), "frame": fr}
+                for eid, fr in evt_frames.items()
+            ],
+        })
+
+        def _check_first3(style_id: str | None, cut_event_ids: list[str]) -> dict:
+            pts = [0] + [evt_frames[eid] for eid in cut_event_ids] + [120]
+            clips = []
+            for idx in range(len(pts) - 1):
+                f0, f1 = pts[idx], pts[idx + 1]
+                clip = {
+                    "clip_id": f"c{idx + 1}",
+                    "media_path": str(mp4),
+                    "track_role": "b_roll",
+                    "source_in_sec": round(f0 / 30.0, 4),
+                    "source_out_sec": round(f1 / 30.0, 4),
+                    "timeline_in_frame": f0,
+                    "timeline_out_frame": f1,
+                    "timeline_in_sec": round(f0 / 30.0, 4),
+                    "timeline_out_sec": round(f1 / 30.0, 4),
+                    "duration_sec": round((f1 - f0) / 30.0, 4),
+                }
+                if idx > 0:
+                    clip["cut_event_id"] = cut_event_ids[idx - 1]
+                clips.append(clip)
+            edl_payload = {
+                "fps": 30,
+                "edit_profile": "talking",
+                "total_duration_sec": 4.0,
+                "total_frames": 120,
+                "clips": clips,
+            }
+            if style_id:
+                edl_payload["style_id"] = style_id
+            write_json(pdir / "04_edl.json", edl_payload)
+            with patch.object(IV, "run_blackbox_verification", return_value={"checks": []}):
+                rep = QA.inspect_video(pdir, mp4, export_mode="mp4")
+            return next(c for c in rep["checks"] if c["id"] == "first_3s_changes")
+
+        # 1) style_13（白盒真值 cuts_in_first_3s=1）：1 刀 PASS、0 刀 FAIL
+        c13_ok = _check_first3("style_13", ["e1"])
+        self.assertEqual(c13_ok["status"], "PASS", c13_ok)
+        self.assertIn("≥ 1 次", c13_ok["threshold"])
+        c13_fail = _check_first3("style_13", [])
+        self.assertEqual(c13_fail["status"], "FAIL", c13_fail)
+
+        # 2) style_21（白盒真值 cuts_in_first_3s=3）：2 刀严拒 FAIL、3 刀 PASS
+        c21_fail = _check_first3("style_21", ["e1", "e2"])
+        self.assertEqual(c21_fail["status"], "FAIL", c21_fail)
+        self.assertIn("≥ 3 次", c21_fail["threshold"])
+        c21_ok = _check_first3("style_21", ["e1", "e2", "e3"])
+        self.assertEqual(c21_ok["status"], "PASS", c21_ok)
+
+        # 3) 无 style_id 时仍沿用 EDIT_PROFILES["talking"]["opening_cuts"] = 2
+        cdef_fail = _check_first3(None, ["e1"])
+        self.assertEqual(cdef_fail["status"], "FAIL", cdef_fail)
+        self.assertIn("≥ 2 次", cdef_fail["threshold"])
+        cdef_ok = _check_first3(None, ["e1", "e2"])
+        self.assertEqual(cdef_ok["status"], "PASS", cdef_ok)
 
 
 if __name__ == "__main__":

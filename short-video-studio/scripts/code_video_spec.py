@@ -35,6 +35,13 @@ from common import (
     read_json,
     write_json,
 )
+from motion_html_renderer import OPUS_PRESET_IDS, normalize_opus_style
+
+
+def _resolve_visual_preset(visual_preset: Optional[str]) -> Optional[str]:
+    if not visual_preset or not str(visual_preset).strip():
+        return None
+    return normalize_opus_style(visual_preset) or str(visual_preset).strip()
 
 
 _CLAUSE_PREFIX_RE = re.compile(
@@ -158,6 +165,7 @@ def build_code_video_spec(
     exact_copy: Optional[List[str]] = None,
     facts: Optional[List[Dict[str, str]]] = None,
     asset_paths: Optional[List[Path]] = None,
+    visual_preset: Optional[str] = None,
 ) -> Dict[str, Any]:
     """基于真实句界与语义分句构建可直出 OCR 核验的 00_code_spec.json。"""
     sents = [dict(s) for s in (sentences or []) if str(s.get("show") or s.get("text") or "").strip()]
@@ -233,6 +241,7 @@ def build_code_video_spec(
         exact_copy=clean_copy,
         facts=facts,
         asset_paths=asset_paths,
+        visual_preset=visual_preset,
     )
 
 
@@ -323,6 +332,7 @@ def init_code_spec(
     asset_paths: Optional[List[Path]] = None,
     risks: Optional[List[str]] = None,
     must_haves: Optional[List[str]] = None,
+    visual_preset: Optional[str] = None,
 ) -> Dict[str, Any]:
     """初始化并持久化 00_code_spec.json、SPEC.md 与 STRUCTURE.md。"""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -401,11 +411,13 @@ def init_code_spec(
         "音画与音效起音严格同步（单一时间线，无壁钟抖动）",
     ])
 
+    eff_visual_preset = _resolve_visual_preset(visual_preset)
     spec: Dict[str, Any] = {
         "version": 1,
         "mode": "code_video",
         "track": track,
         "style_id": style_id,
+        "visual_preset": eff_visual_preset,
         "title": title,
         "one_idea": one_idea,
         "format": {
@@ -445,7 +457,8 @@ def init_code_spec(
         f"# Code2Video 生产规约 SPEC · {title}",
         "",
         f"- **一句话命题 (One Idea)**：{one_idea}",
-        f"- **画幅格式**：`{width}x{height}` @ `{fps_i}fps` | 目标时长 `{target_dur}s`（总帧数 `{total_frames}`，允许误差 `±10%`） | 视觉风格 `{style_id}`（`{track}` 轨）",
+        f"- **画幅格式**：`{width}x{height}` @ `{fps_i}fps` | 目标时长 `{target_dur}s`（总帧数 `{total_frames}`，允许误差 `±10%`） | 视觉风格 `{style_id}`（`{track}` 轨）"
+        + (f" | 美学预设 `{eff_visual_preset}`" if eff_visual_preset else ""),
         f"- **主字体**：`{Path(font_path).name if font_path else '系统商业回退字体'}` | 字号下限：标题 `≥64px` / 字幕 `≥36px` / 标签 `≥28px`",
         f"- **安全区与字幕预留带**：主文字安全区 `SAFE_ZONE={SAFE_ZONE}`；字幕保留带 `y∈[{SUBTITLE_SAFE_ZONE['y_min']}, {SUBTITLE_SAFE_ZONE['y_max']}]`（代码画面信息避让该带）",
         "",
@@ -876,6 +889,7 @@ def main() -> None:
     parser.add_argument("--out-dir", help="输出目录 (与 --init-spec 配合)")
     parser.add_argument("--duration", type=float, default=15.0)
     parser.add_argument("--style-id", default="style_14")
+    parser.add_argument("--visual-preset", choices=list(OPUS_PRESET_IDS), default=None, help="美学视觉预设")
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--assets", nargs="*", help="需探针测量的外部素材路径列表")
     parser.add_argument("--video", help="与 --init-verify 配合指定成片路径")
@@ -892,6 +906,7 @@ def main() -> None:
             style_id=args.style_id,
             track=args.track,
             asset_paths=asset_ps,
+            visual_preset=args.visual_preset,
         )
         print(f"[code_spec] 已初始化规约 -> {od / '00_code_spec.json'} & SPEC.md & STRUCTURE.md")
         res = validate_code_spec(spec)

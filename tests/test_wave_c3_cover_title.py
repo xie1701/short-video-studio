@@ -401,6 +401,82 @@ class WaveC3CoverTitleTests(unittest.TestCase):
         yellow_ratio = float(np.mean((bot_strip[:, :, 0] > 235) & (bot_strip[:, :, 1] > 210) & (bot_strip[:, :, 2] < 80)))
         self.assertLess(yellow_ratio, 0.05, f"code-html 封面底部不应压盖黄色大字胶囊: yellow_ratio={yellow_ratio:.3f}")
 
+    # ── C3-4: 账号常驻形象照 / 指定主角照 / 活动合照双焦点封面 ───────────────
+    def test_c3_4_custom_hero_and_group_photo_override_video_frame_and_preserve_gbro_ref(self) -> None:
+        sents = [
+            {"id": "s0", "text": "老房翻新收两三万反而亏钱，买十八个箱子替业主打包", "start_sec": 0.0, "end_sec": 4.2, "keywords": ["老房翻新", "十八个箱子"]},
+            {"id": "s1", "text": "门口接待多位到访嘉宾与老邻居参观体验", "start_sec": 4.3, "end_sec": 8.0, "keywords": ["嘉宾参观", "实拍"]},
+        ]
+
+        def _make_portrait(path: Path) -> None:
+            im = Image.new("RGB", (900, 1200), (225, 212, 194))
+            d = ImageDraw.Draw(im)
+            d.ellipse([300, 260, 600, 600], fill=(216, 168, 136))
+            d.rectangle([220, 640, 680, 1180], fill=(92, 134, 178))
+            im.save(path)
+
+        def _make_group(path: Path) -> None:
+            im = Image.new("RGB", (1200, 900), (42, 34, 28))
+            d = ImageDraw.Draw(im)
+            d.rectangle([80, 180, 1120, 320], fill=(186, 36, 36))
+            d.rectangle([120, 620, 1080, 780], fill=(196, 40, 40))
+            im.save(path)
+
+        # 1) 账号目录常驻形象照 account_cover_config.json 自动生效（即使无 A-roll 镜头也能产出图1人脸参考）
+        acc_dir = self.root / "accounts" / "sample_store"
+        pipe_acc = acc_dir / "projects" / "ep_acc" / "pipeline"
+        self._write_minimal_audio_and_edl(pipe_acc, sents, style_id="style_17")
+        hero_acc = self.root / "host_portrait.png"
+        _make_portrait(hero_acc)
+        C.write_json(acc_dir / "account_cover_config.json", {"hero_photo": str(hero_acc)})
+
+        with patch.object(S9, "inspect_images", return_value={}):
+            res_acc = S9.run_step9(pipe_acc, track="store", style_id="style_17")
+        self.assertEqual(res_acc["cover_mode"], "custom_hero_photo")
+        self.assertTrue((pipe_acc / "09_host_face_ref.png").is_file())
+        handoff_acc = res_acc["gbro_cover_handoff"]
+        self.assertIsNotNone(handoff_acc)
+        self.assertEqual((handoff_acc.get("figure_1_face_ref") or {}).get("source_kind"), "user_hero_photo")
+        self.assertTrue(res_acc["thumb_180_legible_ok"])
+        with Image.open(pipe_acc / "09_cover.jpg") as im_a, Image.open(pipe_acc / "09_cover_3x4.jpg") as im_a34:
+            self.assertEqual(im_a.size, (1080, 1920))
+            self.assertEqual(im_a34.size, (1080, 1440))
+
+        # 2) 单条同时指定主角照 + 合照：走双焦点拼版、全部文字不出安全区且不闯入右侧主角框 (x >= 536)
+        pipe_split = acc_dir / "projects" / "ep_split" / "pipeline"
+        self._write_minimal_audio_and_edl(pipe_split, sents, style_id="style_13")
+        grp_p = self.root / "group_banner.png"
+        _make_group(grp_p)
+        drawn_boxes: list[tuple[str, int, int, int]] = []
+        orig_text_fn = ImageDraw.ImageDraw.text
+
+        def _spy_split(self_d, xy, text, *args, **kwargs):
+            sw = int(kwargs.get("stroke_width", 0) or 0)
+            f = kwargs.get("font")
+            anchor = kwargs.get("anchor")
+            if f is not None and isinstance(xy, (tuple, list)) and len(xy) >= 2:
+                bb = self_d.textbbox((int(xy[0]), int(xy[1])), str(text), font=f, stroke_width=sw, anchor=anchor)
+                drawn_boxes.append((str(text), int(bb[0]), int(bb[1]), int(bb[2])))
+            return orig_text_fn(self_d, xy, text, *args, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", _spy_split):
+            res_sp = S9.run_step9(
+                pipe_split,
+                track="store",
+                style_id="style_13",
+                cover_photo=hero_acc,
+                cover_group_photo=grp_p,
+            )
+        self.assertEqual(res_sp["cover_mode"], "custom_group_and_hero_collage")
+        self.assertTrue(res_sp["thumb_180_legible_ok"])
+        self.assertTrue((pipe_split / "09_content_ref_01.png").is_file())
+        handoff_sp = res_sp["gbro_cover_handoff"]
+        self.assertEqual(Path(handoff_sp["figure_2_content_refs"][0]["source_media"]).resolve(), grp_p.resolve())
+        for txt_s, x0, y0, x1 in drawn_boxes:
+            self.assertLessEqual(x1, C.SAFE_ZONE["x_max"], f"双焦点封面文字 {txt_s!r} 右缘越界: {x1}")
+            if y0 >= 1000:
+                self.assertLessEqual(x1, 520, f"左下焦点文案 {txt_s!r} 不得侵入右侧主角框 (x>=536): {x1}")
+
 
 if __name__ == "__main__":
     unittest.main()

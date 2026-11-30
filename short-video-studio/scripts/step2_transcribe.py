@@ -2272,10 +2272,13 @@ def run_step2(
             if wav_key not in audio_cache:
                 audio_cache[wav_key] = load_wav_16k_mono(wav_path)
             y16_ar, sr16_ar = audio_cache[wav_key]
+            ar_mp4 = ar.get("normalized_mp4")
+            ar_label = Path(str(ar_mp4 or wav_path or ar.get("source_path") or "audio")).name
+            is_audio_only = (ar.get("media_type") == "audio_only") or (ar.get("video_grade") == "audio_only") or (not ar_mp4)
 
             if has_user_script and len(arolls) == 1:
                 ar_segs, stype = align_script_to_existing_wav(
-                    wav_path, script_items, ar["normalized_mp4"], model_name=whisper_model,
+                    wav_path, script_items, ar_mp4, model_name=whisper_model,
                     audio_pair=(y16_ar, sr16_ar), dialect=dialect, store_anchor=store_anchor,
                 )
             else:
@@ -2285,29 +2288,32 @@ def run_step2(
                 )
                 if asr_segs is not None and len(asr_segs) > 0:
                     for seg in asr_segs:
-                        seg["source_media"] = ar["normalized_mp4"]
+                        seg["source_media"] = ar_mp4
                         seg["source_audio"] = wav_key
                     ar_segs = asr_segs
-                elif asr_segs is not None and len(asr_segs) == 0:
+                elif asr_segs is not None and len(asr_segs) == 0 and not is_audio_only:
                     # 实测痛点 #2 根治：带环境声空镜被误判为候选口播但 ASR 识别 0 字 -> 自动降级回 b_roll 不崩流程！
                     ar["role"] = "b_roll"
-                    demoted_brolls.append(Path(ar["normalized_mp4"]).name)
-                    print(f"[step2] 检测到 {Path(ar['normalized_mp4']).name} 仅含环境音无有效人声，已自动归类为补拍空镜(b_roll)")
+                    demoted_brolls.append(ar_label)
+                    print(f"[step2] 检测到 {ar_label} 仅含环境音无有效人声，已自动归类为补拍空镜(b_roll)")
                     continue
+                elif asr_segs is not None and len(asr_segs) == 0:
+                    raise RuntimeError(f"独立纯音频配音 ({ar_label}) 未识别出有效说话人声，请检查录音文件。")
                 elif has_user_script:
                     raise RuntimeError(
                         f"存在 {len(arolls)} 段实拍口播且 faster-whisper 不可用，无法安全分配单份脚本至多段原声。"
                     )
                 else:
                     raise RuntimeError(
-                        f"检测到实拍口播原声 ({Path(ar['normalized_mp4']).name})，但 faster-whisper 不可用且未传 --script-json。"
+                        f"检测到实拍口播原声 ({ar_label})，但 faster-whisper 不可用且未传 --script-json。"
                         "请运行 check_and_setup.py --install-ml 或补充 --script-json。"
                     )
 
             total_dur += dur_ar
             valid_arolls.append(ar)
+            ar_vg = str(ar.get("video_grade") or (vgrade_by_mp4.get(str(ar_mp4), "usable") if ar_mp4 else "audio_only"))
             for seg in ar_segs:
-                seg["source_video_grade"] = vgrade_by_mp4.get(str(ar["normalized_mp4"]), "usable")
+                seg["source_video_grade"] = ar_vg
             segments.extend(ar_segs)
             source_types.append(stype)
 

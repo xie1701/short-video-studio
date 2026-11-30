@@ -29,6 +29,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from common import (
+    ASSETS_DIR,
     BT709_FFMPEG_ARGS,
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
@@ -46,7 +47,124 @@ from common import (
     maybe_reexec_in_venv,
     write_json,
 )
+from motion_html_renderer import OPUS_PRESET_IDS, OPUS_STYLES_SRC, normalize_opus_style
 from platform_probe import fps_mode_args
+
+
+OPUS_PRESET_PALETTES: Dict[str, Dict[str, Any]] = {
+    "ink_wash": {
+        "archetype_id": "opus_ink_wash",
+        "visual_preset": "ink_wash",
+        "bg_hex": "#F2ECDE",
+        "card_bg_hex": "#FCF9F0",
+        "grid_hex": "#E3DAC5",
+        "title_hex": "#181816",
+        "sub_hex": "#545047",
+        "accent_hex": "#B02E22",
+        "accent2_hex": "#2A2926",
+        "badge_text_hex": "#FFFFFF",
+        "border_hex": "#C8BEA8",
+        "card_radius": "10px",
+        "font_candidates": ["SourceHanSerifCN-Heavy.otf", "SourceHanSerifCN-Bold.otf"],
+        "is_light": True,
+    },
+    "swiss_motion": {
+        "archetype_id": "opus_swiss_motion",
+        "visual_preset": "swiss_motion",
+        "bg_hex": "#EAE9E5",
+        "card_bg_hex": "#FFFFFF",
+        "grid_hex": "#D5D4CF",
+        "title_hex": "#111111",
+        "sub_hex": "#52525B",
+        "accent_hex": "#E30613",
+        "accent2_hex": "#111111",
+        "badge_text_hex": "#FFFFFF",
+        "border_hex": "#111111",
+        "card_radius": "2px",
+        "font_candidates": ["AlimamaShuHeiTi-Bold.otf"],
+        "is_light": True,
+    },
+    "briefing_board": {
+        "archetype_id": "opus_briefing_board",
+        "visual_preset": "briefing_board",
+        "bg_hex": "#EEF1F4",
+        "card_bg_hex": "#FFFFFF",
+        "grid_hex": "#DCE3EC",
+        "title_hex": "#1F242D",
+        "sub_hex": "#4B5563",
+        "accent_hex": "#1D4ED8",
+        "accent2_hex": "#DC2626",
+        "badge_text_hex": "#FFFFFF",
+        "border_hex": "#B8C4D4",
+        "card_radius": "14px",
+        "font_candidates": ["AlimamaShuHeiTi-Bold.otf"],
+        "is_light": True,
+    },
+    "sketchnote": {
+        "archetype_id": "opus_sketchnote",
+        "visual_preset": "sketchnote",
+        "bg_hex": "#FBFAF6",
+        "card_bg_hex": "#FFFFFF",
+        "grid_hex": "#EAE4D7",
+        "title_hex": "#1E1E22",
+        "sub_hex": "#5B5852",
+        "accent_hex": "#FFCD28",
+        "accent2_hex": "#52525B",
+        "badge_text_hex": "#1E1E22",
+        "border_hex": "#1E1E22",
+        "card_radius": "16px",
+        "font_candidates": ["SmileySans-Oblique.ttf", "AlimamaShuHeiTi-Bold.otf"],
+        "is_light": True,
+    },
+    "blueprint": {
+        "archetype_id": "opus_blueprint",
+        "visual_preset": "blueprint",
+        "bg_hex": "#18336B",
+        "card_bg_hex": "#1E3F80",
+        "grid_hex": "#2D58A8",
+        "title_hex": "#E7F0F9",
+        "sub_hex": "#B8D0EA",
+        "accent_hex": "#E7F0F9",
+        "accent2_hex": "#E11D48",
+        "badge_text_hex": "#13295A",
+        "border_hex": "#6B95CE",
+        "card_radius": "6px",
+        "font_candidates": ["AlimamaShuHeiTi-Bold.otf"],
+        "is_light": False,
+    },
+    "archive_lighttable": {
+        "archetype_id": "opus_archive_lighttable",
+        "visual_preset": "archive_lighttable",
+        "bg_hex": "#F4F7FA",
+        "card_bg_hex": "#FFFFFF",
+        "grid_hex": "#DFE6EE",
+        "title_hex": "#15171A",
+        "sub_hex": "#4E5663",
+        "accent_hex": "#FF5A1F",
+        "accent2_hex": "#15171A",
+        "badge_text_hex": "#FFFFFF",
+        "border_hex": "#CBD5E1",
+        "card_radius": "10px",
+        "font_candidates": ["SourceHanSerifCN-Bold.otf", "AlimamaShuHeiTi-Bold.otf"],
+        "is_light": True,
+    },
+    "dataviz_card": {
+        "archetype_id": "opus_dataviz_card",
+        "visual_preset": "dataviz_card",
+        "bg_hex": "#FAF6EE",
+        "card_bg_hex": "#FFFFFF",
+        "grid_hex": "#EAE2D3",
+        "title_hex": "#1C1917",
+        "sub_hex": "#57534E",
+        "accent_hex": "#2563EB",
+        "accent2_hex": "#DC2626",
+        "badge_text_hex": "#FFFFFF",
+        "border_hex": "#D6CEC0",
+        "card_radius": "14px",
+        "font_candidates": ["SourceHanSerifCN-Bold.otf", "AlimamaShuHeiTi-Bold.otf"],
+        "is_light": True,
+    },
+}
 
 
 def ease_out_cubic(t: float) -> float:
@@ -128,8 +246,12 @@ def resolve_style_palette(
     track: str = "store",
     register: Optional[str] = None,
     prefer_dark: bool = False,
+    visual_preset: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """根据视觉语域 (B6) / 风格谱 ID / 轨道返回专属排版色板与字体候选。"""
+    """根据视觉预设 / 视觉语域 (B6) / 风格谱 ID / 轨道返回专属排版色板与字体候选。"""
+    norm_preset = normalize_opus_style(visual_preset)
+    if norm_preset and norm_preset in OPUS_PRESET_PALETTES:
+        return dict(OPUS_PRESET_PALETTES[norm_preset])
     if register == "warm_food" and not prefer_dark:
         return {
             "archetype_id": "register_warm_food",
@@ -357,6 +479,7 @@ def render_broll_clip_pillow(
     anchor_delay_sec: float = 0.15,
     prefer_dark: bool = False,
     pip_corner: Optional[str] = None,
+    visual_preset: Optional[str] = None,
 ) -> Path:
     """用 Pillow 绘制矢量缓动卡片，通过 rawvideo pipe:0 直推 FFmpeg 并复用背景图与尾帧 bytes，提速 10×。"""
     from PIL import Image, ImageDraw, ImageFont
@@ -367,7 +490,9 @@ def render_broll_clip_pillow(
 
     duration_sec = max(2.6, float(duration_sec))
     eff_prefer_dark = bool(prefer_dark) or bool(bg_hex and (0.2126 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[2]) < 120.0)
-    pal = resolve_style_palette(style_id, track=track, register=register, prefer_dark=eff_prefer_dark)
+    pal = resolve_style_palette(
+        style_id, track=track, register=register, prefer_dark=eff_prefer_dark, visual_preset=visual_preset
+    )
     use_bg = bg_hex or pal["bg_hex"]
     use_accent = accent_hex or pal["accent_hex"]
     card_bg = pal["card_bg_hex"]
@@ -665,7 +790,9 @@ def _build_broll_html_page(
     frame_seq_rels: Optional[List[str]] = None,
     fps: int = DEFAULT_FPS,
     pip_corner: Optional[str] = None,
+    visual_preset: Optional[str] = None,
 ) -> str:
+    eff_preset = normalize_opus_style(visual_preset or pal.get("visual_preset"))
     mode_tags = {
         "kinetic_text": "核心观点",
         "data_chart": "数据拆解",
@@ -676,22 +803,34 @@ def _build_broll_html_page(
         "versus": "真假对照",
     }
     mode_tag = mode_tags.get(mode, "重点提示")
+    preset_badges = {
+        "ink_wash": f"题跋 · {mode_tag}",
+        "swiss_motion": f"SYS // {mode_tag}",
+        "briefing_board": f"BRIEF · {mode_tag}",
+        "sketchnote": f"NOTE · {mode_tag}",
+        "blueprint": f"FIG.01 · {mode_tag}",
+        "archive_lighttable": f"ARC · {mode_tag}",
+        "dataviz_card": f"DATA · {mode_tag}",
+    }
+    badge_text = preset_badges.get(eff_preset or "", mode_tag)
     safe_right = SAFE_ZONE["x_max"] - 24
     pip_tr = str(pip_corner or "").lower() == "tr"
     panel_left = 72 if pip_tr else 88
     panel_w = safe_right - panel_left
     title_w = min(panel_w, 576) if pip_tr else panel_w
     cards_top = 576 if pip_tr else 446
-    cards_h = 598 if pip_tr else 674
+    cards_h = 598 if pip_tr else (626 if eff_preset else 674)
     badge_top = 222 if pip_tr else 202
     title_top = 314 if pip_tr else 266
-    summary_top = 1484 if pip_tr else 1138
+    summary_top = 1484 if pip_tr else (1092 if eff_preset else 1138)
     stage_frame_top = 560 if pip_tr else 186
     stage_frame_left = 52 if pip_tr else 64
     stage_frame_w = (panel_w + 40) if pip_tr else (panel_w + 48)
-    stage_frame_h = 630 if pip_tr else 1004
+    stage_frame_h = 630 if pip_tr else (980 if eff_preset else 1004)
     header_frame_dom = '<div class="header-frame"></div>' if pip_tr else ""
     is_light = bool(pal.get("is_light"))
+    card_radius = str(pal.get("card_radius") or "20px")
+    accent2_hex = str(pal.get("accent2_hex") or pal["accent_hex"])
 
     items_json = json.dumps(items[:4], ensure_ascii=False)
     seq_json = json.dumps(list(frame_seq_rels or []), ensure_ascii=False)
@@ -745,6 +884,40 @@ def _build_broll_html_page(
         kicker_bg = _mix_hex(pal["card_bg_hex"], pal["accent_hex"], 0.18)
         kicker_fg = pal["accent_hex"]
         orb_col = f"{pal['accent_hex']}30"
+
+    if eff_preset == "swiss_motion":
+        card_shadow = "6px 6px 0 rgba(17,17,17,0.14)"
+    elif eff_preset == "sketchnote":
+        card_shadow = "7px 8px 0 rgba(82,82,92,0.18)"
+    elif eff_preset == "blueprint":
+        card_shadow = "0 14px 36px rgba(6,16,40,0.42)"
+
+    opus_bg_dom = (
+        '<canvas id="opus-bg-canvas" width="1080" height="1920" '
+        'style="position:absolute;inset:0;pointer-events:none;z-index:0;"></canvas>'
+        if eff_preset
+        else ""
+    )
+    opus_decor_dom = ""
+    if eff_preset == "blueprint":
+        opus_decor_dom = (
+            f'<div style="position:absolute;right:56px;top:158px;padding:6px 14px;border:1.5px solid {pal["accent_hex"]};'
+            f'color:{pal["accent_hex"]};font-size:18px;letter-spacing:2px;background:rgba(16,38,84,0.85);">'
+            f'DRAWING // {html.escape(mode.upper())}</div>'
+            f'<div style="position:absolute;right:56px;top:1148px;padding:4px 12px;border:2px solid #E11D48;'
+            f'color:#FFE4E6;background:rgba(225,29,72,0.22);font-size:16px;font-weight:800;letter-spacing:2px;">APPROVED</div>'
+        )
+    elif eff_preset == "ink_wash":
+        opus_decor_dom = (
+            f'<div style="position:absolute;right:58px;top:198px;padding:8px 14px;border:2.5px solid #B02E22;'
+            f'color:#B02E22;background:rgba(252,249,240,0.88);font-size:22px;font-weight:900;letter-spacing:3px;'
+            f'transform:rotate(-2deg);border-radius:4px;">{html.escape(mode_tag[:2])}印</div>'
+        )
+    elif eff_preset == "archive_lighttable":
+        opus_decor_dom = (
+            f'<div style="position:absolute;right:58px;top:174px;padding:5px 14px;background:#15171A;color:#FFFFFF;'
+            f'font-size:18px;letter-spacing:2px;border-left:4px solid #FF5A1F;border-radius:4px;">INDEX // {html.escape(mode.upper())}</div>'
+        )
 
     header_frame_css = (
         f"""
@@ -800,7 +973,7 @@ def _build_broll_html_page(
         linear-gradient(to right, {grid_line_col} 1.5px, transparent 1.5px),
         linear-gradient(to bottom, {grid_line_col} 1.5px, transparent 1.5px);
       background-size: 96px 96px;
-      opacity: {0.88 if is_light else 0.76};
+      opacity: {0.0 if eff_preset else (0.88 if is_light else 0.76)};
     }}
     .ambient-highlight {{
       position: absolute;
@@ -808,6 +981,7 @@ def _build_broll_html_page(
       background:
         radial-gradient(circle at 26% 26%, {pal['accent_hex']}24 0%, transparent 54%),
         radial-gradient(circle at 78% 76%, {pal['accent_hex']}1C 0%, transparent 50%);
+      opacity: {0.35 if eff_preset else 1.0};
       pointer-events: none;
     }}
     {header_frame_css}
@@ -928,7 +1102,7 @@ def _build_broll_html_page(
       justify-content: center;
       background: {card_bg_css};
       border: 2.5px solid {card_border_col};
-      border-radius: 20px;
+      border-radius: {card_radius};
       padding: 16px 24px 16px 34px;
       margin-bottom: 0;
       box-shadow: {card_shadow};
@@ -936,7 +1110,7 @@ def _build_broll_html_page(
     }}
     .cards-area.dense-4 .card {{
       padding: 12px 22px 12px 32px;
-      border-radius: 18px;
+      border-radius: {card_radius};
     }}
     .card.flow-mode {{
       margin-left: 48px;
@@ -1135,26 +1309,28 @@ def _build_broll_html_page(
 <body>
   <div class="canvas-stage" id="stage">
     <div class="camera-rig" id="camera-rig">
+      {opus_bg_dom}
       <div class="bg-grid" id="bg-grid"></div>
       <div class="ambient-highlight"></div>
       {header_frame_dom}
       <div class="stage-frame"></div>
+      {opus_decor_dom}
       <div class="glow-orb" id="orb"></div>
-      <div class="mode-badge" id="badge">{html.escape(mode_tag)}</div>
+      <div class="mode-badge" id="badge">{html.escape(badge_text)}</div>
       <div class="title-wrap" id="title-wrap">
         <div class="main-title" id="main-title">{html.escape(title)}</div>
         <div class="title-bar" id="title-bar"></div>
-        <div class="title-meta" id="title-meta">{html.escape(mode_tag)} · {min(4, max(1, len(items)))} 项重点</div>
+        <div class="title-meta" id="title-meta">{html.escape(badge_text)} · {min(4, max(1, len(items)))} 项重点</div>
       </div>
-      <div class="cards-area" id="cards-area"></div>
-      <div class="summary-band" id="summary-band">
+      <div class="cards-area" id="cards-area" style="z-index:2;"></div>
+      <div class="summary-band" id="summary-band" style="z-index:2;">
         <div class="summary-row">
-          <span id="summary-text">{html.escape(mode_tag)} · {html.escape(title[:12])}</span>
+          <span id="summary-text">{html.escape(badge_text)} · {html.escape(title[:12])}</span>
           <span class="summary-pill" id="summary-count">{min(4, max(1, len(items)))} 要点</span>
         </div>
         <div class="motion-rail"><div class="motion-dot" id="motion-dot"></div></div>
       </div>
-      <div class="footer-visual-band" aria-hidden="true">
+      <div class="footer-visual-band" aria-hidden="true" style="z-index:2;">
         <span style="font-size:22px;font-weight:700;color:{pal['sub_hex']};">{html.escape(mode_tag)} · 结构化要点拆解</span>
         <div class="footer-bars">
           <span style="height:20px;"></span>
@@ -1166,9 +1342,13 @@ def _build_broll_html_page(
       </div>
     </div>
   </div>
+  {'<script src="./opus_styles.js"></script>' if eff_preset else ''}
   <script>
     (function () {{
       var MODE = {json.dumps(mode)};
+      var VISUAL_PRESET = {json.dumps(eff_preset)};
+      var OPUS_STYLES = window.OpusStyles || null;
+      var OPUS_BG_CANVAS = document.getElementById('opus-bg-canvas');
       var ITEMS = {items_json};
       var FRAME_SEQ = {seq_json};
       var FPS = {int(fps)};
@@ -1365,6 +1545,9 @@ def _build_broll_html_page(
 
       window.seek = function (t) {{
         var curT = clamp(Number(t) || 0, 0, DUR);
+        if (OPUS_BG_CANVAS && OPUS_STYLES && VISUAL_PRESET) {{
+          OPUS_STYLES.renderBackdropCanvas(OPUS_BG_CANVAS, VISUAL_PRESET, curT, {{ mode: MODE, pipCorner: IS_PIP_TR }});
+        }}
         var camP = dampedSpring(curT, 0.0, 1.9, 0.68);
         var camScale = 1.0 + (1.0 - clamp(camP, 0, 1)) * 0.022 + Math.sin(curT * 0.85) * 0.006;
         var camY = (1.0 - clamp(camP, 0, 1)) * 14.0;
@@ -1402,7 +1585,9 @@ def _build_broll_html_page(
         }}
 
         cardNodes.forEach(function (cn, i) {{
-          var p = dampedSpring(curT, (i === 0 ? 0.0 : ANCHOR_T * 0.5 + (i - 1) * 0.09), 2.3, 0.58);
+          var p = (OPUS_STYLES && VISUAL_PRESET)
+            ? OPUS_STYLES.staggerProgress(curT, i, (i === 0 ? 0.0 : ANCHOR_T * 0.45), 0.09, VISUAL_PRESET)
+            : dampedSpring(curT, (i === 0 ? 0.0 : ANCHOR_T * 0.5 + (i - 1) * 0.09), 2.3, 0.58);
           var pc = clamp(0.32 + 0.68 * p, 0.32, 1);
           cn.el.style.opacity = '1';
           cn.el.style.transform = 'translateX(' + ((1 - p) * 28).toFixed(2) + 'px) scale(' + (0.975 + 0.025 * p).toFixed(4) + ')';
@@ -1453,8 +1638,13 @@ def _prepare_html_scene_dir(
     clip_asset: Optional[str] = None,
     fps: int = DEFAULT_FPS,
     pip_corner: Optional[str] = None,
+    visual_preset: Optional[str] = None,
 ) -> None:
     tdp.mkdir(parents=True, exist_ok=True)
+    if OPUS_STYLES_SRC.is_file():
+        dst_opus = tdp / "opus_styles.js"
+        if not dst_opus.is_file():
+            shutil.copy2(OPUS_STYLES_SRC, dst_opus)
     font_rel: Optional[str] = None
     if font_path and Path(font_path).is_file():
         f_dir = tdp / "fonts"
@@ -1481,10 +1671,12 @@ def _prepare_html_scene_dir(
             shutil.copy2(ca_p, dst_img)
             frame_seq_rels = [f"frames/{dst_img.name}"]
 
+    eff_preset = normalize_opus_style(visual_preset or pal.get("visual_preset"))
     html_src = _build_broll_html_page(
         mode, title, items, duration_sec, pal, font_rel,
         anchor_delay_sec=anchor_delay_sec, frame_seq_rels=frame_seq_rels, fps=seq_fps,
         pip_corner=pip_corner,
+        visual_preset=eff_preset,
     )
     (tdp / "index.html").write_text(html_src, encoding="utf-8")
 
@@ -1505,6 +1697,7 @@ def render_broll_clip_html(
     clip_asset: Optional[str] = None,
     prefer_dark: bool = False,
     pip_corner: Optional[str] = None,
+    visual_preset: Optional[str] = None,
 ) -> Path:
     """使用无头 Chrome + capture_html_video.mjs 渲染确定性 HTML/Canvas/SVG 弹簧动效补镜 MP4。"""
     br = detect_browser_renderer()
@@ -1512,8 +1705,11 @@ def render_broll_clip_html(
         raise RuntimeError("HTML 浏览器渲染桥不可用（需 node + playwright-core + Chrome）")
 
     duration_sec = max(2.6, float(duration_sec))
+    eff_preset = normalize_opus_style(visual_preset)
     eff_prefer_dark = bool(prefer_dark) or bool(bg_hex and (0.2126 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_hex, (24, 24, 28, 255))[2]) < 120.0)
-    pal = dict(resolve_style_palette(style_id, track=track, register=register, prefer_dark=eff_prefer_dark))
+    pal = dict(resolve_style_palette(
+        style_id, track=track, register=register, prefer_dark=eff_prefer_dark, visual_preset=eff_preset
+    ))
     if bg_hex:
         pal["bg_hex"] = bg_hex
     if accent_hex:
@@ -1527,6 +1723,7 @@ def render_broll_clip_html(
             tdp, mode, title, items, duration_sec, pal, font_path,
             anchor_delay_sec=anchor_delay_sec, clip_asset=clip_asset, fps=fps,
             pip_corner=pip_corner,
+            visual_preset=eff_preset,
         )
         smoke_p = tdp / "smoke.json"
         cap_env = dict(os.environ)
@@ -1548,6 +1745,23 @@ def render_broll_clip_html(
     return output_mp4
 
 
+def _infer_workspace_visual_preset(output_mp4: Path) -> Optional[str]:
+    """当未显式传 visual_preset 时，尝试从同工作区 00_code_spec.json 继承预设（含 Step4 自动补图）。"""
+    try:
+        base_dir = output_mp4.resolve().parent
+        for cand_dir in (base_dir, base_dir.parent):
+            spec_p = cand_dir / "00_code_spec.json"
+            if spec_p.is_file():
+                doc = json.loads(spec_p.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    vp = normalize_opus_style(doc.get("visual_preset"))
+                    if vp:
+                        return vp
+    except Exception:
+        return None
+    return None
+
+
 def render_code_clip(
     output_mp4: Path,
     mode: str,
@@ -1565,8 +1779,10 @@ def render_code_clip(
     clip_asset: Optional[str] = None,
     prefer_dark: bool = False,
     pip_corner: Optional[str] = None,
+    visual_preset: Optional[str] = None,
 ) -> Path:
     """统一代码视频渲染入口：html（确定性无头 Chrome） / pillow（纯 Python） / auto（优先 HTML，缺浏览器无缝回退）。"""
+    eff_visual_preset = normalize_opus_style(visual_preset) or _infer_workspace_visual_preset(output_mp4)
     b_norm = str(backend or "auto").lower()
     if b_norm in ("html", "auto"):
         if detect_browser_renderer().get("available"):
@@ -1579,6 +1795,7 @@ def render_code_clip(
                     anchor_delay_sec=anchor_delay_sec, clip_asset=clip_asset,
                     prefer_dark=prefer_dark,
                     pip_corner=pip_corner,
+                    visual_preset=eff_visual_preset,
                 )
             except Exception as exc:
                 if b_norm == "html":
@@ -1595,6 +1812,7 @@ def render_code_clip(
         anchor_delay_sec=anchor_delay_sec,
         prefer_dark=prefer_dark,
         pip_corner=pip_corner,
+        visual_preset=eff_visual_preset,
     )
 
 
@@ -1605,6 +1823,7 @@ def render_spec_scene_html(
     out_mp4: Path,
     backend: str = "auto",
     prefer_dark: bool = False,
+    visual_preset: Optional[str] = None,
 ) -> Path:
     """按 00_code_spec.json 单幕配置渲染独立高阶动效场景 MP4（保留底部字幕洁净带）。"""
     mode = str(scene_cfg.get("mode") or "kinetic_text")
@@ -1615,6 +1834,7 @@ def render_spec_scene_html(
     ]
     dur = max(2.6, float(scene_cfg.get("duration_sec", 3.5)))
     eff_dark = bool(prefer_dark or scene_cfg.get("prefer_dark"))
+    eff_preset = normalize_opus_style(scene_cfg.get("visual_preset") or visual_preset)
     return render_code_clip(
         out_mp4,
         mode=mode,
@@ -1629,6 +1849,7 @@ def render_spec_scene_html(
         backend=backend,
         clip_asset=scene_cfg.get("clip_asset"),
         prefer_dark=eff_dark,
+        visual_preset=eff_preset,
     )
 
 
@@ -1639,6 +1860,7 @@ def render_spec_scenes_batch(
     backend: str = "auto",
     fps: int = DEFAULT_FPS,
     prefer_dark: bool = False,
+    visual_preset: Optional[str] = None,
 ) -> List[Path]:
     """单 Chrome 实例多幕批处理渲染：一次启动浏览器连续/并发渲染全部场景，大幅降低冷启动开销。"""
     if not scene_tasks:
@@ -1660,8 +1882,12 @@ def render_spec_scenes_batch(
                     ]
                     dur = max(2.6, float(sc_cfg.get("duration_sec", 3.5)))
                     bg_c = sc_cfg.get("bg_hex")
+                    eff_preset = normalize_opus_style(sc_cfg.get("visual_preset") or visual_preset)
                     eff_dark = bool(prefer_dark or sc_cfg.get("prefer_dark") or (bg_c and (0.2126 * hex_to_rgba(bg_c, (24, 24, 28, 255))[0] + 0.7152 * hex_to_rgba(bg_c, (24, 24, 28, 255))[1] + 0.0722 * hex_to_rgba(bg_c, (24, 24, 28, 255))[2]) < 120.0))
-                    pal = dict(resolve_style_palette(style_id, track=track, register=sc_cfg.get("register"), prefer_dark=eff_dark))
+                    pal = dict(resolve_style_palette(
+                        style_id, track=track, register=sc_cfg.get("register"),
+                        prefer_dark=eff_dark, visual_preset=eff_preset,
+                    ))
                     if sc_cfg.get("bg_hex"):
                         pal["bg_hex"] = sc_cfg["bg_hex"]
                     if sc_cfg.get("accent_hex"):
@@ -1673,6 +1899,7 @@ def render_spec_scenes_batch(
                         anchor_delay_sec=float(sc_cfg.get("anchor_delay_sec", 0.15)),
                         clip_asset=sc_cfg.get("clip_asset"),
                         fps=fps,
+                        visual_preset=eff_preset,
                     )
                     batch_items.append({
                         "projectDir": str(sub_dir),
@@ -1706,7 +1933,10 @@ def render_spec_scenes_batch(
         raise RuntimeError("指定 --backend html 但未检测到可用 Chrome/playwright-core")
 
     return [
-        render_spec_scene_html(sc_cfg, style_id=style_id, track=track, out_mp4=out_mp4, backend="pillow", prefer_dark=prefer_dark)
+        render_spec_scene_html(
+            sc_cfg, style_id=style_id, track=track, out_mp4=out_mp4,
+            backend="pillow", prefer_dark=prefer_dark, visual_preset=visual_preset,
+        )
         for sc_cfg, out_mp4 in scene_tasks
     ]
 
@@ -1815,6 +2045,7 @@ def main() -> None:
     parser.add_argument("--items-json", help="JSON 字符串形式的条目列表")
     parser.add_argument("--duration", type=float, default=3.0)
     parser.add_argument("--style-id", help="绑定风格谱 ID (style_01 ~ style_24)")
+    parser.add_argument("--visual-preset", choices=list(OPUS_PRESET_IDS), help="7 大美学预设")
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--register", choices=["warm_food", "craft_paper", "dark_tech"], help="视觉语域保护 (B6)")
     parser.add_argument("--backend", choices=["auto", "pillow", "html"], default="auto", help="渲染引擎")
@@ -1845,6 +2076,7 @@ def main() -> None:
             track=args.track,
             register=args.register,
             backend=args.backend,
+            visual_preset=args.visual_preset,
         )
         print(f"[code_broll] 已生成风格化补镜 -> {out}")
         return

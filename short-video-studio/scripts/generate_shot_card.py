@@ -87,6 +87,42 @@ INDUSTRY_CHECKLISTS = {
         "【汽修必拍】新旧配件放一块对比特写 + 配件防伪标/原厂码对光拍清 + 拧扭矩扳手清脆咔哒同期声。",
         "【汽修避坑】实拍车牌与客户微信界面注意错位遮挡隐私，切忌黑脏废油糊满镜头的无效抖拍。",
     ],
+    "coffee_bakery": [
+        "【茶饮烘焙必拍】咖啡萃取落杯拉花特写 + 新鲜动物奶油/面包出炉撕开热气 + 摇茶吧台清脆同期声。",
+        "【茶饮烘焙避坑】工作台面留杂物污渍或奶精糖浆罐入镜极伤信任，拍特写前先把台面擦干净。",
+    ],
+    "home_furnishing": [
+        "【家居定制必拍】门面活动/展厅全景 + 手指直接按压沙发坐感或倒水擦洗防污面料特写 + 板材封边剖面近景 + 客户围坐聊方案或泡茶实景。",
+        "【家居定制避坑】切忌拿纯刷漆白墙画面冒充摸沙发面料；逆光展厅窗帘先拉齐，重点产品务必凑近两掌拍清纹理。",
+    ],
+    "beauty_salon": [
+        "【美业养生必拍】当面拆封一次一换工具细节 + 手法按摩或剪烫造型过程近景 + 同光线无美颜真实前后对比。",
+        "【美业养生避坑】千万别开重度磨皮瘦脸滤镜拍做完效果，也不要在杂乱储物间或未征同意拍到客人全脸入镜。",
+    ],
+    "retail_apparel": [
+        "【零售鞋包珠宝必拍】自然光真人上身走动显型 + 手摸面料起球度/针脚或珠宝上秤克重特写 + 不同身材对比效果。",
+        "【零售鞋包珠宝避坑】别把衣服挂在衣架上干拍不动；货架反光灯太亮时侧站 30 度避开屏幕炫光与价格牌模糊。",
+    ],
+    "fitness_sports": [
+        "【健身瑜伽必拍】教练手把手调整姿势特写 + 训练器械重量配重片与发力呼吸同期声 + 学员坚持前后状态对比。",
+        "【健身瑜伽避坑】切忌拿自己耍帅镜前摆拍代替教学讲解；场馆其他会员正面隐私注意错开机位。",
+    ],
+    "pet_service": [
+        "【宠物门店必拍】进店前置消毒检查动作 + 温柔托扶冲水吹毛乖巧近景 + 吹水机风声与猫咪呼噜轻柔同期声。",
+        "【宠物门店避坑】绝不把猫狗紧张挣扎、毛发凌乱掉地的抓拍当宣传画面，拍摄注意给宠物留足安全感距离。",
+    ],
+    "medical_clinic": [
+        "【口腔中医必拍】医生拿牙齿模型/舌苔或药柜抓药实景讲解 + 一次性器具拆封特写 + 安静整洁诊室全景。",
+        "【口腔中医避坑】严禁拍出血水/手术操作创口引发不适画面；患者病历本与个人信息务必全程移出镜头。",
+    ],
+    "education_art": [
+        "【教培美育必拍】老师握笔示范运笔手部特写 + 练琴笔尖沙沙/琴键真实同期声 + 学员前后作业或练字纸张对比。",
+        "【教培美育避坑】别只拍满墙考级奖状和大人在门口喊口号；少儿学员正脸出镜记得先征得家长书面同意。",
+    ],
+    "local_lifestyle": [
+        "【花艺摄影民宿必拍】修剪花枝包花手法近景 / 相机快门与妆造真实过程 / 客房床品细节与推窗实景一镜扫视。",
+        "【花艺摄影民宿避坑】严禁拿过度修图大滤镜冒充实拍房间或鲜花成色，有瑕疵枯叶花瓣入镜前先顺手摘净。",
+    ],
 }
 
 
@@ -247,7 +283,20 @@ def generate_shot_card(
     svg_dir.mkdir(parents=True, exist_ok=True)
 
     ind_labels = (
-        {"general": "通用门店/账号", "catering": "餐饮美食", "auto_repair": "汽车维修保养"}
+        {
+            "general": "通用门店/账号",
+            "catering": "餐饮美食",
+            "coffee_bakery": "茶饮咖啡与烘焙甜品",
+            "home_furnishing": "家居建材与全屋定制",
+            "auto_repair": "汽车维修保养与洗美",
+            "beauty_salon": "美业护肤与美发养生",
+            "retail_apparel": "服装鞋包与实体零售",
+            "fitness_sports": "健身瑜伽与运动场馆",
+            "pet_service": "宠物洗护与寄养医疗",
+            "medical_clinic": "口腔齿科与中医理疗",
+            "education_art": "教培美育与琴棋书画",
+            "local_lifestyle": "花艺摄影与茶室民宿",
+        }
         if track == "store"
         else {"general": "实用干货与经验分享", "catering": "家常美食与厨房实测", "auto_repair": "用车知识与养车科普"}
     )
@@ -331,7 +380,7 @@ def main() -> None:
     parser.add_argument("--output", required=True, help="输出 Markdown 任务卡路径")
     parser.add_argument("--title", default="八年老店老板说句大实话", help="视频选题标题")
     parser.add_argument("--track", choices=["store", "creator"], default="store")
-    parser.add_argument("--industry", choices=["general", "catering", "auto_repair"], default="general")
+    parser.add_argument("--industry", choices=list(INDUSTRY_CHECKLISTS.keys()), default="general")
     parser.add_argument("--audio-events", help="可选：已锁定的 03_audio_events.json，按每句配音+2.0s反写实拍时长")
     parser.add_argument("--shots-json", help="可选：自定义镜头列表 JSON 文件（兼容 list 与 {'shots': [...]}）")
     args = parser.parse_args()

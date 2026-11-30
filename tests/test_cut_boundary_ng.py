@@ -229,6 +229,26 @@ class ClipBoundaryNgTests(unittest.TestCase):
         res = CBA.audit_edl_cut_boundaries(str(joined), edl)
         self.assertEqual(res["ng_boundary_clips"], [], res)
 
+    def test_6_smooth_slowmo_speed_satisfies_source_window_while_fastmo_shortfall_fails(self):
+        # 平滑慢放 speed=0.6 拉伸播完 1.8s 不构成冻帧，快放 speed=2.0 源帧不足仍严格拦截
+        edl_slow = {
+            "fps": FPS,
+            "total_duration_sec": 1.8,
+            "clips": [dict(_clip("c_slow", 0.0, 1.8, 0.0, 1.08), speed=0.6)],
+        }
+        res_slow = CBA.audit_edl_cut_boundaries(str(self.clean_clip), edl_slow)
+        self.assertEqual(res_slow["freeze_tail_clips"], [], res_slow)
+
+        edl_fast_short = {
+            "fps": FPS,
+            "total_duration_sec": 1.5,
+            "clips": [dict(_clip("c_fast", 0.0, 1.5, 0.0, 2.0), speed=2.0)],
+        }
+        res_fast = CBA.audit_edl_cut_boundaries(str(self.clean_clip), edl_fast_short)
+        self.assertFalse(res_fast["ok"], res_fast)
+        self.assertEqual(res_fast["freeze_tail_clips"][0]["clip_id"], "c_fast")
+        self.assertAlmostEqual(res_fast["freeze_tail_clips"][0]["shortfall_sec"], 0.5, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

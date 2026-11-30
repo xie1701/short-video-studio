@@ -49,6 +49,7 @@ from broll_semantics import describe_clip, legacy_score
 from composition_profile import _first_face_bbox
 from edit_grammar import check_edl, load_grammar, plan_shot_budget, select_cuts
 from generate_code_broll import render_broll_clip_pillow, render_code_clip, resolve_style_palette
+from inventory_media import eval_smoothest_window as _eval_smoothest_window
 
 PROP_SHOW_CUES = ("睇下", "看下", "看一下", "给大家看", "给你看", "看我手上", "看我手里", "效果图", "实物", "清单", "明细")
 DEICTIC_CUES = ("这张图", "四张图", "两张图", "三张图", "效果图", "平面图", "明细表", "账单", "发票", "检测单", "看这里", "看这个", "你看这", "对比一下")
@@ -116,6 +117,17 @@ def _default_broll_handles(duration: float, need_sec: float, stability: float) -
     tail = min(0.50, duration * 0.10)
     head = min(0.90, duration * 0.18) if stability < 0.78 else min(0.65, duration * 0.12)
     return min(head, duration - need_sec - tail), tail
+
+
+def _pick_smoothest_window(
+    profile: Optional[Dict[str, Any]],
+    lo: float,
+    hi: float,
+    need_sec: float,
+) -> Optional[float]:
+    """在 [lo, hi] 合法区间内滑动寻找代价最小（避开起拍抖动与甩镜尖峰）的连续子窗口入点。"""
+    res = _eval_smoothest_window(profile, lo, hi, need_sec)
+    return res[0] if res is not None else None
 
 
 # 旧口径对照开关：只用于证明"以前为什么对不上"，正常出片必须走概念桥
@@ -656,7 +668,7 @@ def _hydrate_vision_semantics(pipeline_dir: Path, items: List[Dict[str, Any]]) -
             src = str(c.get("source") or "")
             vis_row = {
                 "description": c.get("description") or c.get("summary") or "",
-                "scene_tags_zh": c.get("tags") or c.get("scene_tags_zh") or [],
+                "scene_tags_zh": c.get("tags") or c.get("scene_tags_zh") or c.get("semantic_tags") or [],
                 "scene_labels_source": "agent" if src.startswith("agent") else src,
                 "scene_group": c.get("scene_group") or "",
                 "aligned_start_sec": c.get("aligned_start_sec"),
@@ -1425,11 +1437,16 @@ def run_step4(
 
     active_items = _apply_excluded_rules_to_items(pipeline_dir, manifest.get("items") or [])
     arolls = [m for m in active_items if m["role"] == "a_roll"]
-    usable_arolls = [m for m in arolls if m.get("video_grade", "usable") == "usable"]
+    usable_arolls = [
+        m for m in arolls
+        if m.get("video_grade", "usable") == "usable"
+        and m.get("media_type") != "audio_only"
+        and m.get("normalized_mp4")
+    ]
     usable_aroll_paths = {str(m["normalized_mp4"]) for m in usable_arolls}
-    media_by_mp4 = {str(m.get("normalized_mp4")): m for m in manifest["items"]}
-    vgrade_by_mp4 = {str(m.get("normalized_mp4")): str(m.get("video_grade", "usable")) for m in manifest["items"]}
-    brolls_raw = [m for m in active_items if m["role"] in ("b_roll", "code_broll")]
+    media_by_mp4 = {str(m["normalized_mp4"]): m for m in manifest["items"] if m.get("normalized_mp4")}
+    vgrade_by_mp4 = {str(m["normalized_mp4"]): str(m.get("video_grade", "usable")) for m in manifest["items"] if m.get("normalized_mp4")}
+    brolls_raw = [m for m in active_items if m["role"] in ("b_roll", "code_broll") and m.get("media_type") != "audio_only" and (m.get("normalized_mp4") or m.get("source_is_code_scene"))]
     # 画面描述（抽帧判读结果）不在 manifest 里，必须从盘点/视觉索引补进来，否则语义选片无从谈起
     n_hydrated = _hydrate_vision_semantics(pipeline_dir, brolls_raw)
     if n_hydrated:
@@ -1566,6 +1583,17 @@ def run_step4(
                     hits=[f"素材标签「{tag}」" for tag in tags],
                     why=f"画面标签与台词相同（{'、'.join(tags)}）",
                 )
+        profile = item.get("motion_profile")
+        if isinstance(profile, dict) and item.get("role") == "b_roll" and not item.get("source_is_code_scene"):
+            dur_m = float(item.get("duration_sec") or 0.0)
+            bounds_m = _declared_safe_window(item, dur_m) if dur_m > 0 else None
+            lo_m, hi_m = bounds_m if bounds_m is not None else (0.0, max(0.0, dur_m))
+            win_need = max(0.5, float(need_sec or 2.0))
+            best_win = _eval_smoothest_window(profile, lo_m, hi_m, win_need) if hi_m - lo_m >= 0.2 else None
+            win_mean_acc = best_win[1] if best_win is not None else float(profile.get("mean_acc") or 0.0)
+            if win_mean_acc > 2.2:
+                shaky_pen = min(40.0, 15.0 + (win_mean_acc - 2.2) * 8.0)
+                score = {**score, "rank": round(float(score["rank"]) - shaky_pen, 2)}
         return score
 
     deictic_gaps = detect_script_media_gaps(sentences, broll_pool)
@@ -1657,6 +1685,10 @@ def run_step4(
             broll_prior_ratio = 0.0
             broll_band = (0.0, 0.0)
         broll_target_hard = False
+    elif native_live_director and director_allowed_ratio > 0.01 and not broll_target_hard:
+        _dir_target = min(max(broll_band[1], 0.24), max(broll_prior_ratio, director_allowed_ratio))
+        broll_prior_ratio = _dir_target
+        broll_band = (broll_band[0], max(broll_band[1], min(0.30, _dir_target + 0.04)))
     broll_policy_note = ""
     ambient_policy = (style_entry or {}).get("broll_ambient_sound_policy") or {}
     ambient_enabled = bool(ambient_policy.get("enabled", True))
@@ -2173,6 +2205,62 @@ def run_step4(
             if frame - before >= 12 and after - frame >= 12:
                 cut_points.insert(index, {"cut_frame": frame, "raw_frame": frame, "event": event})
 
+    if native_live_director and director_acts and sentences:
+        dir_boundary_sids: List[str] = []
+        for idx_a, act_a in enumerate(director_acts):
+            cur_pol = str(act_a.get("broll_policy") or "lock_aroll")
+            prev_pol = str(director_acts[idx_a - 1].get("broll_policy") or "lock_aroll") if idx_a > 0 else "lock_aroll"
+            if cur_pol == "allow_verified_broll" or (idx_a > 0 and prev_pol == "allow_verified_broll" and cur_pol != prev_pol):
+                sids_a = [str(x) for x in (act_a.get("sentence_ids") or []) if str(x)]
+                if sids_a:
+                    dir_boundary_sids.append(sids_a[0])
+                else:
+                    t_a0 = float(act_a.get("start_sec", 0.0))
+                    near_s = min(sentences, key=lambda s: abs(float(s.get("start_sec", 0.0)) - t_a0))
+                    dir_boundary_sids.append(str(near_s.get("id") or ""))
+        locked_boundary_frames: set = set()
+        for b_sid in dict.fromkeys(x for x in dir_boundary_sids if x):
+            ev_b = next(
+                (e for e in events if e.get("type") == "sentence_start" and str(e.get("sentence_id") or "") == b_sid),
+                None,
+            )
+            if ev_b is None:
+                s_b = sent_by_id.get(b_sid)
+                if s_b is None:
+                    continue
+                t_b0 = float(s_b.get("start_sec", 0.0))
+                ev_b = next(
+                    (e for e in events if abs(float(e.get("time_sec", 0.0)) - t_b0) <= 0.05),
+                    {"id": f"dir_b_{b_sid}", "type": "sentence_start", "sentence_id": b_sid,
+                     "time_sec": t_b0, "frame": int(round(t_b0 * fps))},
+                )
+            frame_b = int(ev_b.get("frame", round(float(ev_b.get("time_sec", 0.0)) * fps)))
+            if frame_b < 12 or frame_b > total_frames - 12:
+                locked_boundary_frames.add(frame_b)
+                continue
+            if any(abs(int(cp["raw_frame"]) - frame_b) <= 1 for cp in cut_points):
+                locked_boundary_frames.add(frame_b)
+                continue
+            near_k = next(
+                (k for k in range(1, len(cut_points))
+                 if int(cut_points[k]["raw_frame"]) not in locked_boundary_frames
+                 and abs(int(cut_points[k]["raw_frame"]) - frame_b) <= 11),
+                None,
+            )
+            if near_k is not None:
+                prev_rf = int(cut_points[near_k - 1]["raw_frame"])
+                nxt_rf = int(cut_points[near_k + 1]["raw_frame"]) if near_k + 1 < len(cut_points) else total_frames
+                if frame_b - prev_rf >= 12 and nxt_rf - frame_b >= 12:
+                    cut_points[near_k] = {"cut_frame": frame_b, "raw_frame": frame_b, "event": ev_b}
+                    locked_boundary_frames.add(frame_b)
+                    continue
+            idx_ins = next((i for i, cp in enumerate(cut_points) if int(cp["raw_frame"]) >= frame_b), len(cut_points))
+            before_f = int(cut_points[idx_ins - 1]["raw_frame"])
+            after_f = int(cut_points[idx_ins]["raw_frame"]) if idx_ins < len(cut_points) else total_frames
+            if frame_b - before_f >= 12 and after_f - frame_b >= 12:
+                cut_points.insert(idx_ins, {"cut_frame": frame_b, "raw_frame": frame_b, "event": ev_b})
+                locked_boundary_frames.add(frame_b)
+
     def find_sentence_for_time(
         t_sec: float,
         ev: Dict[str, Any] | None = None,
@@ -2672,6 +2760,39 @@ def run_step4(
             if (not _has_live_broll_pool and director_mode) or _overlaps_director_locked(_ts_pre, _te_pre):
                 roles[_i_pre] = "a_roll"
 
+    if (
+        native_live_director
+        and not kinetic_stage_mode
+        and usable_arolls
+        and not zero_broll_mode
+        and not broll_only_mode
+        and broll_pool
+        and n_segs > 1
+    ):
+        _dir_agent_choices = broll_match.load_agent_choices(pipeline_dir)
+        _cur_b_dir = sum(
+            frames_to_sec((cut_points[i + 1]["raw_frame"] if i + 1 < n_segs else total_frames) - cut_points[i]["raw_frame"], fps)
+            for i in range(n_segs) if roles[i] != "a_roll"
+        )
+        _max_b_dir = total_dur * broll_band[1]
+        for i_d in range(1, n_segs):
+            if roles[i_d] != "a_roll":
+                continue
+            t_sd = frames_to_sec(cut_points[i_d]["raw_frame"], fps)
+            t_ed = frames_to_sec(cut_points[i_d + 1]["raw_frame"] if i_d + 1 < n_segs else total_frames, fps)
+            dur_d = max(0.0, t_ed - t_sd)
+            if _overlaps_director_locked(t_sd, t_ed) or (i_d == n_segs - 1 and t_ed >= total_dur - 1.5):
+                continue
+            if _cur_b_dir + dur_d > _max_b_dir + 0.05:
+                continue
+            d_act_d = _director_act_for_span(t_sd, t_ed)
+            if not (d_act_d and d_act_d.get("broll_policy") == "allow_verified_broll"):
+                continue
+            s_id_d = find_sentence_for_time(t_sd, cut_points[i_d]["event"], t_end=t_ed).get("id")
+            if d_act_d.get("broll_clips") or (_dir_agent_choices and broll_match.agent_choice_for(_dir_agent_choices, t_sd, sentence_id=s_id_d)):
+                roles[i_d] = "b_roll"
+                _cur_b_dir += dur_d
+
     # ── A-roll 跨物理跳剪句界防冻帧/防越界保护（不因风格 broll_only_mode 漏掉回落为 A-roll 的镜头） ──
     # 单源连续口播被 step3 剪去较长换气停顿（source_in - prev.source_out > 0.35s）、插入停顿导致音画漂移（>0.14s），
     # 或跨源文件拼接时，若一条 A-roll 镜头跨过断层，_aroll_take 会卡死前句结尾或顺延越界，必须先在句界拆齐。
@@ -2927,7 +3048,20 @@ def run_step4(
             h_est = 0.40 if avail_m > 2.8 else 0.0
             usable_span = max(0.0, avail_m - 2.0 * h_est)
             max_start = max(h_est, avail_m - h_est - min(usable_span, max(3.0, budget_per_live)))
-            used_cursors[m["id"]] = round(min(max(h_est, float(m.get("best_in_sec", h_est))), max_start), 4)
+            mp_prof = m.get("motion_profile")
+            smooth_in = (
+                _pick_smoothest_window(
+                    mp_prof,
+                    h_est,
+                    max(h_est + 0.1, avail_m - h_est),
+                    min(3.0, max(1.0, usable_span)),
+                )
+                if isinstance(mp_prof, dict) else None
+            )
+            if smooth_in is not None:
+                used_cursors[m["id"]] = round(max(h_est, min(smooth_in, max(h_est, avail_m - h_est))), 4)
+            else:
+                used_cursors[m["id"]] = round(min(max(h_est, float(m.get("best_in_sec", h_est))), max_start), 4)
         elif m.get("source_is_code_scene") or m.get("role") == "code_broll":
             used_cursors[m["id"]] = 0.0
         else:
@@ -2939,8 +3073,9 @@ def run_step4(
 
     def sem_of_choice(m: Dict[str, Any], s: Dict[str, Any], used_count: int = 0,
                        need_sec: Optional[float] = None,
-                       extra_keywords: Optional[List[str]] = None) -> Dict[str, Any]:
-        """写进剪辑表的语义依据（与选片同口径，自动合并当前幕导演关键词）；旧口径对照时另外记一笔字面 tag 命中数。"""
+                       extra_keywords: Optional[List[str]] = None,
+                       agent_choice: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """写进剪辑表的语义依据（与选片同口径，自动合并当前幕导演关键词）；支持 04b_broll_choice 核定依据回写。"""
         act_s = _director_act_for_span(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)))
         dir_kws = [str(x) for x in (act_s.get("broll_keywords") or [])] if (act_s and act_s.get("broll_policy") == "allow_verified_broll") else []
         merged_kws = list(dict.fromkeys([*(str(k) for k in (extra_keywords or [])), *dir_kws, *(str(k) for k in (s.get("keywords") or []))]))
@@ -2958,6 +3093,10 @@ def run_step4(
             "why": sel["why"],
             "source": "rules",
         }
+        if agent_choice:
+            rel = broll_match.apply_agent_choice_semantics(
+                rel, m, agent_choice, str(s.get("text", "")), keywords=merged_kws,
+            )
         if LEGACY_SEM_MATCH:
             rel["legacy_tag_hits"] = legacy_score(str(s.get("text", "")), m, s.get("keywords") or [])
         return rel
@@ -3020,18 +3159,26 @@ def run_step4(
 
         floor = max_out_by_mp.get(media_path, 0.0) if secondary_in is None else 0.0
         hint = used_cursors[item["id"]] if secondary_in is None else secondary_in
+        profile = item.get("motion_profile") if (secondary_in is None and isinstance(item.get("motion_profile"), dict)) else None
         forward = [(max(lo, floor), hi) for lo, hi in spans if hi > max(lo, floor) + SOURCE_EPSILON_SEC]
         for lo, hi in forward:
             if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
-                start = max(lo, min(hint, hi - need_sec))
+                smooth_in = _pick_smoothest_window(profile, lo, hi, need_sec) if profile is not None else None
+                start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
                 return BrollTake(start, min(hi, start + need_sec), hi, reason, True)
         if prefer_short_forward and (not is_code_video_mode) and (not item.get("source_is_code_scene")) and forward:
             lo_f, hi_f = max(forward, key=lambda span: span[1] - span[0])
             if hi_f - lo_f >= min(need_sec, 1.0) - SOURCE_EPSILON_SEC:
+                if profile is not None and hi_f - lo_f > need_sec:
+                    smooth_in = _pick_smoothest_window(profile, lo_f, hi_f, need_sec)
+                    if smooth_in is not None:
+                        start_f = max(lo_f, min(smooth_in, hi_f - need_sec))
+                        return BrollTake(start_f, min(hi_f, start_f + need_sec), hi_f, reason, True)
                 return BrollTake(lo_f, hi_f, hi_f, reason, True)
         for lo, hi in spans:
             if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
-                start = max(lo, min(hint, hi - need_sec))
+                smooth_in = _pick_smoothest_window(profile, lo, hi, need_sec) if profile is not None else None
+                start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
                 return BrollTake(start, min(hi, start + need_sec), hi, reason, False)
         # 素材不够覆盖整镜时，优先保留可顺播的最长一段。该源耗尽后只回用干净区间。
         lo, hi = max(forward or spans, key=lambda span: span[1] - span[0])
@@ -3086,13 +3233,23 @@ def run_step4(
                     or Path(str(m.get("normalized_mp4") or "")).name in pinned_set
                 )
             ]
+        forced = (
+            broll_match.agent_choice_for(agent_choices, t_start, sentence_id=sent.get("id"))
+            if agent_choices
+            else None
+        )
+        mp_forced = str((forced or {}).get("media_path") or (forced or {}).get("filename") or "")
+
         if matching_live_only:
             candidates = [
                 m for m in candidates
                 if m["role"] == "b_roll"
                 and not (set(m.get("taboo_tags") or []) & HARD_TABOO_ALWAYS or (is_praise and m.get("taboo_tags")))
                 and (not require_opening_evidence or _has_opening_broll_evidence(m, s_txt))
-                and sem_of_choice(m, sent, need_sec=seg_dur, extra_keywords=d_kws_cur)["tier"] in ("hit", "weak")
+                and sem_of_choice(
+                    m, sent, need_sec=seg_dur, extra_keywords=d_kws_cur,
+                    agent_choice=(forced if (forced and mp_forced and broll_match.same_media_item(m, mp_forced)) else None),
+                )["tier"] in ("hit", "weak")
             ]
         takes = {
             m["id"]: _broll_take(
@@ -3110,11 +3267,9 @@ def run_step4(
             return None
 
         # Agent 已经逐句指定素材（04b_broll_choice.json）→ 直接采信，只在表里标明是谁选的
-        forced = broll_match.agent_choice_for(agent_choices, t_start) if agent_choices else None
-        if forced:
-            mp_forced = str(forced.get("media_path") or "")
+        if forced and mp_forced:
             for m in candidates:
-                if broll_match.same_media(str(m.get("normalized_mp4") or m.get("media_path") or ""), mp_forced):
+                if broll_match.same_media_item(m, mp_forced):
                     return m, "agent", takes[m["id"]]
 
         blocked_here = False
@@ -3715,7 +3870,12 @@ def run_step4(
                 and any(w in str(broll_sent.get("text", "")) for w in ambient_words)
             )
             # 语义对位可审计：这个画面凭什么被认为「对得上这句台词」（概念命中就写命中的字面，零依据就是 none）
-            sem_here = sem_of_choice(br, broll_sent, need_sec=seg_dur)
+            forced_choice = (
+                broll_match.agent_choice_for(agent_choices, t_start, sentence_id=broll_sent.get("id"))
+                if (br_source == "agent" and agent_choices)
+                else None
+            )
+            sem_here = sem_of_choice(br, broll_sent, need_sec=seg_dur, agent_choice=forced_choice)
             sem_here["source"] = br_source
             clips.append({
                 "clip_id": clip_id,

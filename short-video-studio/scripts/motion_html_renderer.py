@@ -41,8 +41,65 @@ from common import (
 )
 
 STAGE_HTML_SRC = ASSETS_DIR / "motion_templates" / "stage.html"
+OPUS_STYLES_SRC = ASSETS_DIR / "motion_templates" / "opus_styles.js"
 FONTS_SRC_DIR = ASSETS_DIR / "fonts"
 CAPTURE_SCRIPT = SCRIPTS_DIR / "capture_html_video.mjs"
+
+OPUS_PRESET_IDS: Tuple[str, ...] = (
+    "ink_wash",
+    "swiss_motion",
+    "briefing_board",
+    "sketchnote",
+    "blueprint",
+    "archive_lighttable",
+    "dataviz_card",
+)
+_OPUS_PRESET_ALIASES: Dict[str, str] = {
+    "ink-wash": "ink_wash",
+    "inkwash": "ink_wash",
+    "swiss-motion": "swiss_motion",
+    "swissmotion": "swiss_motion",
+    "briefing-board": "briefing_board",
+    "briefingboard": "briefing_board",
+    "sketch-note": "sketchnote",
+    "blue-print": "blueprint",
+    "archive-lighttable": "archive_lighttable",
+    "archivelighttable": "archive_lighttable",
+    "dataviz": "dataviz_card",
+    "data-viz": "dataviz_card",
+    "dataviz-card": "dataviz_card",
+}
+
+# 保留既有黄金契约的传统风格（仅在显式指定 opus_style 时才覆写美学预设）
+PRESERVED_LEGACY_STYLES = frozenset({"style_01", "style_02", "style_03", "style_17"})
+
+# 其余风格按视觉基因默认映射至 7 大美学预设
+DEFAULT_STYLE_OPUS_MAP: Dict[str, str] = {
+    "style_04": "blueprint",
+    "style_05": "sketchnote",
+    "style_06": "ink_wash",
+    "style_07": "dataviz_card",
+    "style_08": "swiss_motion",
+    "style_09": "archive_lighttable",
+    "style_10": "swiss_motion",
+    "style_11": "swiss_motion",
+    "style_12": "sketchnote",
+    "style_13": "archive_lighttable",
+    "style_14": "briefing_board",
+    "style_15": "sketchnote",
+    "style_16": "archive_lighttable",
+    "style_18": "briefing_board",
+    "style_19": "archive_lighttable",
+    "style_20": "ink_wash",
+    "style_21": "sketchnote",
+    "style_22": "dataviz_card",
+    "style_23": "ink_wash",
+    "style_24": "briefing_board",
+}
+
+DEFAULT_PANEL_DUR_SEC = 3.5
+PANEL_DUR_MIN_SEC = 2.5
+PANEL_DUR_MAX_SEC = 5.0
 
 _HTML_PANEL_MODES = frozenset({
     "dark_circle_panel_pip",
@@ -52,6 +109,46 @@ _HTML_PANEL_MODES = frozenset({
     "paper_outline_pip",
     "concept_diagram_pip",
 })
+
+
+def normalize_opus_style(name: Optional[str]) -> Optional[str]:
+    """将输入预设名或别名规范化为 7 大美学预设 ID 之一；未命中返回 None。"""
+    if not name:
+        return None
+    raw = str(name).strip().lower()
+    if raw in OPUS_PRESET_IDS:
+        return raw
+    if raw in _OPUS_PRESET_ALIASES:
+        return _OPUS_PRESET_ALIASES[raw]
+    under = raw.replace("-", "_")
+    if under in OPUS_PRESET_IDS:
+        return under
+    return None
+
+
+def resolve_panel_opus_style(pip_layout: Dict[str, Any], style_id: str = "") -> Optional[str]:
+    """显式读取 pip_layout.get('opus_style')；未指定时按 style_id 优雅默认映射（保留 style_01/02/03/17 契约）。"""
+    explicit = normalize_opus_style(pip_layout.get("opus_style") or pip_layout.get("visual_preset"))
+    if explicit:
+        return explicit
+    sid = str(style_id or pip_layout.get("_style_id") or "").strip()
+    if sid in PRESERVED_LEGACY_STYLES:
+        return None
+    if sid in DEFAULT_STYLE_OPUS_MAP:
+        return DEFAULT_STYLE_OPUS_MAP[sid]
+    return None
+
+
+def clamp_panel_duration(dur_sec: Optional[float], pip_layout: Optional[Dict[str, Any]] = None) -> float:
+    """将单卡推荐默认时长收紧至 2.5s~5.0s；多镜跨屏组按组时长保留底线 2.5s。"""
+    lay = pip_layout if isinstance(pip_layout, dict) else {}
+    if dur_sec is None:
+        raw = float(lay.get("max_dur") or DEFAULT_PANEL_DUR_SEC)
+        return round(max(PANEL_DUR_MIN_SEC, min(PANEL_DUR_MAX_SEC, raw)), 3)
+    raw = float(dur_sec)
+    if lay.get("v11_panel_group_id"):
+        return round(max(PANEL_DUR_MIN_SEC, raw), 3)
+    return round(max(PANEL_DUR_MIN_SEC, min(PANEL_DUR_MAX_SEC, raw)), 3)
 
 
 def is_html_motion_available() -> bool:
@@ -69,17 +166,23 @@ def is_html_motion_available() -> bool:
     return True
 
 
+def _sync_stage_file(src: Path, dst: Path) -> None:
+    if not src.is_file():
+        return
+    if (
+        (not dst.is_file())
+        or (dst.stat().st_mtime < src.stat().st_mtime)
+        or (dst.stat().st_size != src.stat().st_size)
+    ):
+        shutil.copy2(src, dst)
+
+
 def _ensure_stage_workspace(stage_dir: Path) -> Path:
-    """准备供本地 HTTP 静态服务器托管的舞台目录（stage.html + 随包商业字体软链/拷贝）。"""
+    """准备供本地 HTTP 静态服务器托管的舞台目录（stage.html + opus_styles.js + 随包商业字体软链/拷贝）。"""
     stage_dir = Path(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
-    dst_html = stage_dir / "stage.html"
-    if (
-        (not dst_html.is_file())
-        or (dst_html.stat().st_mtime < STAGE_HTML_SRC.stat().st_mtime)
-        or (dst_html.stat().st_size != STAGE_HTML_SRC.stat().st_size)
-    ):
-        shutil.copy2(STAGE_HTML_SRC, dst_html)
+    _sync_stage_file(STAGE_HTML_SRC, stage_dir / "stage.html")
+    _sync_stage_file(OPUS_STYLES_SRC, stage_dir / "opus_styles.js")
     fonts_dst = stage_dir / "fonts"
     if not fonts_dst.exists():
         try:
@@ -117,14 +220,36 @@ def _semantic_wrap(text: str, max_chars: int = 12, max_lines: int = 4) -> List[s
 
 
 def _pinyin_upper(text: str) -> str:
-    clean = re.sub(r"[^\u4e00-\u9fff]", "", normalize_display_glyphs(text))[:8]
-    if not clean:
-        return "CORE FRAMEWORK"
+    """将中文与连续阿拉伯数字转为大写拼音混合副标（如 '四个20年' -> 'SI GE 20 NIAN'）。"""
+    norm = normalize_display_glyphs(str(text or "").strip())
+    tokens = re.findall(r"[\u4e00-\u9fff]|[0-9]+", norm)[:10]
+    if not tokens:
+        return ""
+    clean = "".join(tokens)
     try:
         from pypinyin import Style, pinyin  # type: ignore
-        return " ".join(str(x[0] if x else "").upper() for x in pinyin(clean, style=Style.NORMAL))
+        parts = [str(x[0]).strip().upper() for x in pinyin(clean, style=Style.NORMAL) if x and str(x[0]).strip()]
+        return " ".join(parts)
     except Exception:
-        return "CORE FRAMEWORK"
+        return ""
+
+
+def _resolve_top_safe_y(pip_layout: Dict[str, Any], style_id: str = "") -> int:
+    """解析顶栏安全线：优先尊重调用方显式传入的 top_safe_y，未传时读取风格常驻顶栏安全区。"""
+    raw_top_safe = pip_layout.get("top_safe_y")
+    if raw_top_safe is not None:
+        try:
+            return int(raw_top_safe)
+        except Exception:
+            pass
+    sid = str(style_id or pip_layout.get("_style_id") or "").strip()
+    if sid:
+        try:
+            from style_visual_truth import get_top_safe_y
+            return int(get_top_safe_y(sid))
+        except Exception:
+            pass
+    return 160
 
 
 def soft_circle_mask_png(cache_dir: Path, radius: int, feather_px: int = 14) -> Path:
@@ -164,20 +289,8 @@ def _cover_crop_vf(w: int, h: int, face_bias: bool = True) -> str:
 def resolve_concept_diagram_geometry(pip_layout: Dict[str, Any], style_id: str = "") -> Dict[str, int]:
     """单一真值几何解析器：保证 HTML 外环与 FFmpeg 实拍圆窗圆心/半径/安全顶距 100% 同步。"""
     sid = str(style_id or pip_layout.get("_style_id") or "").strip()
-    tb_spec = None
-    try:
-        from style_visual_truth import get_persistent_top_bar_spec
-        tb_spec = get_persistent_top_bar_spec(sid) if sid else None
-    except Exception:
-        tb_spec = None
-    raw_top_safe = pip_layout.get("top_safe_y")
-    has_top_bar = bool(tb_spec) or (raw_top_safe is not None and int(raw_top_safe) > 160)
-    if raw_top_safe is not None and int(raw_top_safe) > 160:
-        top_safe_y = int(raw_top_safe)
-    elif tb_spec:
-        top_safe_y = int(tb_spec.get("top_safe_y") or 356)
-    else:
-        top_safe_y = 160
+    top_safe_y = _resolve_top_safe_y(pip_layout, style_id=sid)
+    has_top_bar = top_safe_y > 160
     cr = int(pip_layout.get("circle_r") or 92)
     cx = int(pip_layout.get("circle_cx") or 888)
     raw_cy = pip_layout.get("circle_cy")
@@ -196,8 +309,12 @@ def resolve_concept_diagram_geometry(pip_layout: Dict[str, Any], style_id: str =
     }
 
 
-def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: str = "") -> Optional[Dict[str, Any]]:
-    """将 EDL clip 的 pip_layout 转换为 stage.html 消费的标准化 30fps 动效任务规格。"""
+def build_panel_job_spec(
+    pip_layout: Dict[str, Any],
+    dur_sec: Optional[float] = None,
+    style_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """将 EDL clip 的 pip_layout 转换为 stage.html 消费的标准化 30fps 动效任务规格（支持 opus_style 预设与单卡 2.5~5.0s 收紧）。"""
     mode = str(pip_layout.get("mode") or "").strip()
     if mode not in _HTML_PANEL_MODES:
         return None
@@ -208,16 +325,32 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
     accent = str(pip_layout.get("accent_hex") or "#FFE14D")
     accent2 = str(pip_layout.get("accent2_hex") or "#DC2626")
     fg = str(pip_layout.get("fg_hex") or "#F8FAFC")
-    dur = max(0.6, round(float(dur_sec), 3))
+    eff_style = str(style_id or pip_layout.get("_style_id") or "").strip()
+    opus_style = resolve_panel_opus_style(pip_layout, style_id=eff_style)
+    resolved_top_safe_y = _resolve_top_safe_y(pip_layout, style_id=eff_style)
+    dur = clamp_panel_duration(dur_sec, pip_layout)
     sec_media = str(pip_layout.get("secondary_media_path") or "")
     has_sec = bool(sec_media and Path(sec_media).is_file())
     custom_lines = [normalize_display_glyphs(str(x)) for x in (pip_layout.get("panel_lines") or []) if str(x).strip()]
     custom_items = pip_layout.get("panel_items") if isinstance(pip_layout.get("panel_items"), list) else []
 
+    def _with_opus(spec_dict: Dict[str, Any]) -> Dict[str, Any]:
+        if opus_style:
+            spec_dict["opus_style"] = opus_style
+        if eff_style:
+            spec_dict["style_id"] = eff_style
+        if "top_safe_y" not in spec_dict:
+            spec_dict["top_safe_y"] = resolved_top_safe_y
+        if pip_layout.get("kicker"):
+            spec_dict["kicker"] = normalize_display_glyphs(str(pip_layout["kicker"]))
+        if pip_layout.get("stamp_text"):
+            spec_dict["stamp_text"] = normalize_display_glyphs(str(pip_layout["stamp_text"]))
+        return spec_dict
+
     if mode == "dark_typewriter_card_pip":
         is_blur = variant in ("s16_blur_dark_typewriter", "s18_blur_white_strip")
         lines = custom_lines or _semantic_wrap(quote, max_chars=12 if is_blur else 13, max_lines=4)
-        return {
+        return _with_opus({
             "kind": "typewriter_quote",
             "variant": variant,
             "dur": dur,
@@ -231,31 +364,31 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
             "accent2": accent2,
             "fg": fg,
             "font_role": "serif" if variant in ("s03_black_typewriter", "s20_black_quote_top") else "sans",
-        }
+        })
 
     if mode == "paper_outline_pip":
         items = custom_items or [
             {"ord": ["一、", "二、", "三、"][i], "text": ln}
             for i, ln in enumerate((custom_lines or _semantic_wrap(quote, max_chars=11, max_lines=3))[:3])
         ]
-        return {
+        return _with_opus({
             "kind": "paper_outline_whiteboard",
             "variant": variant or "s15_paper_outline",
             "dur": dur,
             "opaque": True,
             "alpha": False,
-            "title": title[:8] or "核心三要素",
+            "title": title[:10] or "核心三要素",
             "pinyin_sub": _pinyin_upper(title or "核心要素"),
             "items": items,
             "circle_cx": int(pip_layout.get("circle_cx") or 184),
             "circle_cy": int(pip_layout.get("circle_cy") or 216),
             "circle_r": int(pip_layout.get("circle_r") or 106),
             "accent": accent,
-        }
+        })
 
     if mode == "review_whiteboard_pip":
         pts = custom_items or [{"text": ln} for ln in (custom_lines or _semantic_wrap(quote, max_chars=10, max_lines=2))]
-        return {
+        return _with_opus({
             "kind": "magazine_review_whiteboard",
             "variant": variant or "s24_whiteboard_multi",
             "dur": dur,
@@ -265,11 +398,11 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
             "items": pts[:3],
             "accent": accent,
             "font_role": "oblique",
-        }
+        })
 
     if mode == "concept_diagram_pip":
-        geom = resolve_concept_diagram_geometry(pip_layout, style_id=style_id)
-        return {
+        geom = resolve_concept_diagram_geometry(pip_layout, style_id=eff_style)
+        return _with_opus({
             "kind": "concept_diagram_card",
             "diagram_mode": str(pip_layout.get("diagram_mode") or "compare"),
             "light_theme": bool(pip_layout.get("light_theme")),
@@ -282,18 +415,18 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
             "opaque": True,
             "alpha": False,
             "title": title[:10] or "核心拆解",
-            "subtitle": subtitle or "底层逻辑",
+            "subtitle": subtitle,
             "lines": custom_lines or _semantic_wrap(quote, max_chars=10, max_lines=3),
             "items": custom_items,
             "accent": accent,
             "accent2": accent2,
             "font_role": str(pip_layout.get("font_role") or "sans"),
-        }
+        })
 
     if mode == "dark_circle_panel_pip":
         if variant.startswith("bottom_left"):
             lines = custom_lines or _semantic_wrap(quote, max_chars=14, max_lines=4)
-            return {
+            return _with_opus({
                 "kind": "doc_evidence_panel",
                 "variant": variant,
                 "dur": dur,
@@ -301,7 +434,7 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
                 "alpha": False,
                 "has_sec": has_sec,
                 "title": title[:10],
-                "subtitle": subtitle or "核心焦点",
+                "subtitle": subtitle,
                 "lines": lines,
                 "circle_cx": 205,
                 "circle_cy": 1085,
@@ -309,10 +442,10 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
                 "accent": accent,
                 "accent2": accent2,
                 "font_role": "serif" if variant == "bottom_left_yellow_quote" else "sans",
-            }
+            })
         is_blur_bg = variant in ("top_blur_qmark", "top_blur_gold")
         lines = custom_lines or _semantic_wrap(quote, max_chars=9, max_lines=2)
-        return {
+        return _with_opus({
             "kind": "circle_focus_panel",
             "variant": variant,
             "dur": dur,
@@ -327,7 +460,7 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
             "accent": accent,
             "accent2": accent2,
             "font_role": "serif" if variant in ("top_guofeng_gold", "top_blur_gold", "top_red_pain", "top_blur_qmark") else "sans",
-        }
+        })
 
     if mode == "framed_box_pip":
         if variant == "s04_dual_yellow_header":
@@ -345,7 +478,7 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
         else:
             fx, fy, fw, fh, rad = 110, 260, 860, 760, 22
         lines = custom_lines or _semantic_wrap(quote, max_chars=10, max_lines=2)
-        return {
+        return _with_opus({
             "kind": "framed_box_panel",
             "variant": variant,
             "dur": dur,
@@ -358,7 +491,7 @@ def build_panel_job_spec(pip_layout: Dict[str, Any], dur_sec: float, style_id: s
             "accent": accent,
             "accent2": accent2,
             "font_role": "serif" if variant in ("s04_dual_yellow_header", "s13_red_warn_box") else "sans",
-        }
+        })
     return None
 
 
@@ -447,6 +580,7 @@ def batch_render_motion_jobs(
 
     stage_dir = _ensure_stage_workspace(Path(work_dir) / "_v11_motion_stage")
     stage_html_hash = hashlib.sha256(STAGE_HTML_SRC.read_bytes()).hexdigest()[:10] if STAGE_HTML_SRC.is_file() else ""
+    opus_js_hash = hashlib.sha256(OPUS_STYLES_SRC.read_bytes()).hexdigest()[:10] if OPUS_STYLES_SRC.is_file() else ""
     out_map: Dict[str, Path] = {}
     batch_tasks: List[Dict[str, Any]] = []
     pending_keys: List[Tuple[str, Path]] = []
@@ -454,7 +588,7 @@ def batch_render_motion_jobs(
     for jkey, spec in jobs.items():
         use_alpha = bool(spec.get("alpha"))
         ext = ".mov" if use_alpha else ".mp4"
-        payload_dict = {**spec, "fps": int(fps), "_stage_html": stage_html_hash}
+        payload_dict = {**spec, "fps": int(fps), "_stage_html": stage_html_hash, "_opus_styles": opus_js_hash}
         payload = json.dumps(payload_dict, ensure_ascii=False, sort_keys=True)
         h12 = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
         out_file = stage_dir / f"m_{h12}{ext}"
@@ -468,7 +602,7 @@ def batch_render_motion_jobs(
             "page": "stage.html",
             "query": f"job={job_json_name}",
             "fps": int(fps),
-            "dur": float(spec.get("dur") or 2.8),
+            "dur": float(spec.get("dur") or DEFAULT_PANEL_DUR_SEC),
             "size": f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}",
             "alpha": use_alpha,
             "jpeg": not use_alpha,
@@ -520,6 +654,8 @@ def build_html_motion_panel_cmd(
     clip_dur = max(0.2, clip_frames / float(max(1, fps)))
     mov_p = str(rendered_bg_or_ov)
     panel_ss = max(0.0, float(pip_layout.get("v11_panel_offset_sec") or 0.0))
+    need_tail_pad = (not pip_layout.get("v11_panel_group_id")) and (clip_dur > 4.65)
+    mov_pad = f",tpad=stop_mode=clone:stop_duration={max(1.0, clip_dur - 4.0):.2f}" if need_tail_pad else ""
     mov_in_args = (
         ["-ss", f"{panel_ss:.4f}", "-t", f"{clip_dur + 0.18:.4f}", "-i", mov_p]
         if panel_ss > 0.005
@@ -532,13 +668,13 @@ def build_html_motion_panel_cmd(
         if is_blur:
             fc = (
                 f"[0:v]{base_vf_chain},boxblur=26:3,eq=brightness=-0.26:saturation=0.66[bg];"
-                f"[1:v]fps=fps={fps},setpts=PTS-STARTPTS[ov];"
+                f"[1:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[ov];"
                 f"[bg][ov]overlay=0:0:shortest=1,{tail_str}[vout]"
             )
             inputs = ["-ss", f"{src_in:.4f}", "-t", f"{src_avail + 0.1:.4f}", "-i", media_path, *mov_in_args]
         else:
             # 炭墨动态打字机直接作为高画质主视频（带微动态光标与逐字敲出，杜绝静止检测）
-            fc = f"[0:v]fps=fps={fps},setpts=PTS-STARTPTS,{tail_str}[vout]"
+            fc = f"[0:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad},{tail_str}[vout]"
             inputs = [*mov_in_args]
         return [
             ffmpeg_bin, "-y", *inputs, "-an", "-filter_complex", fc, "-map", "[vout]",
@@ -556,7 +692,7 @@ def build_html_motion_panel_cmd(
         fc = (
             f"[0:v]{base_vf_chain},{_cover_crop_vf(diam, diam, face_bias=True)},format=rgba[c_raw];"
             f"[1:v]format=gray[cm];[c_raw][cm]alphamerge[c_ok];"
-            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
             f"[bg][c_ok]overlay=x={cx - cr}:y={cy - cr}:shortest=1,{tail_str}[vout]"
         )
         return [
@@ -581,7 +717,7 @@ def build_html_motion_panel_cmd(
             fc = (
                 f"[0:v]{base_vf_chain},{_cover_crop_vf(diam, diam, face_bias=True)},format=rgba[c_raw];"
                 f"[1:v]format=gray[cm];[c_raw][cm]alphamerge[c_ok];"
-                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
                 f"[bg][c_ok]overlay=x={cx - cr}:y={cy - cr}:shortest=1,{tail_str}[vout]"
             )
             inputs = [
@@ -590,7 +726,7 @@ def build_html_motion_panel_cmd(
                 *mov_in_args,
             ]
         else:
-            fc = f"[0:v]fps=fps={fps},setpts=PTS-STARTPTS,{tail_str}[vout]"
+            fc = f"[0:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad},{tail_str}[vout]"
             inputs = [*mov_in_args]
         return [
             ffmpeg_bin, "-y", *inputs, "-an", "-filter_complex", fc, "-map", "[vout]",
@@ -608,7 +744,7 @@ def build_html_motion_panel_cmd(
         fc = (
             f"[0:v]{vid_vf},{_cover_crop_vf(fw, fh, face_bias=not has_sec)},format=rgba[p_raw];"
             f"[1:v]format=gray[rm];[p_raw][rm]alphamerge[p_ok];"
-            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
             f"[bg][p_ok]overlay=x=110:y=316:shortest=1,{tail_str}[vout]"
         )
         return [
@@ -642,7 +778,7 @@ def build_html_motion_panel_cmd(
                 f"[b_src]boxblur=24:2,eq=brightness=-0.22:saturation=0.72[bg_blur];"
                 f"[c_src]{_cover_crop_vf(diam, diam, face_bias=True)},format=rgba[c_raw];"
                 f"[1:v]format=gray[cm];[c_raw][cm]alphamerge[c_ok];"
-                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[ov];"
+                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[ov];"
                 f"[bg_blur][ov]overlay=0:0:shortest=1[m1];"
                 f"[m1][c_ok]overlay=x={cx - cr}:y={cy - cr}:shortest=1,{tail_str}[vout]"
             )
@@ -657,7 +793,7 @@ def build_html_motion_panel_cmd(
                 f"[0:v]{base_vf_chain},{_cover_crop_vf(diam, diam, face_bias=True)},format=rgba[c_raw];"
                 f"[1:v]format=gray[cm];[c_raw][cm]alphamerge[c_ok];"
                 f"[3:v]{sec_trim},{_cover_crop_vf(920, 526, face_bias=False)}[ev];"
-                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
                 f"[bg][ev]overlay=x=80:y=252:shortest=1[m1];"
                 f"[m1][c_ok]overlay=x={cx - cr}:y={cy - cr}:shortest=1,{tail_str}[vout]"
             )
@@ -671,7 +807,7 @@ def build_html_motion_panel_cmd(
             fc = (
                 f"[0:v]{base_vf_chain},{_cover_crop_vf(diam, diam, face_bias=True)},format=rgba[c_raw];"
                 f"[1:v]format=gray[cm];[c_raw][cm]alphamerge[c_ok];"
-                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+                f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
                 f"[bg][c_ok]overlay=x={cx - cr}:y={cy - cr}:shortest=1,{tail_str}[vout]"
             )
             inputs = [
@@ -697,7 +833,7 @@ def build_html_motion_panel_cmd(
                     f"[3:v]{sec_trim},{_cover_crop_vf(fw, fh, face_bias=False)},format=rgba[b_raw];"
                     f"[1:v]format=gray,split=2[m1][m2];"
                     f"[t_raw][m1]alphamerge[t_ok];[b_raw][m2]alphamerge[b_ok];"
-                    f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+                    f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
                     f"[bg][t_ok]overlay=x=100:y=170:shortest=1[s1];"
                     f"[s1][b_ok]overlay=x=100:y=585:shortest=1,{tail_str}[vout]"
                 )
@@ -714,7 +850,7 @@ def build_html_motion_panel_cmd(
                     f"[sb]scale=iw*1.16:ih*1.16,crop=iw/1.16:ih/1.16,{_cover_crop_vf(fw, fh, face_bias=True)},format=rgba[b_raw];"
                     f"[1:v]format=gray,split=2[m1][m2];"
                     f"[t_raw][m1]alphamerge[t_ok];[b_raw][m2]alphamerge[b_ok];"
-                    f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+                    f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
                     f"[bg][t_ok]overlay=x=100:y=170:shortest=1[s1];"
                     f"[s1][b_ok]overlay=x=100:y=585:shortest=1,{tail_str}[vout]"
                 )
@@ -737,7 +873,7 @@ def build_html_motion_panel_cmd(
         fc = (
             f"[0:v]{base_vf_chain},{_cover_crop_vf(fw, fh, face_bias=True)},format=rgba[f_raw];"
             f"[1:v]format=gray[rm];[f_raw][rm]alphamerge[f_ok];"
-            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS[bg];"
+            f"[2:v]fps=fps={fps},setpts=PTS-STARTPTS{mov_pad}[bg];"
             f"[bg][f_ok]overlay=x={fx}:y={fy}:shortest=1,{tail_str}[vout]"
         )
         return [

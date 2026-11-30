@@ -475,7 +475,9 @@ def audit_edl_cut_boundaries(
         src_out = _as_float(clip.get("source_out_sec"))
         if dur is None or src_in is None or src_out is None:
             continue
-        shortfall = dur - (src_out - src_in)
+        speed = _as_float(clip.get("speed"))
+        eff_speed = speed if (speed is not None and speed > 0.05) else 1.0
+        shortfall = dur - (src_out - src_in) / eff_speed
         if shortfall > FREEZE_SHORTFALL_TOL + 1e-6:
             tin = _as_float(clip.get("timeline_in_sec"))
             if tin is None and _as_float(clip.get("timeline_in_frame")) is not None:

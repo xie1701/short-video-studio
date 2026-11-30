@@ -213,6 +213,210 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
         "terms": ("环境", "门店环境", "实景"),
         "related": ("氛围", "门店茶楼"),
     },
+    # ---- 门店 / 家具建材与全屋定制 ----
+    "家具沙发床": {
+        "kind": "entity",
+        "terms": (
+            "沙发", "真皮沙发", "布艺沙发", "实木床", "软床", "床垫", "床",
+            "餐桌", "实木圆桌", "圆桌", "茶桌", "茶台", "茶几", "衣柜", "橱柜",
+            "定制柜", "全屋定制", "全屋", "家具", "家居", "柜门", "书柜",
+            "卧室", "客厅", "餐厅区", "客厅区",
+        ),
+        "related": ("面料材质样板", "展厅迎宾活动"),
+    },
+    "面料材质样板": {
+        "kind": "entity",
+        "terms": (
+            "面料", "布料", "皮质", "真皮", "实木", "木纹", "大理石", "岩板",
+            "漆面", "艺术漆", "艺术涂料", "乳胶漆", "样板", "色板", "样块",
+            "质感", "耐磨", "耐脏", "防水", "环保", "五金", "铰链", "封边",
+            "擦洗", "污渍", "弄脏", "怎么擦",
+        ),
+        "related": ("家具沙发床", "装修进度"),
+    },
+    "展厅迎宾活动": {
+        "kind": "entity",
+        "terms": (
+            "展厅", "体验馆", "家居馆", "旗舰店", "品牌家居", "红毯", "横幅",
+            "欢迎横幅", "拱门", "花篮", "迎宾", "开业", "剪彩", "签到",
+            "门面", "大门", "入口", "通道", "走廊",
+        ),
+        "related": ("商务探访接待",),
+    },
+    "商务探访接待": {
+        "kind": "action",
+        "terms": (
+            "商会", "企业商会", "行业商会", "企业家", "来访", "专程", "参观", "考察",
+            "探店", "逛店", "洽谈", "接待", "茶歇", "果盘", "点心桌",
+            "画册", "围坐", "围观", "握手", "寒暄", "合影", "座谈",
+            "发言", "访谈", "口碑", "一屋子人",
+        ),
+        "weak_terms": ("客人", "来客", "交流"),
+        "related": ("展厅迎宾活动", "咨询讲解成交"),
+    },
+    # ---- 茶饮咖啡与烘焙甜品 ----
+    "咖啡茶饮烘焙": {
+        "kind": "entity",
+        "terms": (
+            "咖啡", "拿铁", "美式", "拉花", "意式", "萃取", "手冲", "磨豆",
+            "咖啡机", "奶茶", "果茶", "摇茶", "雪克杯", "甜品", "蛋糕", "面包",
+            "烘焙", "烤箱", "裱花", "吐司", "可颂", "奶油", "精酿", "调酒",
+            "吧台", "饮品",
+        ),
+        "related": ("门店茶楼", "体验试用触摸"),
+    },
+    # ---- 汽车维修与洗美贴膜 ----
+    "汽车维修保养": {
+        "kind": "entity",
+        "terms": (
+            "汽车", "车辆", "机油", "保养", "换胎", "轮胎", "刹车", "刹车片",
+            "发动机", "底盘", "举升机", "检车", "检测", "维修", "汽修", "技师",
+            "修车", "扳手", "故障", "原厂件", "配件", "旧件", "电瓶", "滤芯",
+        ),
+        "related": ("洗车贴膜美容",),
+    },
+    "洗车贴膜美容": {
+        "kind": "action",
+        "terms": (
+            "洗车", "精洗", "泡沫", "高压水枪", "打蜡", "镀晶", "车衣",
+            "隐形车衣", "贴膜", "改色膜", "抛光", "内饰清洁", "漆面还原",
+        ),
+        "related": ("汽车维修保养",),
+    },
+    # ---- 美业护肤与美发美甲养生 ----
+    "美发造型": {
+        "kind": "action",
+        "terms": (
+            "剪发", "烫发", "染发", "做造型", "造型", "洗头", "吹风", "理发",
+            "发廊", "发型师", "刘海", "发色", "护发", "编发",
+        ),
+        "related": ("美容护肤美甲养生",),
+    },
+    "美容护肤美甲养生": {
+        "kind": "action",
+        "terms": (
+            "美容", "护肤", "面部", "皮肤管理", "护理", "敷面膜", "面膜",
+            "水光", "补水", "美容仪", "仪器", "spa", "头疗", "按摩",
+            "肩颈", "理疗", "养生", "推拿", "艾灸", "拔罐", "刮痧",
+            "采耳", "美甲", "美睫", "甲片", "手部护理",
+        ),
+        "related": ("美发造型", "口腔中医诊所"),
+    },
+    # ---- 服装鞋包与实体零售 ----
+    "服装穿搭鞋包": {
+        "kind": "entity",
+        "terms": (
+            "衣服", "外套", "大衣", "裙子", "连衣裙", "裤子", "牛仔裤",
+            "针织", "羽绒服", "西装", "衬衫", "穿搭", "试穿", "试衣",
+            "试衣间", "版型", "剪裁", "衣架", "货架", "陈列", "橱窗",
+            "皮鞋", "运动鞋", "靴子", "包包", "箱包",
+        ),
+        "related": ("体验试用触摸",),
+    },
+    "珠宝黄金配饰": {
+        "kind": "entity",
+        "terms": (
+            "黄金", "金饰", "手镯", "项链", "戒指", "耳环", "钻石",
+            "翡翠", "玉石", "珠宝", "首饰", "柜台", "克重", "称重",
+            "验货", "镶嵌",
+        ),
+        "related": ("咨询讲解成交",),
+    },
+    "眼镜数码维修": {
+        "kind": "entity",
+        "terms": (
+            "眼镜", "镜框", "镜片", "验光", "配镜", "近视", "太阳镜",
+            "手机", "换屏", "手机膜", "电池", "主板", "电脑", "维修台",
+            "数码", "设计方案",
+        ),
+        "related": ("咨询讲解成交",),
+    },
+    # ---- 健身瑜伽与运动场馆 ----
+    "健身运动器械": {
+        "kind": "action",
+        "terms": (
+            "健身", "撸铁", "哑铃", "杠铃", "跑步机", "器械", "力量区",
+            "有氧", "瑜伽", "普拉提", "拉伸", "私教", "拳击", "搏击",
+            "泳池", "游泳", "球馆", "羽毛球", "篮球", "训练", "体测",
+            "减脂", "塑形",
+        ),
+        "related": ("体验试用触摸",),
+    },
+    # ---- 宠物店与宠物洗护医疗 ----
+    "宠物洗护医疗": {
+        "kind": "entity",
+        "terms": (
+            "宠物", "猫咪", "小猫", "猫", "狗狗", "小狗", "狗", "萌宠",
+            "宠物店", "洗澡", "吹毛", "修毛", "美容台", "剪指甲",
+            "猫粮", "狗粮", "疫苗", "驱虫", "寄养", "猫砂",
+        ),
+        "related": ("体验试用触摸",),
+    },
+    # ---- 口腔牙科与中医理疗诊所 ----
+    "口腔中医诊所": {
+        "kind": "entity",
+        "terms": (
+            "牙科", "口腔", "看牙", "洗牙", "洁牙", "补牙", "正畸",
+            "矫正", "牙套", "种植牙", "拔牙", "牙椅", "诊室", "中医",
+            "把脉", "抓药", "中药", "药柜", "针灸", "正骨", "膏方",
+        ),
+        "related": ("美容护肤美甲养生",),
+    },
+    # ---- 教培美育与琴棋书画馆 ----
+    "教培美育课堂": {
+        "kind": "entity",
+        "terms": (
+            "教室", "课堂", "黑板", "讲台", "学员", "小朋友", "少儿",
+            "练字", "书法", "毛笔", "画室", "绘画", "素描", "水彩",
+            "钢琴", "吉他", "古筝", "舞蹈", "练功房", "辅导", "考级",
+        ),
+        "related": ("咨询讲解成交",),
+    },
+    # ---- 花店摄影与民宿文旅空间 ----
+    "花艺绿植": {
+        "kind": "entity",
+        "terms": (
+            "鲜花", "花束", "玫瑰", "康乃馨", "向日葵", "包花", "插花",
+            "花艺", "花店", "绿植", "盆栽", "多肉", "花材",
+        ),
+        "related": (),
+    },
+    "摄影写真婚纱": {
+        "kind": "action",
+        "terms": (
+            "摄影", "拍照", "相机", "闪光灯", "影棚", "化妆", "跟妆",
+            "婚纱", "礼服", "写真", "精修", "修图", "选片", "成片",
+        ),
+        "related": (),
+    },
+    "民宿酒店空间": {
+        "kind": "entity",
+        "terms": (
+            "民宿", "酒店", "客房", "房间", "床品", "窗景", "露台",
+            "庭院", "书店", "书架", "茶室",
+        ),
+        "related": ("家具沙发床",),
+    },
+    # ---- 跨行业通用商业动作 ----
+    "体验试用触摸": {
+        "kind": "action",
+        "terms": (
+            "试坐", "试用", "试吃", "试喝", "上手", "体验", "实测",
+            "测评", "演示", "擦拭", "拉扯", "按压", "触摸", "摸",
+        ),
+        "weak_terms": ("测试", "感受", "擦"),
+        "related": ("咨询讲解成交",),
+    },
+    "咨询讲解成交": {
+        "kind": "action",
+        "terms": (
+            "问法", "提问", "解答", "把话说清楚", "说清楚", "看方案",
+            "谈单", "签单", "下单", "收银", "打包", "交付", "质保",
+            "售后", "老板娘", "店主", "顾问",
+        ),
+        "weak_terms": ("讲解", "介绍", "沟通", "聊天", "聊聊", "踏实", "诚恳", "实在", "专程"),
+        "related": ("商务探访接待",),
+    },
     # ---- 数字 / 钱（开场自报身家的对位） ----
     "价格数字": {
         "kind": "intent",
@@ -239,10 +443,23 @@ _STOP_TOKENS = frozenset({
     "近景", "中景", "远景", "全景", "特写", "仰拍", "俯拍", "半身", "镜头", "画面", "人物", "出镜",
     "移动", "静止", "推拉", "摇镜", "跟随", "手持", "延时", "升格", "片段", "日常", "花絮",
 })
+_OPEN_VOCAB_STOP = _STOP_TOKENS | frozenset({
+    "我们", "你们", "他们", "自己", "大家", "这个", "那个", "这些", "那些", "这样", "那样",
+    "什么", "怎么", "为什么", "因为", "所以", "如果", "虽然", "但是", "不过", "其实", "然后",
+    "今天", "上午", "下午", "晚上", "现在", "时候", "地方", "东西", "事情", "问题", "方法",
+    "方式", "过程", "结果", "效果", "情况", "品质", "质量", "环境", "空间", "门店", "店铺",
+    "店面", "店里", "现场", "实景", "实拍", "视频", "照片", "图片", "可以", "没有", "不要",
+    "不是", "不会", "不能", "应该", "需要", "觉得", "喜欢", "希望", "一直", "专门", "专程",
+    "随时", "比较", "非常", "很多", "一些", "一点", "一下", "一句", "十句", "一句", "一年",
+    "朋友", "老板", "顾客", "客人", "客户", "人员", "大家", "男士", "女士", "男生", "女生",
+    "站立", "走动", "坐着", "拿着", "看着", "说着", "做着", "正在", "已经", "开始", "准备",
+    "实在", "踏实", "漂亮", "好看", "不错", "有用", "管用",
+})
 
 _PRICE_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:万|千|百|元|块|折|%|倍|平|平方米)")
 
 # jieba 可选：有就用（词更准），没有就零依赖兜底（字符 bigram），行为都可复现
+_JIEBA_POSSEG = None
 try:  # pragma: no cover - 环境相关
     import jieba as _jieba
 
@@ -250,6 +467,12 @@ try:  # pragma: no cover - 环境相关
         _jieba.setLogLevel(60)  # 关掉「Building prefix dict」噪声，别污染流水线日志
     except Exception:
         pass
+    try:
+        import jieba.posseg as _jpseg  # type: ignore
+
+        _JIEBA_POSSEG = _jpseg.POSTokenizer(_jieba.Tokenizer())
+    except Exception:
+        _JIEBA_POSSEG = None
 except Exception:  # pragma: no cover - 没有 jieba 也必须能跑
     _jieba = None
 
@@ -522,6 +745,69 @@ def _score_code_scene_clip(
     return lex_score, lex_tier, lex_hits[:6], why
 
 
+_CONCRETE_POS = frozenset({"n", "nr", "ns", "nt", "nz", "vn", "an", "eng", "v"})
+
+
+def _concrete_vocab_tokens(text: str) -> List[str]:
+    """抽取 2–4 字中文（或 2+ 字母）具象实词，严格剔除景别词、口水词与虚词。"""
+    s = normalize_text(text)
+    if not s:
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+
+    def _keep(tok: str) -> None:
+        t = str(tok or "").strip()
+        if not (2 <= len(t) <= 6) or t in _OPEN_VOCAB_STOP or t in seen:
+            return
+        if re.fullmatch(r"[\u4e00-\u9fff]+", t) or re.fullmatch(r"[A-Za-z]{2,}", t):
+            seen.add(t)
+            out.append(t)
+
+    if _JIEBA_POSSEG is not None:
+        try:
+            for w, f in _JIEBA_POSSEG.cut(s):
+                if any(str(f).startswith(p) for p in ("n", "vn", "an", "eng")) or str(f) == "v":
+                    _keep(w)
+        except Exception:
+            pass
+    if not out:
+        for t in _tokens(s):
+            _keep(t)
+    return out
+
+
+def _score_open_vocab(
+    sentence_text: str,
+    clip_text: str,
+    keywords: Optional[Sequence[str]] = None,
+) -> Optional[Tuple[float, str, List[str], str]]:
+    """开放域兜底：仅当概念库未命中且无实体冲突时，检验台词与画面描述的具象实词直击交集。"""
+    s_query = f"{sentence_text} {' '.join(str(k) for k in (keywords or []) if str(k).strip())}"
+    s_toks = _concrete_vocab_tokens(s_query)
+    c_toks = set(_concrete_vocab_tokens(clip_text))
+    if not s_toks or not c_toks:
+        return None
+    shared: List[str] = []
+    seen: set[str] = set()
+    for t in s_toks:
+        if t in c_toks and t not in seen:
+            seen.add(t)
+            shared.append(t)
+    if not shared:
+        return None
+    if len(shared) >= 3:
+        sc = 0.76
+    elif len(shared) == 2:
+        sc = 0.64
+    else:
+        sc = 0.36
+    tier = TIER_HIT if sc >= HIT_MIN else (TIER_WEAK if sc >= WEAK_MIN else TIER_NONE)
+    hits = [f"实词「{w}」" for w in shared[:4]]
+    why = "开放域实词命中：" + "、".join(f"「{w}」" for w in shared[:4])
+    return sc, tier, hits, why
+
+
 def score_clip(
     sentence_text: str,
     clip: Dict[str, Any],
@@ -566,14 +852,26 @@ def score_clip(
         tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
         hits = (concept_hits + [h for h in lex_hits if h not in concept_hits])[:6]
         why = f"{concept_why}；{lex_why}" if (concept_why and lex_tier != TIER_NONE) else lex_why
-    elif not c_det:
+    elif not clip_text.strip():
         score = 0.0
         tier = TIER_NONE
         why = "素材侧没有可用画面描述（scene_tags_zh/description/备注都是空的），不能声称对得上"
-    elif not s_det:
-        score = 0.0
-        tier = TIER_NONE
-        why = "台词里没有可匹配的画面概念（这句是纯语气/纯观点），没有公共概念"
+    elif not c_det or not s_det:
+        ov_hit = _score_open_vocab(sentence_text, clip_text, keywords=keywords)
+        if ov_hit is not None:
+            score, tier, hits, why = ov_hit
+            if _label_source(clip) == "agent":
+                score = min(1.0, round(score + AGENT_SCORE_BONUS, 3))
+                tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
+                why += "；画面标签来自抽帧判读"
+        elif not c_det:
+            score = 0.0
+            tier = TIER_NONE
+            why = "素材侧没有可用画面概念或重合实词，不能声称对得上"
+        else:
+            score = 0.0
+            tier = TIER_NONE
+            why = "台词里没有可匹配的画面概念（这句是纯语气/纯观点），没有公共概念"
     else:
         # 强命中：两边都用具体词说同一个概念（茶楼↔茶楼、虾饺↔饺子）→ 这就是「画面在说这件事」
         # 软命中：概念对上了但有一边只有泛称（台词「茶楼」↔ 标签「门店」）→ 只算同场景
@@ -621,16 +919,23 @@ def score_clip(
         overlap_part = OVERLAP_WEIGHT * ov if ov >= OVERLAP_MIN else 0.0
 
         score = min(1.0, strong_part + soft_part + weak_part + overlap_part)
-        if score > 0.0 and _label_source(clip) == "agent":
-            # 标签是抽帧判读出来的（不是文件名猜的），同命中更可信一点
-            score = min(1.0, score + AGENT_SCORE_BONUS)
-        score = round(score, 3)
-        tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
-
         if score <= 0.0:
-            tier = TIER_NONE
-            why = "素材描述与这句台词没有公共概念"
+            ov_hit = _score_open_vocab(sentence_text, clip_text, keywords=keywords)
+            if ov_hit is not None:
+                score, tier, hits, why = ov_hit
+                if _label_source(clip) == "agent":
+                    score = min(1.0, round(score + AGENT_SCORE_BONUS, 3))
+                    tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
+                    why += "；画面标签来自抽帧判读"
+            else:
+                tier = TIER_NONE
+                why = "素材描述与这句台词没有公共概念"
         else:
+            if _label_source(clip) == "agent":
+                # 标签是抽帧判读出来的（不是文件名猜的），同命中更可信一点
+                score = min(1.0, score + AGENT_SCORE_BONUS)
+            score = round(score, 3)
+            tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
             if strong:
                 why_parts.append("概念命中：" + "、".join(f"{c}「{s_w}」↔「{c_w}」" for c, s_w, c_w, _kf in strong[:3]))
             if soft:
@@ -695,42 +1000,64 @@ def rank_pool(
 # Agent 覆盖：流水线里已经有人逐句指定素材时，优先采信人/Agent 的判断
 # ---------------------------------------------------------------------------
 def load_agent_choices(pipeline_dir: Optional[Path]) -> Dict[str, Any]:
-    """读 `04b_broll_choice.json`：{"clips":[{"timeline_in_sec":10.83,"media_path":"..."}]}。"""
+    """读 `04b_broll_choice.json`：支持按 `timeline_in_sec` 或 `sentence_id` 指定，支持 `media_path` 或 `filename`。"""
     if not pipeline_dir:
-        return {"items": [], "by_time": {}}
+        return {"items": [], "by_time": {}, "by_sentence_id": {}}
     p = Path(pipeline_dir) / AGENT_CHOICE_FILE
     if not p.is_file():
-        return {"items": [], "by_time": {}}
+        return {"items": [], "by_time": {}, "by_sentence_id": {}}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        return {"items": [], "by_time": {}}
+        return {"items": [], "by_time": {}, "by_sentence_id": {}}
     items = [x for x in (data.get("clips") or []) if isinstance(x, dict)]
     by_time: Dict[float, Dict[str, Any]] = {}
+    by_sid: Dict[str, Dict[str, Any]] = {}
     for it in items:
-        try:
-            t = round(float(it.get("timeline_in_sec")), 3)
-        except Exception:
+        target_m = str(it.get("media_path") or it.get("filename") or "").strip()
+        if not target_m:
             continue
-        if str(it.get("media_path") or "").strip():
-            by_time[t] = it
-    return {"items": items, "by_time": by_time}
+        sid = str(it.get("sentence_id") or "").strip()
+        if sid:
+            by_sid[sid] = it
+        if it.get("timeline_in_sec") is not None:
+            try:
+                t = round(float(it.get("timeline_in_sec")), 3)
+                by_time[t] = it
+            except Exception:
+                pass
+    return {"items": items, "by_time": by_time, "by_sentence_id": by_sid}
 
 
-def agent_choice_for(choices: Optional[Dict[str, Any]], timeline_in_sec: float,
-                     tol: float = 0.12) -> Optional[Dict[str, Any]]:
-    """按时间线找 Agent 指定项（切点可能有几帧误差，给 tol 容差）。"""
-    by_time = (choices or {}).get("by_time") or {}
-    if not by_time:
+def agent_choice_for(
+    choices: Optional[Dict[str, Any]],
+    timeline_in_sec: Optional[float],
+    tol: float = 0.12,
+    sentence_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """按时间线（含容差）或句子 ID 查找 Agent 亲眼看图核定的素材指定。"""
+    if not choices:
         return None
-    best: Optional[Dict[str, Any]] = None
-    best_d = tol
-    for t, it in by_time.items():
-        d = abs(float(t) - float(timeline_in_sec))
-        if d <= best_d:
-            best_d = d
-            best = it
-    return best
+    by_time = choices.get("by_time") or {}
+    if timeline_in_sec is not None and by_time:
+        best: Optional[Dict[str, Any]] = None
+        best_d = tol
+        for t, it in by_time.items():
+            d = abs(float(t) - float(timeline_in_sec))
+            if d <= best_d:
+                best_d = d
+                best = it
+        if best is not None:
+            return best
+    if sentence_id:
+        by_sid = choices.get("by_sentence_id") or {}
+        if str(sentence_id) in by_sid:
+            return by_sid[str(sentence_id)]
+    return None
+
+
+def _strip_norm_prefix(name: str) -> str:
+    return re.sub(r"^norm_\d+_", "", str(name or "").strip())
 
 
 def _same_media(a: str, b: str) -> bool:
@@ -739,14 +1066,68 @@ def _same_media(a: str, b: str) -> bool:
     if a == b:
         return True
     try:
-        return Path(a).resolve() == Path(b).resolve()
+        if Path(a).resolve() == Path(b).resolve():
+            return True
     except Exception:
-        return Path(a).name == Path(b).name
+        pass
+    na, nb = Path(str(a)).name, Path(str(b)).name
+    if na == nb:
+        return True
+    sa, sb = _strip_norm_prefix(Path(str(a)).stem), _strip_norm_prefix(Path(str(b)).stem)
+    return bool(sa and sb and sa == sb)
 
 
 def same_media(a: str, b: str) -> bool:
-    """两条路径是不是同一份素材（Agent 覆盖文件里可能写源路径、也可能写归一化路径）。"""
+    """两条路径是不是同一份素材（兼容原文件路径、文件名、与 norm_XX_ 规整前缀）。"""
     return _same_media(a, b)
+
+
+def same_media_item(clip: Dict[str, Any], target: str) -> bool:
+    """判断候选取景字典是否与 `04b_broll_choice.json` 中指定的 `media_path` 或原文件名指代同一素材。"""
+    tgt = str(target or "").strip()
+    if not tgt or not isinstance(clip, dict):
+        return False
+    for key in ("normalized_mp4", "media_path", "source_path", "path", "filename"):
+        cand = str(clip.get(key) or "").strip()
+        if cand and _same_media(cand, tgt):
+            return True
+    return False
+
+
+def apply_agent_choice_semantics(
+    base_sem: Dict[str, Any],
+    clip: Dict[str, Any],
+    forced: Optional[Dict[str, Any]],
+    sentence_text: str,
+    keywords: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """亲眼看图定镜防伪核验与记分：满足无主体冲突+有真实画面描述+有效视觉理由时晋升 hit，保留 rule_score。"""
+    out = dict(base_sem or {})
+    if not forced:
+        return out
+    clip_desc = describe_clip(clip).strip()
+    why_txt = str(forced.get("why") or "").strip()
+    why_zh_chars = re.findall(r"[\u4e00-\u9fff]", why_txt)
+    conflict = _detect_entity_conflict(sentence_text, clip_desc, keywords=keywords)
+    base_score = float(out.get("score") or 0.0)
+    base_tier = str(out.get("tier") or out.get("verdict") or TIER_NONE)
+    out.setdefault("rule_score", round(base_score, 3))
+    out.setdefault("rule_tier", base_tier)
+    out["source"] = "agent"
+
+    if conflict is None and bool(clip_desc) and len(why_zh_chars) >= 4:
+        if base_tier != TIER_HIT:
+            eff_score = round(max(base_score, 0.72), 3)
+            out["score"] = eff_score
+            out["tier"] = TIER_HIT
+            out["verdict"] = TIER_HIT
+            tag_hit = f"人工核定：{why_txt[:28]}"
+            prev_hits = [str(h) for h in (out.get("hits") or []) if h]
+            merged_hits = [tag_hit, *[h for h in prev_hits if h != tag_hit]][:6]
+            out["hits"] = merged_hits
+            out["basis"] = list(merged_hits)
+            out["why"] = f"看图核定对位：{why_txt}"
+    return out
 
 
 def match_broll(
@@ -758,21 +1139,25 @@ def match_broll(
     exclude_ids: Optional[Iterable[str]] = None,
     agent_choices: Optional[Dict[str, Any]] = None,
     timeline_in_sec: Optional[float] = None,
+    sentence_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """给一句台词挑最贴的一条：Agent 覆盖优先，否则按语义分排序取第一条。"""
     if not pool:
         return None
     ranked = rank_pool(sentence_text, pool, used_counts=used_counts, need_sec=need_sec,
                        keywords=keywords, exclude_ids=exclude_ids)
-    rows = {str(r["clip"].get("id") or r["clip"].get("normalized_mp4")): r for r in ranked}
 
-    if timeline_in_sec is not None and agent_choices:
-        forced = agent_choice_for(agent_choices, timeline_in_sec)
+    if agent_choices and (timeline_in_sec is not None or sentence_id):
+        forced = agent_choice_for(agent_choices, timeline_in_sec, sentence_id=sentence_id)
         if forced:
-            mp = str(forced.get("media_path") or "")
+            mp = str(forced.get("media_path") or forced.get("filename") or "")
             for r in ranked:
-                if _same_media(str(r["clip"].get("normalized_mp4") or r["clip"].get("media_path") or ""), mp):
-                    return {**r, "source": "agent", "agent_why": str(forced.get("why") or "")}
+                if same_media_item(r["clip"], mp):
+                    sem_promoted = apply_agent_choice_semantics(
+                        r, r["clip"], forced, sentence_text, keywords=keywords,
+                    )
+                    return {**sem_promoted, "clip": r["clip"], "rank": r["rank"],
+                            "source": "agent", "agent_why": str(forced.get("why") or "")}
 
     if not ranked:
         return None

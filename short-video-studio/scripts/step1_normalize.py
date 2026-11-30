@@ -24,12 +24,14 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from platform_probe import fps_mode_args
 from common import (
+    AUDIO_EXTS,
     BT709_FFMPEG_ARGS,
     BT709_VF_SUFFIX,
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
     MEDIA_EXTS,
+    WORK_DIR_NAME,
     compute_centered_crop_frac,
     compute_crop_transform,
     detect_vfr_hdr,
@@ -38,6 +40,7 @@ from common import (
     ffmpeg_has_filter,
     ffprobe_media,
     find_bin,
+    is_voiceover_audio_file,
     link_or_copy,
     map_eye_anchor_to_crop,
     map_norm_bbox_to_crop,
@@ -179,6 +182,7 @@ def normalize_single_media(
     )
 
     # 跨项目共享缓存硬链接复用：相同原素材+相同裁切/色彩方案零重复转码、零额外占盘
+    fp_sig: Optional[str] = None
     cache_mp4: Optional[Path] = None
     cache_wav: Optional[Path] = None
     reused_from_cache = False
@@ -315,7 +319,7 @@ def normalize_single_media(
     if shot_meta:
         for k in (
             "best_in_sec", "sharpness_score", "stability_score",
-            "motion_speed_px", "accel_jitter_px", "camera_motion", "shot_size", "action_apex_sec",
+            "motion_speed_px", "accel_jitter_px", "motion_profile", "camera_motion", "shot_size", "action_apex_sec",
             "audio_grade", "video_grade", "taboo_tags", "usable", "excluded_windows", "visual_indexed",
             "semantic_tags", "manual_tags", "scene_group", "description",
         ):
@@ -353,6 +357,45 @@ def normalize_single_media(
 
         item["saliency_bbox"] = map_norm_bbox_to_crop(shot_meta.get("saliency_bbox"), crop_tx)
 
+    # 非代码 B-roll 自动计算并持久化运动曲线、稳度与黄金起剪入点，供 Step 4 避开起拍抖动与甩镜
+    if item.get("role") == "b_roll" and not item.get("source_is_code_scene") and not item.get("motion_profile") and out_mp4.is_file():
+        mp_data: Optional[Dict[str, Any]] = None
+        motion_cache = (shared_norm_cache / f"{fp_sig}.motion.json") if (shared_norm_cache is not None and fp_sig) else None
+        if motion_cache is not None and motion_cache.is_file():
+            try:
+                cached_mp = read_json(motion_cache)
+                if isinstance(cached_mp, dict) and cached_mp.get("acc"):
+                    mp_data = cached_mp
+            except Exception:
+                mp_data = None
+        if mp_data is None:
+            try:
+                from inventory_media import compute_motion_profile
+
+                mp_data = compute_motion_profile(str(out_mp4))
+                if motion_cache is not None and isinstance(mp_data, dict) and mp_data.get("acc"):
+                    try:
+                        motion_cache.parent.mkdir(parents=True, exist_ok=True)
+                        write_json(motion_cache, mp_data)
+                    except Exception:
+                        pass
+            except Exception:
+                mp_data = None
+        if isinstance(mp_data, dict) and mp_data.get("acc"):
+            item["motion_profile"] = mp_data
+            mean_acc = float(mp_data.get("mean_acc") or 0.0)
+            stab_v = round(max(0.0, min(1.0, 1.0 - (max(0.0, mean_acc - 0.6) / 10.0))), 3)
+            best_in_v = round(float(mp_data.get("best_window_3s_sec") or 0.0), 3)
+            accel_v = round(mean_acc, 3)
+            if not (shot_meta and shot_meta.get("visual_indexed")):
+                item["stability_score"] = stab_v
+                item["accel_jitter_px"] = accel_v
+                item["best_in_sec"] = best_in_v
+            else:
+                item.setdefault("stability_score", stab_v)
+                item.setdefault("accel_jitter_px", accel_v)
+                item.setdefault("best_in_sec", best_in_v)
+
     # 盘点走大模型判定时本地不出人脸框，于是 a_roll 镜全都没有脸锚点 →
     # 小窗人脸取景、花字/贴纸避脸、竖屏重构重心全部没依据（实测 89 条素材里 31 条空，占满 12 个 A-roll 镜）。
     # 这里对「没有脸锚点」的素材补一次 Apple Vision 三点采样，写回归一化后的坐标。
@@ -381,10 +424,99 @@ def normalize_single_media(
     return item
 
 
+def normalize_audio_only(
+    src: Path,
+    out_dir: Path,
+    idx: int,
+    shared_norm_cache: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """将独立纯音频主配音规整为 48kHz stereo PCM WAV，并自动拯救单边故障麦克风。"""
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("未找到 ffmpeg。")
+
+    meta = ffprobe_media(src)
+    streams = meta.get("streams", [])
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not a_stream:
+        raise ValueError(f"独立音频文件不含有效音轨: {src}")
+
+    stem = f"norm_{idx:02d}_{src.stem}"
+    out_wav = out_dir / f"{stem}.wav"
+
+    cache_wav: Optional[Path] = None
+    reused_from_cache = False
+    if shared_norm_cache is not None:
+        fp_sig = fast_media_fingerprint(src, salt="audio_v1|48k_stereo")
+        cache_wav = shared_norm_cache / f"{fp_sig}.wav"
+        if cache_wav.is_file():
+            _hardlink_or_symlink(cache_wav, out_wav)
+            reused_from_cache = True
+
+    stereo_diag = "ok"
+    if not reused_from_cache:
+        run_cmd([
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src),
+            "-vn", "-af", "aresample=async=1:first_pts=0",
+            "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
+            str(out_wav),
+        ], check=True)
+        if out_wav.is_file():
+            try:
+                arr_w, _ = read_wav_as_48k_stereo(out_wav, target_sr=48000)
+                arr_fixed, stereo_diag = rescue_stereo_channels(arr_w, imbalance_db=8.0)
+                if stereo_diag != "ok":
+                    write_wav_48k_stereo(out_wav, arr_fixed, sr=48000)
+            except Exception:
+                pass
+        if cache_wav is not None and out_wav.is_file():
+            try:
+                cache_wav.parent.mkdir(parents=True, exist_ok=True)
+                _hardlink_or_symlink(out_wav, cache_wav)
+            except Exception:
+                pass
+
+    wav_meta = ffprobe_media(out_wav)
+    norm_dur = float(wav_meta.get("format", {}).get("duration") or 0.0)
+    return {
+        "id": f"media_{idx:02d}",
+        "source_path": str(src.resolve()),
+        "media_type": "audio_only",
+        "normalized_mp4": None,
+        "normalized_wav": str(out_wav.resolve()),
+        "role": "a_roll",
+        "source_is_code_scene": False,
+        "original_size": "0x0",
+        "coded_size": "0x0",
+        "rotation_deg": 0,
+        "crop_transform": None,
+        "was_vfr": False,
+        "was_hdr": False,
+        "hdr_tonemapped": False,
+        "source_log_profile": None,
+        "stereo_diag": stereo_diag,
+        "source_color_transfer": "none",
+        "source_color_primaries": "none",
+        "original_r_fps": 0.0,
+        "normalized_fps": DEFAULT_FPS,
+        "duration_sec": round(norm_dur, 4),
+        "has_audio": True,
+        "audio_grade": "usable",
+        "video_grade": "audio_only",
+        "usable": True,
+        "faces": [],
+        "eye_anchor": None,
+        "saliency_bbox": None,
+        "reused_from_shared_cache": reused_from_cache,
+    }
+
+
 def run_step1(
     input_paths: List[Path],
     pipeline_dir: Path,
     shared_cache_dir: Optional[Path] = None,
+    voiceover_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     norm_dir = pipeline_dir / "01_normalized"
     norm_dir.mkdir(parents=True, exist_ok=True)
@@ -406,9 +538,28 @@ def run_step1(
             if s.get("filename"):
                 shot_by_name[str(s["filename"])] = s
 
+    vis_explicit_aroll: set[str] = set()
+    vis_p = pipeline_dir / "00_visual_index.json"
+    if vis_p.exists():
+        try:
+            vis_raw = read_json(vis_p)
+            vis_list = vis_raw.get("clips") or vis_raw.get("shots") or [] if isinstance(vis_raw, dict) else (vis_raw if isinstance(vis_raw, list) else [])
+            for vc in vis_list:
+                if isinstance(vc, dict) and vc.get("role") == "a_roll_candidate" and vc.get("filename"):
+                    vis_explicit_aroll.add(str(vc["filename"]))
+        except Exception:
+            pass
+
     scene_meta_by_name: Dict[str, Dict[str, Any]] = {}
     media_entries: List[Tuple[Path, Optional[Path]]] = []
+    audio_entries: List[Path] = []
     seen_media: set[str] = set()
+    seen_audio: set[str] = set()
+    if voiceover_path is not None and voiceover_path.is_file() and voiceover_path.suffix.lower() in AUDIO_EXTS:
+        key_v = str(voiceover_path.resolve())
+        seen_audio.add(key_v)
+        audio_entries.append(voiceover_path)
+
     for p in input_paths:
         if p.is_dir():
             sm_file = p / "scene_meta.json"
@@ -421,29 +572,44 @@ def run_step1(
                                 scene_meta_by_name[str(fn)] = m_obj
                 except Exception:
                     pass
-            # 递归扫描多级子目录（如 口播/ + 素材/），忽略隐藏目录并去重
+            # 递归扫描多级子目录（如 口播/ + 素材/ + 独立配音音频），忽略隐藏目录与工作目录并去重
             for child in sorted(p.rglob("*")):
                 if not child.is_file():
                     continue
                 rel_parts = child.relative_to(p).parts
-                if any(part.startswith(".") or part == "__pycache__" for part in rel_parts):
+                if any(part.startswith(".") or part in ("__pycache__", WORK_DIR_NAME) for part in rel_parts):
                     continue
-                if child.suffix.lower() in MEDIA_EXTS and "benchmark" not in child.name.lower():
+                if "benchmark" in child.name.lower():
+                    continue
+                if child.suffix.lower() in MEDIA_EXTS:
                     key = str(child.resolve())
                     if key not in seen_media:
                         seen_media.add(key)
                         media_entries.append((child, p))
-        elif p.is_file() and p.suffix.lower() in MEDIA_EXTS and "benchmark" not in p.name.lower():
-            key = str(p.resolve())
-            if key not in seen_media:
-                seen_media.add(key)
-                media_entries.append((p, p.parent))
+                elif is_voiceover_audio_file(child):
+                    key = str(child.resolve())
+                    if key not in seen_audio:
+                        seen_audio.add(key)
+                        audio_entries.append(child)
+        elif p.is_file() and "benchmark" not in p.name.lower():
+            if p.suffix.lower() in MEDIA_EXTS:
+                key = str(p.resolve())
+                if key not in seen_media:
+                    seen_media.add(key)
+                    media_entries.append((p, p.parent))
+            elif p.suffix.lower() in AUDIO_EXTS:
+                key = str(p.resolve())
+                if key not in seen_audio:
+                    seen_audio.add(key)
+                    audio_entries.append(p)
 
-    if not media_entries:
-        raise FileNotFoundError("未找到任何可用的原始视频素材文件。")
+    if not media_entries and not audio_entries:
+        raise FileNotFoundError("未找到任何可用的原始视频或配音音频素材文件。")
 
-    eta = estimate_task_eta("normalize", clip_count=len(media_entries))
-    print(f"[step1] 准备规整 {len(media_entries)} 条视频素材（优先硬链接复用账号缓存），预计耗时 {eta['label_cn']} ...")
+    has_voiceover = bool(audio_entries)
+    eta = estimate_task_eta("normalize", clip_count=len(media_entries) + len(audio_entries))
+    vo_desc = f" + {len(audio_entries)} 条独立纯音频配音" if audio_entries else ""
+    print(f"[step1] 准备规整 {len(media_entries)} 条视频素材{vo_desc}（优先硬链接复用账号缓存），预计耗时 {eta['label_cn']} ...")
 
     def _merge_shot_meta(f: Path) -> Optional[Dict[str, Any]]:
         base = dict(shot_by_path.get(str(f.resolve())) or shot_by_name.get(f.name) or {})
@@ -452,49 +618,72 @@ def run_step1(
             base.update(extra)
         return base or None
 
+    def _video_role_hint(f: Path, root_p: Optional[Path]) -> str:
+        if not has_voiceover:
+            return "auto"
+        name_low = f.name.lower()
+        folder_hint = _detect_folder_role_hint(f, root_p)
+        explicit_aroll = bool(
+            folder_hint == "a_roll"
+            or any(k in name_low for k in ("aroll", "a_roll", "talk", "main", "口播"))
+            or f.name in vis_explicit_aroll
+        )
+        return "auto" if explicit_aroll else "b_roll"
+
     tasks = [
-        (f, idx, _merge_shot_meta(f), root_p)
+        (f, idx, _merge_shot_meta(f), root_p, _video_role_hint(f, root_p))
         for idx, (f, root_p) in enumerate(media_entries, start=1)
     ]
+    items: List[Dict[str, Any]] = []
     if len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
             items = list(pool.map(
                 lambda args: normalize_single_media(
-                    args[0], norm_dir, args[1], shot_meta=args[2],
+                    args[0], norm_dir, args[1], role_hint=args[4], shot_meta=args[2],
                     shared_norm_cache=shared_norm_cache, input_root=args[3],
                 ),
                 tasks,
             ))
-    else:
+    elif len(tasks) == 1:
         items = [normalize_single_media(
-            tasks[0][0], norm_dir, tasks[0][1], shot_meta=tasks[0][2],
+            tasks[0][0], norm_dir, tasks[0][1], role_hint=tasks[0][4], shot_meta=tasks[0][2],
             shared_norm_cache=shared_norm_cache, input_root=tasks[0][3],
         )]
 
+    for a_offset, af in enumerate(audio_entries, start=len(media_entries) + 1):
+        items.append(normalize_audio_only(af, norm_dir, a_offset, shared_norm_cache=shared_norm_cache))
+
     hdr_cnt = sum(1 for it in items if it.get("hdr_tonemapped"))
     reused_cnt = sum(1 for it in items if it.get("reused_from_shared_cache"))
+    audio_only_cnt = sum(1 for it in items if it.get("media_type") == "audio_only")
     manifest = {
         "step": "01_normalize",
         "fps": DEFAULT_FPS,
         "resolution": f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}",
         "sample_rate": 48000,
         "media_count": len(items),
+        "audio_only_count": audio_only_cnt,
         "hdr_tonemapped_count": hdr_cnt,
         "reused_from_shared_cache_count": reused_cnt,
         "items": items,
     }
     write_json(pipeline_dir / "01_manifest.json", manifest)
-    print(f"[step1] 素材规整完成：{len(items)} 条素材已统一为 {DEFAULT_FPS}fps CFR（共享缓存免转码复用 {reused_cnt} 条，HDR 还原 {hdr_cnt} 条）-> 01_manifest.json")
+    print(f"[step1] 素材规整完成：{len(items)} 条素材（含独立配音 {audio_only_cnt} 条）已统一为 {DEFAULT_FPS}fps/48kHz（共享缓存免转码复用 {reused_cnt} 条，HDR 还原 {hdr_cnt} 条）-> 01_manifest.json")
     return manifest
 
 
 def main() -> None:
     maybe_reexec_in_venv()
     parser = argparse.ArgumentParser(description="Step 1: 素材规整 (旋转解算 + 智能重构图 + 仿射映射 + HDR + CFR)")
-    parser.add_argument("--input", required=True, nargs="+", help="原始素材目录或视频文件路径列表")
+    parser.add_argument("--input", required=True, nargs="+", help="原始素材目录或视频/配音文件路径列表")
     parser.add_argument("--pipeline-dir", required=True, help="pipeline 输出目录")
+    parser.add_argument("--voiceover", help="可选：独立纯音频主配音文件路径")
     args = parser.parse_args()
-    run_step1([Path(x) for x in args.input], Path(args.pipeline_dir))
+    run_step1(
+        [Path(x) for x in args.input],
+        Path(args.pipeline_dir),
+        voiceover_path=Path(args.voiceover) if args.voiceover else None,
+    )
 
 
 if __name__ == "__main__":

@@ -3105,6 +3105,20 @@ class EndingPlanTests(unittest.TestCase):
         self.assertIn("人格化表达", fm["covered"])
         self.assertEqual(fm["missing"], ["转化指令"])
 
+    def test_default_persona_card_splits_cleanly_without_ellipsis(self):
+        import ending_plan as EP
+
+        plan = EP.analyze_ending(
+            [{"text": "开了八年烧烤店"}, {"text": "说实在的"}],
+            profile=None,
+        )
+        persona = next(c["text"] for c in plan["candidates"] if c["type"] == "人设")
+        main_line, sub_line = EP.split_card_text(persona)
+        self.assertTrue(main_line)
+        self.assertTrue(sub_line)
+        self.assertNotIn("…", main_line)
+        self.assertNotIn("…", sub_line)
+
 
 class EndingGateTests(unittest.TestCase):
     """片尾没挂上收尾就没过门禁。"""
@@ -3121,6 +3135,87 @@ class EndingGateTests(unittest.TestCase):
         labels = Path(qa_inspector.__file__).read_text(encoding="utf-8")
         self.assertIn("ending_complete", labels)
         self.assertIn("片尾收住了，观众知道下一步做什么", labels)
+
+    def test_multimodal_audit_checklist_and_sync_whitelist(self):
+        import common
+        import workflow_guard as WG
+
+        self.assertIn("10_audit_preview.mp4", WG.DELIVERABLE_SYNC_FILES)
+        self.assertIn("10_multimodal_audit.md", WG.DELIVERABLE_SYNC_FILES)
+        md_path = WG.write_multimodal_audit_checklist(self.pipe, None)
+        self.assertTrue(md_path.is_file())
+        content = md_path.read_text(encoding="utf-8")
+        for keyword in ("同场一致性", "真假口型检查", "文图与情绪匹配", "画面干净度", "节奏匹配主题"):
+            self.assertIn(keyword, content)
+        self.assertIsNone(common.DELIVERABLE_META_RE.search(content), content)
+
+    def test_flower_phrase_never_truncates_intact_word_like_shuo_shizai(self):
+        import step6_packaging as S6
+
+        self.assertEqual(S6._strip_flower_bad_tail("说实在"), "说实在")
+        self.assertEqual(S6._strip_flower_bad_tail("保洁的"), "保洁")
+        extracted = S6._extract_clean_flower_phrase({"text": "说实在的"})
+        self.assertNotEqual(extracted, "说实")
+        self.assertEqual(S6._flower_label_for_style(extracted, 11), "")
+
+    def test_native_live_director_broll_boundary_injection(self):
+        from common import write_json
+        from step4_build_edl import run_step4
+
+        tmp_dir = Path(self.temp.name)
+        ar = tmp_dir / "norm_01_aroll.mp4"
+        br = tmp_dir / "norm_02_ceiling.mp4"
+        for p in (ar, br):
+            p.write_bytes(b"fake-media")
+        pdir = tmp_dir / "dir_broll_style08"
+        pdir.mkdir()
+        write_json(pdir / "01_manifest.json", {
+            "items": [
+                {"id": "a1", "filename": ar.name, "role": "a_roll", "video_grade": "usable",
+                 "normalized_mp4": str(ar), "duration_sec": 30.0},
+                {"id": "b1", "filename": br.name, "role": "b_roll", "video_grade": "usable",
+                 "normalized_mp4": str(br), "duration_sec": 12.0, "best_in_sec": 0.0,
+                 "semantic_tags": ["房门", "天花", "起皮"], "description": "房门上方天花起皮剥落"},
+            ]
+        })
+        write_json(pdir / "03_audio_events.json", {
+            "locked_duration_sec": 18.0,
+            "locked_duration_frames": 540,
+            "sentences": [
+                {"id": "sent_001", "text": "收了两三万块钱还是容易亏钱", "keywords": ["亏钱"],
+                 "start_sec": 0.0, "end_sec": 6.0, "start_frame": 0, "end_frame": 180,
+                 "source_media": str(ar), "source_in_sec": 0.0, "source_out_sec": 6.0},
+                {"id": "sent_002", "text": "还有一个房间的门推不动了天花也起皮", "keywords": ["房门", "天花"],
+                 "start_sec": 6.2, "end_sec": 11.8, "start_frame": 186, "end_frame": 354,
+                 "source_media": str(ar), "source_in_sec": 6.2, "source_out_sec": 11.8},
+                {"id": "sent_003", "text": "进场之后这些问题全都要你买单收尾", "keywords": ["买单"],
+                 "start_sec": 12.0, "end_sec": 18.0, "start_frame": 360, "end_frame": 540,
+                 "source_media": str(ar), "source_in_sec": 12.0, "source_out_sec": 18.0},
+            ],
+            "events": [
+                {"id": "e1", "type": "sentence_start", "time_sec": 0.0, "frame": 0, "sentence_id": "sent_001"},
+                {"id": "e2", "type": "sentence_start", "time_sec": 6.2, "frame": 186, "sentence_id": "sent_002"},
+                {"id": "e3", "type": "sentence_start", "time_sec": 12.0, "frame": 360, "sentence_id": "sent_003"},
+            ],
+        })
+        write_json(pdir / "03b_director_plan.json", {
+            "style_id": "style_08",
+            "style_scene_beats": [],
+            "acts": [
+                {"act_id": "act_01", "sentence_ids": ["sent_001"], "start_sec": 0.0, "end_sec": 6.0, "broll_policy": "lock_aroll"},
+                {"act_id": "act_02", "sentence_ids": ["sent_002"], "start_sec": 6.2, "end_sec": 11.8,
+                 "broll_policy": "allow_verified_broll", "broll_keywords": ["房门", "天花"],
+                 "broll_clips": [br.name]},
+                {"act_id": "act_03", "sentence_ids": ["sent_003"], "start_sec": 12.0, "end_sec": 18.0, "broll_policy": "lock_aroll"},
+            ],
+        })
+        edl = run_step4(pdir, track="creator", style_id="style_08")
+        self.assertGreater(float(edl.get("broll_ratio_actual") or 0.0), 0.10, edl)
+        b_clips = [c for c in edl["clips"] if c.get("track_role") == "b_roll"]
+        self.assertTrue(b_clips, edl["clips"])
+        for bc in b_clips:
+            self.assertGreaterEqual(float(bc["timeline_in_sec"]), 6.0, bc)
+            self.assertLessEqual(float(bc["timeline_out_sec"]), 12.1, bc)
 
 
 class CrossPlatformTests(unittest.TestCase):
@@ -4890,6 +4985,73 @@ class SenseVoiceAndVisionStepTests(unittest.TestCase):
             g = G.load_glossary([Path(td)])
         self.assertNotIn("六百坪", g["terms"])
         self.assertEqual(g["replacements"].get("六百坪"), "六百平")
+
+    def test_glossary_syncs_char_level_words_across_tokens(self):
+        import asr_glossary as G
+        g = {
+            "terms": [],
+            "replacements": {
+                "六百坪": "六百平",
+                "底先要做也没做好": "底先要做，底没做好",
+                "就完事了吧": "完事了吧",
+            },
+            "background": "",
+        }
+        # SenseVoice 逐字单字词元：等长映射与含标点等字数映射必须原地同步且首尾时间零偏移
+        segs = [
+            {
+                "id": "seg_01",
+                "text": "这间六百坪",
+                "words": [
+                    {"word": ch, "start_sec": round(i * 0.2, 3), "end_sec": round((i + 1) * 0.2, 3), "energy": 0.8}
+                    for i, ch in enumerate("这间六百坪")
+                ],
+            },
+            {
+                "id": "seg_02",
+                "text": "底先要做也没做好就完事了吧",
+                "words": [
+                    {"word": ch, "start_sec": round(1.0 + i * 0.1, 3), "end_sec": round(1.1 + i * 0.1, 3)}
+                    for i, ch in enumerate("底先要做也没做好就完事了吧")
+                ],
+            },
+        ]
+        log = G.apply_to_transcript(segs, g)
+        self.assertEqual(len(log), 2)
+        self.assertEqual("".join(w["word"] for w in segs[0]["words"]), "这间六百平")
+        self.assertEqual(segs[0]["words"][-1]["start_sec"], 0.8)
+        self.assertEqual(segs[0]["words"][-1]["end_sec"], 1.0)
+        self.assertEqual(segs[0]["words"][-1]["energy"], 0.8)
+        self.assertEqual(segs[1]["text"], "底先要做，底没做好完事了吧")
+        self.assertEqual("".join(w["word"] for w in segs[1]["words"]), "底先要做底没做好完事了吧")
+        # 缩字替换保持原区间精确起止时间
+        self.assertEqual(segs[1]["words"][8]["start_sec"], 1.8)
+        self.assertEqual(segs[1]["words"][-1]["end_sec"], 2.3)
+
+    def test_split_sentence_preserves_in_text_filler_timestamp(self):
+        import step5_subtitles as S5
+        sent = {
+            "id": "sent_001",
+            "text": "还有一个房间的门啊，推不动了",
+            "start_sec": 16.94,
+            "end_sec": 20.02,
+            "keywords": [],
+            "words": [
+                {"word": "还", "start_sec": 16.94, "end_sec": 17.06},
+                {"word": "有", "start_sec": 17.06, "end_sec": 17.24},
+                {"word": "房", "start_sec": 17.84, "end_sec": 18.02},
+                {"word": "门", "start_sec": 18.38, "end_sec": 18.86},
+                {"word": "啊", "start_sec": 18.86, "end_sec": 19.16},
+                {"word": "推", "start_sec": 19.34, "end_sec": 19.52},
+                {"word": "不", "start_sec": 19.52, "end_sec": 19.64},
+                {"word": "动", "start_sec": 19.64, "end_sec": 19.82},
+                {"word": "了", "start_sec": 19.82, "end_sec": 20.00},
+            ],
+        }
+        chunks = S5.split_sentence_into_chunks(sent, strip_punct=True)
+        ah_tokens = [w for c in chunks for w in (c.get("words") or []) if w.get("word") == "啊"]
+        self.assertEqual(len(ah_tokens), 1)
+        self.assertAlmostEqual(float(ah_tokens[0]["end_sec"]), 19.16, places=2)
 
     def test_confirm_plan_vision_line_reflects_reality(self):
         import workflow_guard as W
