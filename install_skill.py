@@ -18,6 +18,21 @@ SOURCE = Path(__file__).resolve().parent / NAME
 if str(SOURCE / "scripts") not in sys.path:
     sys.path.insert(0, str(SOURCE / "scripts"))
 
+REQUIRED_DISTRIBUTABLE_ASSETS: tuple[str, ...] = (
+    "SKILL.md",
+    "assets/style_spectrum/style_spectrum_library.json",
+    "assets/style_spectrum/style_trigger_rules_visual.json",
+    "assets/style_spectrum/style_trigger_rules_sfx_flower.json",
+    "assets/style_spectrum/style_element_causality.json",
+    "assets/subtitle_templates/templates.json",
+    "references/element-causality.md",
+)
+
+
+def missing_distributable_assets(source: Path = SOURCE) -> list[str]:
+    """校验待分发 Skill 目录是否齐全（避免安装后静默缺失视觉规则/因果表等核心资产）。"""
+    return [rel for rel in REQUIRED_DISTRIBUTABLE_ASSETS if not (source / rel).is_file()]
+
 
 def recognized_skill(path: Path) -> bool:
     skill_file = path / "SKILL.md"
@@ -28,7 +43,7 @@ def recognized_skill(path: Path) -> bool:
 
 def deploy(source: Path, skills_dir: Path, copy: bool = False) -> Path | None:
     target = skills_dir / NAME
-    if target.is_symlink() and target.resolve() == source.resolve():
+    if not copy and target.is_symlink() and target.resolve() == source.resolve():
         return None
     previous = target.exists() or target.is_symlink()
     broken_symlink = target.is_symlink() and not target.exists()
@@ -110,11 +125,15 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true", help="纯离线模式：跳过联网模型拉取，不阻塞无网安装")
     parser.add_argument("--workspace-root", default="", help="可选：持久化设置视频工作区根目录（Windows 强烈建议放非 C 盘）")
     parser.add_argument("--non-interactive", action="store_true", help="非交互模式（不等待终端输入）")
+    parser.add_argument("--copy", action="store_true", help="以独立目录拷贝方式安装（Windows 默认启用，其他平台默认符号链接）")
     args = parser.parse_args()
     if sys.version_info < (3, 10):
         parser.error("需要 Python 3.10+")
     if not recognized_skill(SOURCE):
         parser.error(f"未找到正确的 Skill：{SOURCE}")
+    missing_assets = missing_distributable_assets(SOURCE)
+    if missing_assets:
+        parser.error(f"待分发 Skill 缺少核心子资产：{', '.join(missing_assets)}")
 
     doctor = [sys.executable, str(SOURCE / "scripts" / "check_and_setup.py")]
     if args.check_only:
@@ -155,7 +174,7 @@ def main() -> None:
     subprocess.run([*doctor, "--check-only"], check=True)
 
     for directory in destinations:
-        backup = deploy(SOURCE, directory, copy=sys.platform == "win32")
+        backup = deploy(SOURCE, directory, copy=bool(args.copy or sys.platform == "win32"))
         print(f"已安装 {directory / NAME}")
         if backup:
             print(f"可回滚版本 {backup}")

@@ -44,11 +44,20 @@ if __name__ == "__main__" or str(sys.argv[0]).endswith(".py"):
 
 from subset_fonts import collect_project_chars, subset_font_file
 from synth_motion_sfx import mix_sfx_cues
+from text_utils import (
+    NUM_UNIT_TOKEN_RE as _NUM_UNIT_TOKEN_RE,
+    TRAILING_PUNCT_RE as _TRAILING_PUNCT_RE,
+    ZHEN_PROTECT_PREV as _ZHEN_PROTECT_PREV,
+    semantic_trim as _tu_semantic_trim,
+    split_balanced_lines as _tu_split_balanced_lines,
+    strip_dangling_tail as _tu_strip_dangling_tail,
+    strip_trailing_punct as _tu_strip_trailing_punct,
+    tokenize_zh as _tu_tokenize_zh,
+)
 
 import numpy as np
 
 CANVAS_RUNTIME_DIR = ASSETS_DIR / "canvas_runtime"
-_TRAILING_PUNCT_RE = re.compile(r"[。，、；：！？…—～.,;:!?]+$")
 _DANGLING_TAIL_CHARS = set("的得地了着过和与及并在是有把被给就只都而且但比让从对向将更很最太挺超")
 _DANGLING_TAIL_WORDS = (
     "真的", "非常", "十分", "比较", "更加", "特别", "相当", "极其",
@@ -56,152 +65,57 @@ _DANGLING_TAIL_WORDS = (
     "由于", "因为", "所以", "而且", "但是", "如果", "只要",
     "虽然", "为什么",
 )
-_ZHEN_PROTECT_PREV = set("保逼传纯天失认写果当较求仿修返本童清归率")
-_NUM_UNIT_TOKEN_RE = re.compile(
-    r"(\d+(?:\.\d+)?(?:[%％]|分钟|小时|块钱|[个步倍次招条点天年元块折层家套项款批组版万亿]?))"
-)
 _SELF_REVIEW_SECTION_RE = re.compile(
     r"(?ms)^##\s*(?:自评|自我评分|打分|修改记录|审片记录|复盘打分)[^\n]*\n.*?(?=^##\s|\Z)"
 )
 
-try:  # pragma: no cover - 可选分词器，无 jieba 时走标点/词块兜底
-    import jieba as _ka_jieba
-    try:
-        _ka_jieba.setLogLevel(60)
-    except Exception:
-        pass
-except Exception:
-    _ka_jieba = None
-
 
 def _strip_dangling_tail(text: str, min_len: int = 2) -> str:
-    """剥离行尾残余虚字、介词与程度副词（如'真的'/'非常'/'十分'/'比'/'让'）。"""
-    out = str(text or "")
-    while len(out) > min_len:
-        matched_w = next(
-            (w for w in _DANGLING_TAIL_WORDS if out.endswith(w) and len(out) - len(w) >= min_len),
-            None,
-        )
-        if matched_w:
-            out = out[: -len(matched_w)]
-            continue
-        if out[-1] in _DANGLING_TAIL_CHARS:
-            out = out[:-1]
-            continue
-        if out[-1] == "真" and len(out) >= 2 and out[-2] not in _ZHEN_PROTECT_PREV:
-            toks = _tokenize_zh_with_num_units(out)
-            if not toks or toks[-1] == "真":
-                out = out[:-1]
-                continue
-        break
-    return out
+    """剥离行尾残余虚字、介词与程度副词（委托公共 text_utils 模块）。"""
+    return _tu_strip_dangling_tail(
+        text,
+        min_len=min_len,
+        tail_chars=_DANGLING_TAIL_CHARS,
+        tail_words=_DANGLING_TAIL_WORDS,
+        check_dangling_numeral=False,
+        check_zhen=True,
+    )
 
 
 def _tokenize_zh_with_num_units(text: str) -> List[str]:
-    """中文分词并整体保护'3步/3倍/78%'等数字+量词组合不被拆散。"""
-    toks: List[str] = []
-    for part in _NUM_UNIT_TOKEN_RE.split(str(text or "")):
-        if not part:
-            continue
-        if _NUM_UNIT_TOKEN_RE.fullmatch(part):
-            toks.append(part)
-            continue
-        if _ka_jieba is not None:
-            toks.extend(t for t in _ka_jieba.lcut(part, HMM=True) if t.strip())
-        else:
-            toks.extend(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,2}", part))
-    return toks
+    """中文分词并整体保护'3步/3倍/78%'等数字+量词组合不被拆散（委托 text_utils）。"""
+    return _tu_tokenize_zh(text, protect_num_units=True, hmm=True)
 
 
 def _semantic_trim(text: str, max_chars: int = 12, fallback: str = "") -> str:
-    """按语义边界裁剪中文短句，避免 [:10]/[-8:] 硬切出残词与结尾虚字/副词/介词。"""
-    raw = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]+", "", str(text or "")).strip()
-    raw = re.sub(r"^[。，、；：！？…—～·｜.,;:!?~\-|\s]+|[。，、；：！？…—～·｜.,;:!?~\-|\s]+$", "", raw)
-    if not raw or not re.sub(r"[。，、；：！？…—～·｜.,;:!?~\-|\s]+", "", raw):
-        return fallback
-    lim = max(2, int(max_chars))
-    if len(raw) <= lim:
-        return raw
-
-    clauses = [
-        c.strip()
-        for c in re.split(r"[，,、；;：:！？!?\n]+", raw)
-        if c.strip()
-    ]
-    if clauses:
-        acc = ""
-        for cl in clauses:
-            cand = f"{acc}，{cl}" if acc else cl
-            if len(cand) <= lim:
-                acc = cand
-            elif not acc:
-                acc = cl
-                break
-            else:
-                break
-        if 2 <= len(acc) <= lim:
-            return _strip_dangling_tail(acc, min_len=2)
-        target = acc if acc else raw
-    else:
-        target = raw
-
-    toks = _tokenize_zh_with_num_units(target)
-    if toks:
-        buf = ""
-        for tk in toks:
-            if len(buf) + len(tk) <= lim:
-                buf += tk
-            else:
-                break
-        if len(buf) >= 2:
-            return _strip_dangling_tail(buf, min_len=2)
-
-    out = target[:lim]
-    return _strip_dangling_tail(out, min_len=2) or fallback
+    """按语义边界裁剪中文短句，避免 [:10]/[-8:] 硬切出残词与结尾虚字/副词/介词（委托 text_utils）。"""
+    return _tu_semantic_trim(
+        text,
+        max_chars=max_chars,
+        min_chars=2,
+        fallback=fallback,
+        clause_joiner="，",
+        clause_split_re=r"[，,、；;：:！？!?\n]+",
+        tail_chars=_DANGLING_TAIL_CHARS,
+        tail_words=_DANGLING_TAIL_WORDS,
+        check_dangling_numeral=False,
+        check_zhen=True,
+    )
 
 
 def _split_hero_lines(text: str, line_max: int = 8, max_chars: Optional[int] = None) -> List[str]:
-    """将封面主标题按词界拆分为 1-2 行均衡短句，保护数字+量词且拒绝停在虚词/副词/介词。"""
-    if max_chars is not None:
-        line_max = int(max_chars)
-    clean = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]", "", str(text or "")).strip()
-    clean = re.sub(r"^[，,、；;：:。！？!?…·—\-～~｜|.\s]+|[，,、；;：:。！？!?…·—\-～~｜|.\s]+$", "", clean).strip()
-    if not clean or not re.sub(r"[，,、；;：:。！？!?…·—\-～~｜|.\s]+", "", clean):
-        return ["核心拆解"]
-    clauses = [c.strip() for c in re.split(r"[，,；;：:·\s]+", clean) if c.strip()]
-    if len(clauses) >= 2:
-        l1 = _semantic_trim(clauses[0], line_max)
-        l2 = _semantic_trim(clauses[1], line_max)
-        res = [x for x in (l1, l2) if x]
-        return res or ["核心拆解"]
-    if len(clean) <= line_max:
-        return [clean]
-    toks = _tokenize_zh_with_num_units(clean)
-    if len(toks) >= 2:
-        best_split = 1
-        best_diff = 999
-        cur_len = 0
-        tot_len = sum(len(t) for t in toks)
-        for idx_t in range(1, len(toks)):
-            cur_len += len(toks[idx_t - 1])
-            rem_len = tot_len - cur_len
-            if cur_len > line_max + 2:
-                continue
-            diff = abs(cur_len - rem_len)
-            if rem_len > line_max + 2:
-                diff += (rem_len - (line_max + 2)) * 2
-            prev_t = toks[idx_t - 1]
-            if prev_t in _DANGLING_TAIL_CHARS or prev_t in _DANGLING_TAIL_WORDS or len(prev_t) == 1:
-                diff += 3
-            if diff < best_diff:
-                best_diff = diff
-                best_split = idx_t
-        l1 = _semantic_trim("".join(toks[:best_split]), line_max + 2)
-        l2 = _semantic_trim("".join(toks[best_split:]), line_max + 2)
-        if l1 and l2:
-            return [l1, l2]
-    mid = max(2, len(clean) // 2)
-    return [_semantic_trim(clean[:mid], line_max + 2), _semantic_trim(clean[mid:], line_max + 2)]
+    """将封面主标题按词界拆分为 1-2 行均衡短句（委托 text_utils）。"""
+    lim = int(max_chars) if max_chars is not None else int(line_max)
+    return _tu_split_balanced_lines(
+        text,
+        max_chars=lim,
+        fallback_line="核心拆解",
+        min_chars=2,
+        extra_tolerance=2,
+        tail_chars=_DANGLING_TAIL_CHARS,
+        tail_words=_DANGLING_TAIL_WORDS,
+        check_dangling_numeral=False,
+    )
 
 
 def _extract_price_items_from_text(raw_txt: str) -> List[Dict[str, Any]]:
@@ -226,17 +140,8 @@ def _extract_price_items_from_text(raw_txt: str) -> List[Dict[str, Any]]:
 
 
 def strip_trailing_subtitle_punct(text: str) -> str:
-    """剥离句末冗余标点，但保留成对闭合引号/书名号及关键词高亮方括号 []。"""
-    s = str(text or "").strip()
-    if not s:
-        return ""
-    if s.endswith("]"):
-        inner_pos = s.rfind("[")
-        if inner_pos >= 0:
-            head = s[:inner_pos]
-            body = _TRAILING_PUNCT_RE.sub("", s[inner_pos + 1 : -1])
-            return f"{head}[{body}]"
-    return _TRAILING_PUNCT_RE.sub("", s).strip()
+    """剥离句末冗余标点，但保留成对闭合引号/书名号及关键词高亮方括号 []（委托 text_utils）。"""
+    return _tu_strip_trailing_punct(text, preserve_brackets=True)
 
 
 def estimate_single_line_width_px(text: str, font_size: int) -> float:

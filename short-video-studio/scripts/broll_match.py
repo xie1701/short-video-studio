@@ -2,18 +2,17 @@
 """
 [B-roll 选片的语义匹配器：按这句台词「讲了什么画面」排序素材]
 
-问题（用户实测反馈）：第 2 句讲「卡座、中空、灯笼、岭南元素」，配的 10 条全是 DJI 航拍；
-第 7 句讲「桑拿鸡从山上捉回来」，配了一栋『泰然食集』大楼外观。根因不是没有抽帧判读
-（`scene_labels_source=agent` 已经 70/70），而是**选片环节根本没看画面描述**——它按
-「谁更稳、谁更锐、谁用得少」轮转池子，画面自然对不上台词。
+根因说明：当选片环节不看画面描述、只按「谁更稳、谁更锐、谁用得少」轮转素材池时，
+很容易出现台词讲「室内座位/装潢」却配了航拍外景、台词讲「特色菜品/原料」却配了大楼外观的错位。
 
-本模块只做一件事：给定一句台词 + 一批候选素材（带 scene_tags_zh / description / note /
-时长 / 清晰度 / 稳定性），算出「这条画面像不像在说这句台词」，并排出先后。
+本模块统一提供离线概念空间语义匹配与兼容审计接口：给定一句台词 + 一批候选素材
+（带 scene_tags_zh / description / note / OCR / 时长 / 清晰度 / 稳定性），
+算出「这条画面像不像在说这句台词」，并排出先后。
 
 设计原则：
 1. **纯离线、确定性、无网络、不调大模型**——同样的输入永远同一结果，可复现、可审计。
-2. **概念空间而不是字面 tag**：台词是主题词（卡座/桑拿鸡/岭南元素），素材侧是画面描述
-   （「男子在装修现场站立远眺」），两边字面永不相交，必须靠同义词表 + 小概念表搭桥。
+2. **概念空间而不是字面 tag**：台词是主题词（卡座/装潢/食材/工位），素材侧是画面描述
+   （「室内卡座空间」「施工现场远眺」），两边字面未必相交，靠同义词表 + 概念表 + 具象实词搭桥。
 3. **粤语要能读**：口播里满是「嘅/咗/喺/𠮶/啲」，剥掉虚词后概念才抽得出来。
 4. **档位要诚实**：素材侧真的没有可用描述，或描述与台词没有公共概念，就是 `none`，
    不许为了好看硬凑 `hit`（下游门禁就是查这个，宁可 FAIL 也不许编）。
@@ -21,7 +20,8 @@
    优先采信它，并在结果里标 `source="agent"`，方便回溯「这条是谁选的」。
 
 对外主入口：`score_clip()` 单条打分，`rank_pool()` 整池排序，`match_broll()` 直接取最优，
-`check_semantic_gate()` 门禁判定（fail-closed）。
+`check_semantic_gate()` 门禁判定（fail-closed）；同时提供 `relate()`、`legacy_score()`、
+`summarize()`、`evaluate_edl()` 供旧 `broll_semantics` 兼容层直接复用。
 """
 from __future__ import annotations
 
@@ -39,14 +39,16 @@ TIER_HIT = "hit"
 TIER_WEAK = "weak"
 TIER_NONE = "none"
 
-# 档位阈值：**具体**概念对上才算 hit（0.62×kind 系数）；只有泛场景词沾上（如一句讲茶楼、
+# 档位阈值：**具体**概念对上才算 hit（0.62×kind 系数）；只有泛场景词沾上（如一句讲门头外立面、
 # 画面只有「门店」两个字）落在 weak——「同场景」不等于「对得上这句话」。
 HIT_MIN = 0.60
 WEAK_MIN = 0.18
+HIT = HIT_MIN
+WEAK = WEAK_MIN
 
 # 打分：强概念按命中顺序递减（第一项最值钱），弱概念与整句重叠只做补充
 STRONG_WEIGHTS: Tuple[float, ...] = (0.62, 0.20, 0.08)
-# 软命中：概念对上了，但有一边只用了泛称（台词说「茶楼」，画面标签只有「门店」）
+# 软命中：概念对上了，但有一边只用了泛称（台词说「门头外立面」，画面标签只有「门店」）
 # 这种只能算「同场景」，不能算「对得上这句话」
 SOFT_WEIGHTS: Tuple[float, ...] = (0.30, 0.10)
 SOFT_CAP = 0.32
@@ -57,6 +59,9 @@ WEAK_CAP = 0.20
 # 否则「招牌」碰上一张门店外景就能压过「虾饺」碰上一笼真饺子。
 KIND_FACTOR: Dict[str, float] = {
     "entity": 1.00, "action": 0.95, "scene": 0.85, "person": 0.80, "intent": 0.70,
+}
+KIND_CN: Dict[str, str] = {
+    "entity": "实体", "scene": "场景", "action": "动作", "intent": "意图", "person": "人物",
 }
 OVERLAP_WEIGHT = 0.12
 OVERLAP_MIN = 0.25
@@ -87,12 +92,12 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
     "座位卡座": {
         "kind": "entity",
         "terms": ("卡座", "卡位", "散台", "雅座", "座位", "餐桌", "餐台", "台位", "booth"),
-        "related": ("空间挑空", "门店茶楼"),
+        "related": ("空间挑空", "门店外景"),
     },
     "空间挑空": {
         "kind": "entity",
         "terms": ("中空", "挑空", "挑高", "空间展示", "空间", "大厅", "大堂", "厅面", "空旷", "空场地", "毛坯"),
-        "related": ("门店茶楼", "装修进度"),
+        "related": ("门店外景", "装修进度"),
     },
     "灯笼装饰": {
         "kind": "entity",
@@ -104,12 +109,12 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
         "terms": ("岭南", "中式", "古风", "国潮", "元素"),
         "related": ("灯笼装饰", "装修进度"),
     },
-    "门店茶楼": {
+    "门店外景": {
         "kind": "entity",
         # 「招牌」不收：台词里的「招牌菜」和画面里的「招牌」是两回事，收进来只会让门店外景
         # 抢走讲菜品的句子
-        "terms": ("茶楼", "门头", "店招", "外立面", "建筑外观", "大楼", "商业街",
-                  "店面", "店铺"),
+        "terms": ("门头", "店招", "外立面", "建筑外观", "大楼", "商业街",
+                  "店面", "店铺", "酒楼", "食府"),
         # 泛称：店面可以是任何店，「门店」两个字不足以证明画面就是这句说的那家店
         "weak_terms": ("门店", "餐厅", "品牌", "商标", "店"),
         "related": ("街区客流", "座位卡座"),
@@ -117,7 +122,7 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
     "街区客流": {
         "kind": "scene",
         "terms": ("街道", "路人", "客流", "路过", "门口", "广场", "街头"),
-        "related": ("门店茶楼",),
+        "related": ("门店外景",),
     },
     # ---- 后厨 / 出品 ----
     "厨房后厨": {
@@ -130,6 +135,15 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
         "terms": ("手工", "现做", "现点", "现制", "现包", "现切", "现杀", "现蒸", "现炸",
                   "包饺子", "包馅", "擀皮", "捏合", "切肉", "切鱼", "剁", "刀工", "手部特写"),
         "related": ("厨房后厨", "点心虾饺"),
+    },
+    "烹饪火候": {
+        "kind": "entity",
+        "terms": (
+            "炭火", "明火", "炭烤", "烧烤", "烤炉", "烤肉", "烤制", "炙烤",
+            "火候", "油锅", "爆炒", "翻炒", "煎炸", "油炸", "焖炖", "炖煮",
+            "卤制", "腌制", "铁板",
+        ),
+        "related": ("厨房后厨", "手工现做", "出餐成品"),
     },
     "点心虾饺": {
         "kind": "entity",
@@ -150,14 +164,15 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
     "出餐成品": {
         "kind": "entity",
         "terms": ("出餐", "成品", "摆盘", "上菜", "蒸菜", "菜品"),
-        # 锅盖/蒸汽本身高度泛化，避免"蒸鱼揭锅盖"靠蒸汽压倒物种冲突匹配桑拿鸡
+        # 锅盖/蒸汽本身高度泛化，避免不同菜品仅靠蒸汽压倒物种冲突
         "weak_terms": ("热气", "蒸汽", "揭锅", "锅盖"),
         "related": ("厨房后厨", "点心虾饺"),
     },
     # ---- 食材 / 生鲜 ----
-    "桑拿鸡": {
+    "禽类家禽": {
         "kind": "entity",
-        "terms": ("桑拿鸡", "蒸鸡", "活鸡", "鸡群", "喂鸡", "捉鸡", "抓鸡", "走地鸡", "养殖场", "山上", "鸡"),
+        "terms": ("蒸鸡", "活鸡", "鸡群", "喂鸡", "捉鸡", "抓鸡", "走地鸡", "养殖场", "山上",
+                  "白切鸡", "烧鸡", "烤鸡", "鸡"),
         "related": ("食材", "出餐成品"),
     },
     "鱼池海鲜": {
@@ -179,7 +194,7 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
         # 不收「现场」：几乎每段装修素材都带这两个字，收进来等于给所有素材加分
         "terms": ("装修", "施工", "进度", "工地", "板材", "瓷砖", "管道", "脚手架", "立柱",
                   "墙面", "工艺", "建材", "搬木板", "搬运", "框架", "盯工"),
-        "related": ("人物现场解说", "门店茶楼"),
+        "related": ("人物现场解说", "门店外景"),
     },
     "人物现场解说": {
         "kind": "action",
@@ -195,7 +210,7 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
     "航拍": {
         "kind": "scene",
         "terms": ("航拍", "无人机", "dji", "俯瞰", "高空"),
-        "related": ("门店茶楼", "装修进度"),
+        "related": ("门店外景", "装修进度"),
     },
     # ---- 人物 / 情绪 ----
     "人物出镜": {
@@ -211,7 +226,7 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
     "环境": {
         "kind": "scene",
         "terms": ("环境", "门店环境", "实景"),
-        "related": ("氛围", "门店茶楼"),
+        "related": ("氛围", "门店外景"),
     },
     # ---- 门店 / 家具建材与全屋定制 ----
     "家具沙发床": {
@@ -263,7 +278,7 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
             "烘焙", "烤箱", "裱花", "吐司", "可颂", "奶油", "精酿", "调酒",
             "吧台", "饮品",
         ),
-        "related": ("门店茶楼", "体验试用触摸"),
+        "related": ("门店外景", "体验试用触摸"),
     },
     # ---- 汽车维修与洗美贴膜 ----
     "汽车维修保养": {
@@ -417,11 +432,47 @@ _CONCEPTS: Dict[str, Dict[str, Any]] = {
         "weak_terms": ("讲解", "介绍", "沟通", "聊天", "聊聊", "踏实", "诚恳", "实在", "专程"),
         "related": ("商务探访接待",),
     },
-    # ---- 数字 / 钱（开场自报身家的对位） ----
+    # ---- 生产 / 办公 / 仓储 / 财务法务（合并原 broll_semantics 行业覆盖） ----
+    "商品包装": {
+        "kind": "entity",
+        "terms": ("商品", "货品", "产品", "包装", "款式", "型号", "尺码", "库存", "进货", "新品"),
+        "related": ("门店外景", "咨询讲解成交"),
+    },
+    "生产产线": {
+        "kind": "scene",
+        "terms": ("车间", "产线", "流水线", "工厂", "机器", "设备", "模具", "加工", "生产"),
+        "related": ("工艺工序",),
+    },
+    "工艺工序": {
+        "kind": "action",
+        "terms": ("工序", "流程", "步骤", "环节", "打磨", "组装", "装配", "质检", "抽检"),
+        "related": ("生产产线",),
+    },
+    "办公空间": {
+        "kind": "scene",
+        "terms": ("办公室", "工位", "会议室", "公司", "同事", "上班"),
+        "related": ("文档单据",),
+    },
+    "文档单据": {
+        "kind": "entity",
+        "terms": ("文档", "合同", "报表", "台账", "账本", "明细", "清单", "发票", "单据", "表格", "资料", "ppt"),
+        "related": ("办公空间", "财务法务"),
+    },
+    "仓库物流": {
+        "kind": "scene",
+        "terms": ("仓库", "库房", "集装箱", "物流", "快递", "发货", "运输", "货车"),
+        "related": ("商品包装",),
+    },
+    "财务法务": {
+        "kind": "entity",
+        "terms": ("利润", "报价", "贷款", "利率", "还款", "税务", "合同条款", "律师", "诉讼", "判决", "证据", "毛利", "售价", "定价", "净利"),
+        "related": ("文档单据", "价格数字"),
+    },
+    # ---- 数字 / 钱 ----
     "价格数字": {
         "kind": "intent",
-        "terms": ("成本", "价格", "多少钱", "预算", "收费", "单价", "三百万", "百万", "块钱"),
-        "related": (),
+        "terms": ("成本", "价格", "多少钱", "预算", "收费", "单价", "百万", "万块", "块钱"),
+        "related": ("财务法务",),
     },
 }
 
@@ -546,7 +597,7 @@ def concepts_of(text: str) -> Dict[str, List[str]]:
 
 
 def concepts_detail(text: str) -> Dict[str, Tuple[str, float]]:
-    """概念化并标明字面强度：1.0=具体词（茶楼/门头/虾饺），0.55=泛称（门店/餐厅）。"""
+    """概念化并标明字面强度：1.0=具体词（门头/展厅/虾饺），0.55=泛称（门店/餐厅）。"""
     s = normalize_text(text)
     if not s:
         return {}
@@ -580,49 +631,86 @@ def _kind_factor(concept: str) -> float:
 
 
 _EXTERIOR_DESC_RE = re.compile(r"外墙|建筑外观|外部|仰拍|仰视|街道|商业街|大楼外观|门店外景|店招|门头|店面")
-_INTERIOR_FOOD_DESC_RE = re.compile(r"饮茶|早茶|喝茶|卡座|大厅|大堂|后厨|厨房|食材|海鲜|菜品|点心|火锅|蒸笼|茶客|厨师|备菜|炒制|摆盘|灶台|茶艺|冲茶|泡茶")
-_SIGNBOARD_OCR_NOISE_RE = re.compile(r"^(?:早茶|饮早茶|饮茶|蒸汽石锅粥|桑拿火锅|火锅|海鲜|点心|茶楼|餐桌|点赞|茶华楼|【?茶華楼|蒸上|DIANZAN)$")
+_INTERIOR_CONTENT_DESC_RE = re.compile(
+    r"饮茶|早茶|喝茶|卡座|大厅|大堂|后厨|厨房|食材|海鲜|菜品|点心|火锅|蒸笼|茶客|厨师|"
+    r"备菜|炒制|摆盘|灶台|茶艺|冲茶|泡茶|沙发|餐桌|工位|车间|诊室|教室|影棚|美容台"
+)
+# 纯外景/门头素材允许保留的外景画面标签；其余来自 semantic_tags / ocr_texts 的看板品类/标语词一律视作招牌 OCR 噪声
+_EXTERIOR_SAFE_TAG_RE = re.compile(
+    r"^(?:门店|店面|店招|门头|店铺|外立面|外墙|建筑|建筑外观|大楼|大楼外观|门店外景|外景|街道|商业街|街头|广场|"
+    r"路口|门口|入口|航拍|无人机|品牌|路人|客流|近景|中景|远景|全景|特写|空镜|空镜特写|仰拍|俯拍|外部|实景|实拍)$"
+)
 
 
 def describe_clip(item: Dict[str, Any]) -> str:
-    """素材侧可匹配文本 = 画面标签 + 描述/备注（这是「画面里到底是什么」的唯一一手证据）。"""
+    """素材侧可匹配文本 = 画面标签 + 描述/备注 + OCR + 中文文件名（统一口径，兼防纯外景招牌 OCR 伪命中）。"""
     desc_parts: List[str] = []
-    for key in ("description", "vlm_description", "note", "user_note", "caption", "summary"):
+    for key in (
+        "description", "vlm_description", "semantic_description",
+        "note", "user_note", "caption", "summary",
+        "action", "shot_type", "shot_size", "camera_motion", "location",
+    ):
         v = str(item.get(key) or "").strip()
         if v:
-            desc_parts.append(v)
+            desc_parts.append(v[:80] if key == "vlm_description" else v)
     desc_text = " ".join(desc_parts)
-    # description 为空时（纯自动视觉标签）也须识别「门店外景/店招/街道」，避免看板 OCR 误当成早茶/火锅实拍
+
     non_ocr_tags = [
         str(t).strip()
-        for key in ("scene_tags_zh", "semantic_tags", "manual_tags", "tags")
+        for key in ("scene_tags_zh", "manual_tags", "tags")
         for t in (item.get(key) or [])
-        if str(t).strip() and not (key == "semantic_tags" and _SIGNBOARD_OCR_NOISE_RE.match(str(t).strip()))
+        if str(t).strip()
     ]
-    visual_cue_text = f"{desc_text} {' '.join(non_ocr_tags)}".strip()
+    safe_sem_tags = [
+        str(t).strip()
+        for t in (item.get("semantic_tags") or [])
+        if str(t).strip() and _EXTERIOR_SAFE_TAG_RE.match(str(t).strip())
+    ]
+    non_ocr_cue = f"{desc_text} {' '.join(non_ocr_tags)}".strip()
+    visual_cue_text = f"{non_ocr_cue} {' '.join(safe_sem_tags)}".strip()
     is_exterior_only = bool(
         visual_cue_text
         and _EXTERIOR_DESC_RE.search(visual_cue_text)
-        and not _INTERIOR_FOOD_DESC_RE.search(visual_cue_text)
+        and not _INTERIOR_CONTENT_DESC_RE.search(non_ocr_cue)
     )
+
     parts: List[str] = list(desc_parts)
     for key in ("scene_tags_zh", "semantic_tags", "manual_tags", "tags"):
         for t in item.get(key) or []:
             t_s = str(t).strip()
             if not t_s:
                 continue
-            if is_exterior_only and key == "semantic_tags" and _SIGNBOARD_OCR_NOISE_RE.match(t_s):
+            if is_exterior_only and key == "semantic_tags" and not _EXTERIOR_SAFE_TAG_RE.match(t_s):
                 continue
             parts.append(t_s)
+
+    for t in item.get("ocr_texts") or item.get("texts") or []:
+        txt = str(t.get("text") if isinstance(t, dict) else t).strip()
+        if not txt:
+            continue
+        if is_exterior_only and not _EXTERIOR_SAFE_TAG_RE.match(txt[:24]):
+            continue
+        parts.append(txt[:24])
+
+    for ev in (item.get("scene_label_evidence") or [])[:4]:
+        lab = str((ev or {}).get("label") or "").strip()
+        if lab:
+            parts.append(lab)
+
     for key in ("parent_dir", "folder", "rel_path"):
         v = str(item.get(key) or "").strip()
         if v:
             parts.append(v)
+
     for src in (item.get("filename"), item.get("source_path"), item.get("normalized_mp4"), item.get("media_path")):
         if src:
             for tok in _CJK_RE.findall(Path(str(src)).stem):
                 if len(tok) >= 2:
                     parts.append(tok)
+
+    if item.get("faces"):
+        parts.append("真人出镜")
+
     return " ".join(parts)
 
 
@@ -651,7 +739,7 @@ def _overlap(sentence_text: str, clip_text: str) -> float:
 # 食材/主体硬互斥：实体概念错位时禁止以泛场景或通用动作伪凑命中（鸡不配鱼、面不配外景/煎饺）
 _CONFLICT_PASTE_FOOD_NOODLE = ("炒面", "牛河", "干炒牛河", "肠粉", "拌面", "拉面", "面条", "河粉")
 _CONFLICT_FISH_WORDS = ("鱼块", "蒸鱼", "鱼片", "水产", "海鲜", "水族箱", "活鱼", "鱼池", "带子", "青蟹", "水蟹")
-_CONFLICT_CHICKEN_WORDS = ("桑拿鸡", "走地鸡", "蒸鸡", "鸡群", "捉鸡", "抓鸡", "喂鸡", "鸡肉")
+_CONFLICT_CHICKEN_WORDS = ("走地鸡", "蒸鸡", "白切鸡", "烤鸡", "烧鸡", "鸡群", "捉鸡", "抓鸡", "喂鸡", "鸡肉", "活鸡")
 _CONFLICT_EXTERIOR_OR_DUMPLING = ("建筑外", "外立面", "外墙", "仰拍", "仰视餐厅", "大楼", "煎饺", "饺子", "蒸饺", "切肉")
 
 
@@ -808,6 +896,31 @@ def _score_open_vocab(
     return sc, tier, hits, why
 
 
+def _exact_tag_hits(
+    sentence_text: str,
+    clip: Dict[str, Any],
+    keywords: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """抽取素材显式画面标签与台词/关键词的精确具象词重合，无需为新品名写单案硬编码。"""
+    s_norm = normalize_text(
+        f"{sentence_text} {' '.join(str(k) for k in (keywords or []) if str(k).strip())}"
+    )
+    if not s_norm:
+        return []
+    matched: List[str] = []
+    seen: set[str] = set()
+    for key in ("scene_tags_zh", "manual_tags", "tags"):
+        for raw_t in (clip.get(key) or []):
+            t = str(raw_t or "").strip()
+            tn = normalize_text(t)
+            if not (2 <= len(tn) <= 8) or tn in _OPEN_VOCAB_STOP or tn in seen:
+                continue
+            if tn in s_norm:
+                seen.add(tn)
+                matched.append(t)
+    return matched
+
+
 def score_clip(
     sentence_text: str,
     clip: Dict[str, Any],
@@ -873,8 +986,8 @@ def score_clip(
             tier = TIER_NONE
             why = "台词里没有可匹配的画面概念（这句是纯语气/纯观点），没有公共概念"
     else:
-        # 强命中：两边都用具体词说同一个概念（茶楼↔茶楼、虾饺↔饺子）→ 这就是「画面在说这件事」
-        # 软命中：概念对上了但有一边只有泛称（台词「茶楼」↔ 标签「门店」）→ 只算同场景
+        # 强命中：两边都用具体词说同一个概念（门头↔门头、虾饺↔饺子）→ 这就是「画面在说这件事」
+        # 软命中：概念对上了但有一边只有泛称（台词「门头」↔ 标签「门店」）→ 只算同场景
         strong: List[Tuple[str, str, str, float]] = []  # (concept, 台词字面, 素材字面, kind系数)
         soft: List[Tuple[str, str, str, float]] = []
         for concept in sorted(s_det):
@@ -906,6 +1019,10 @@ def score_clip(
             base = STRONG_WEIGHTS[i] if i < len(STRONG_WEIGHTS) else STRONG_WEIGHTS[-1]
             strong_part += base * kf
             hits.append(f"{concept}「{s_w}」↔「{c_w}」")
+        if strong or soft:
+            for tag_exact in _exact_tag_hits(sentence_text, clip, keywords=keywords):
+                if not any(tag_exact in h for h in hits):
+                    hits.append(f"标签「{tag_exact}」")
         soft_part = 0.0
         for i, (concept, s_w, c_w, kf) in enumerate(soft):
             base = SOFT_WEIGHTS[i] if i < len(SOFT_WEIGHTS) else SOFT_WEIGHTS[-1]
@@ -928,6 +1045,7 @@ def score_clip(
                     tier = TIER_HIT if score >= HIT_MIN else (TIER_WEAK if score >= WEAK_MIN else TIER_NONE)
                     why += "；画面标签来自抽帧判读"
             else:
+                hits = []
                 tier = TIER_NONE
                 why = "素材描述与这句台词没有公共概念"
         else:
@@ -1248,3 +1366,105 @@ def check_semantic_gate(
         "fails": fails,
         "thresholds": {"min_hit_ratio": min_hit_ratio, "max_none_ratio": max_none_ratio},
     }
+
+
+# ---------------------------------------------------------------------------
+# 归并原 broll_semantics 兼容接口（供 broll_semantics.py 薄转发层与历史调用方复用）
+# ---------------------------------------------------------------------------
+def relate(
+    script_text: str,
+    clip_item: Dict[str, Any],
+    script_keywords: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """句子 ↔ 素材的语义关系（兼容旧 broll_semantics.relate 返回契约）。"""
+    res = score_clip(script_text, clip_item, keywords=script_keywords)
+    score = float(res.get("score") or 0.0)
+    tier = str(res.get("tier") or TIER_NONE)
+    hits = list(res.get("hits") or [])
+    if score > 0.0:
+        reason = "ok"
+    elif not describe_clip(clip_item).strip():
+        reason = "no_text_signal"
+    elif not concepts_of(script_text) and not any(concepts_of(str(k)) for k in (script_keywords or [])):
+        reason = "no_script_concept"
+    else:
+        reason = "no_overlap"
+    return {
+        "score": round(score, 3),
+        "verdict": tier,
+        "concepts": {k: round(score, 3) for k in (res.get("concepts") or {})} if score > 0.0 else {},
+        "basis": hits[:4],
+        "reason": reason,
+    }
+
+
+def legacy_score(
+    script_text: str,
+    clip_item: Dict[str, Any],
+    script_keywords: Optional[Sequence[str]] = None,
+) -> int:
+    """旧口径（字面 tag 命中数），仅用于对照复现历史匹配行为。"""
+    s_txt = str(script_text or "")
+    kws = [str(k) for k in (script_keywords or [])]
+    tags = [str(t) for t in ((clip_item.get("semantic_tags") or []) + (clip_item.get("manual_tags") or []))]
+    return sum(1 for tg in tags if tg and (tg in s_txt or any(tg in k or k in tg for k in kws)))
+
+
+def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """汇总外来画面（真实 B-roll + 代码图卡）的语义对位情况（兼容 broll_semantics.summarize）。"""
+    row_list = list(rows)
+    if not row_list:
+        return {"clips": 0, "hit": 0, "weak": 0, "none": 0, "hit_ratio": 0.0, "by_role": {}}
+    by_role: Dict[str, Dict[str, int]] = {}
+    for r in row_list:
+        role = str(r.get("role") or "")
+        verdict = str(r.get("verdict") or r.get("tier") or TIER_NONE)
+        b = by_role.setdefault(role, {"clips": 0, "hit": 0, "weak": 0, "none": 0})
+        b["clips"] += 1
+        b[verdict] = b.get(verdict, 0) + 1
+    hit = sum(1 for r in row_list if (r.get("verdict") or r.get("tier")) == TIER_HIT)
+    weak = sum(1 for r in row_list if (r.get("verdict") or r.get("tier")) == TIER_WEAK)
+    return {
+        "clips": len(row_list),
+        "hit": hit,
+        "weak": weak,
+        "none": len(row_list) - hit - weak,
+        "hit_ratio": round(hit / len(row_list), 4),
+        "aligned_ratio": round((hit + weak) / len(row_list), 4),
+        "by_role": by_role,
+    }
+
+
+def evaluate_edl(
+    edl: Dict[str, Any],
+    sentences_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """逐镜复核已生成的剪辑表：外插画面和它压着的口播句语义是否对位。"""
+    rows: List[Dict[str, Any]] = []
+    for c in edl.get("clips") or []:
+        if str(c.get("track_role")) not in ("b_roll", "code_broll"):
+            continue
+        sent = (sentences_by_id or {}).get(str(c.get("sentence_id") or "")) or {}
+        text = str(c.get("sentence_text") or sent.get("text") or "")
+        sem_existing = c.get("sem_match")
+        if isinstance(sem_existing, dict) and sem_existing:
+            verdict = sem_existing.get("verdict") or sem_existing.get("tier") or TIER_NONE
+            score_v = sem_existing.get("score")
+            basis_list = sem_existing.get("basis") or sem_existing.get("hits") or []
+            reason_s = sem_existing.get("reason") or sem_existing.get("why") or ""
+        else:
+            rel = relate(text, c, sent.get("keywords"))
+            verdict = rel.get("verdict")
+            score_v = rel.get("score")
+            basis_list = rel.get("basis") or []
+            reason_s = rel.get("reason") or ""
+        rows.append({
+            "clip_id": c.get("clip_id") or c.get("id"),
+            "role": c.get("track_role"),
+            "sentence": text,
+            "media": Path(str(c.get("media_path") or "")).name,
+            "verdict": verdict,
+            "score": score_v,
+            "basis": "；".join(basis_list) or str(reason_s),
+        })
+    return rows

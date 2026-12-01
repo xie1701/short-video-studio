@@ -7,8 +7,10 @@
 包含的那些针对具体素材元素的处理，都是要提炼出真正的风格条件才是。」
 
 本模块是 **唯一决策口**：转场 / 抠像-画中画 / 变速 / 叠加层-贴纸 / 画面特效，全部先问这里，
-再决定套不套。规则本身不在代码里，而在 `forensic/style_trigger_rules_visual.json`
-（由 `dev_tools/build_trigger_rules_visual.py` 从 24 套真源草稿反推），所以：
+再决定套不套。规则本身不在代码里，而优先随 Skill 打包在
+`short-video-studio/assets/style_spectrum/style_trigger_rules_visual.json`
+（缺失时回退仓库根目录 `forensic/style_trigger_rules_visual.json`，
+由 `dev_tools/build_trigger_rules_visual.py` 从 24 套真源草稿反推），所以：
 
   · 阈值只在一处量过、一处存放；运行时只读，不另立口径；
   · 每套风格的密度/作用域/上限各不相同，代码不写死任何一套的数字；
@@ -38,8 +40,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pip_policy
 
+SKILL_ROOT = Path(__file__).resolve().parents[1]
 ROOT = Path(__file__).resolve().parents[2]
-RULES_PATH = ROOT / "forensic" / "style_trigger_rules_visual.json"
+BUNDLED_RULES_PATH = SKILL_ROOT / "assets" / "style_spectrum" / "style_trigger_rules_visual.json"
+FORENSIC_RULES_PATH = ROOT / "forensic" / "style_trigger_rules_visual.json"
+RULES_CANDIDATES: Tuple[Path, ...] = (BUNDLED_RULES_PATH, FORENSIC_RULES_PATH)
+RULES_PATH = BUNDLED_RULES_PATH if BUNDLED_RULES_PATH.is_file() else FORENSIC_RULES_PATH
+_DEFAULT_RULES_PATH = RULES_PATH
 
 TREATMENTS = ("transition", "cutout", "speed", "overlay", "effect")
 
@@ -63,25 +70,40 @@ FALLBACK_SECTION: Dict[str, Dict[str, Any]] = {
 
 _CACHE: Dict[str, Dict[str, Any]] = {}
 _RULES_DOC: Optional[Dict[str, Any]] = None
+_RULES_DOC_PATH: Optional[Path] = None
 
 
 # ────────────────────────── 规则装载 ──────────────────────────
-def rules_available() -> bool:
-    return RULES_PATH.is_file()
+def resolve_rules_path(path: Optional[Path] = None) -> Path:
+    """解析视觉触发规则文件路径：优先包内可分发资产，缺失回退仓库 forensic/。"""
+    if path is not None:
+        return Path(path)
+    if Path(RULES_PATH) != _DEFAULT_RULES_PATH:
+        return Path(RULES_PATH)
+    for cand in (BUNDLED_RULES_PATH, FORENSIC_RULES_PATH):
+        p_cand = Path(cand)
+        if p_cand.is_file():
+            return p_cand
+    return Path(BUNDLED_RULES_PATH)
+
+
+def rules_available(path: Optional[Path] = None) -> bool:
+    return resolve_rules_path(path).is_file()
 
 
 def load_rules_doc(path: Optional[Path] = None) -> Dict[str, Any]:
     """整份规则文档（带缓存）。缺文件返回空壳，调用方一律走兜底「不套」。"""
-    global _RULES_DOC
-    p = Path(path) if path else RULES_PATH
-    if _RULES_DOC is not None and Path(path or RULES_PATH) == RULES_PATH:
+    global _RULES_DOC, _RULES_DOC_PATH
+    p = resolve_rules_path(path)
+    if path is None and _RULES_DOC is not None and _RULES_DOC_PATH == p:
         return _RULES_DOC
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         doc = {"styles": {}, "error": f"规则文件不可读：{p}"}
-    if Path(path or RULES_PATH) == RULES_PATH:
+    if path is None:
         _RULES_DOC = doc
+        _RULES_DOC_PATH = p
     return doc
 
 
@@ -93,6 +115,9 @@ def style_known(style_id: Optional[str]) -> bool:
 def style_rules(style_id: Optional[str]) -> Dict[str, Any]:
     """取一套风格的五节规则；缺就返回兜底（每节 enabled=False）。"""
     sid = str(style_id or "")
+    cur_path = resolve_rules_path()
+    if _RULES_DOC_PATH is not None and cur_path != _RULES_DOC_PATH:
+        _CACHE.clear()
     if sid in _CACHE:
         return _CACHE[sid]
     doc = load_rules_doc()
@@ -114,9 +139,13 @@ def style_rules(style_id: Optional[str]) -> Dict[str, Any]:
 
 def reload_rules() -> None:
     """测试/长驻进程换规则文件后手动清缓存。"""
-    global _RULES_DOC
+    global _RULES_DOC, _RULES_DOC_PATH, RULES_PATH, _DEFAULT_RULES_PATH
     _RULES_DOC = None
+    _RULES_DOC_PATH = None
     _CACHE.clear()
+    if Path(RULES_PATH) == _DEFAULT_RULES_PATH:
+        RULES_PATH = BUNDLED_RULES_PATH if BUNDLED_RULES_PATH.is_file() else FORENSIC_RULES_PATH
+        _DEFAULT_RULES_PATH = RULES_PATH
 
 
 def _section(ctx: Dict[str, Any], name: str, rules: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -744,9 +773,9 @@ def summarize_speed(stats: Dict[str, Any]) -> str:
 
 
 __all__ = [
-    "RULES_PATH",
+    "BUNDLED_RULES_PATH", "FORENSIC_RULES_PATH", "RULES_CANDIDATES", "RULES_PATH",
     "allow_cutout", "allow_effect", "allow_overlay", "allow_speed", "allow_transition",
     "apply_cutout_policy", "apply_speed_policy",
-    "derived_content_policy", "load_rules_doc", "reload_rules", "rules_available",
+    "derived_content_policy", "load_rules_doc", "reload_rules", "resolve_rules_path", "rules_available",
     "style_known", "style_rules", "summarize_cutout", "summarize_speed",
 ]

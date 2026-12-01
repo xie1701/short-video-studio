@@ -28,3 +28,7 @@ Reading the signals:
 - If a source times out or cannot be reached, the agent should diagnose and configure connectivity for the current machine, then retry. Determine any needed proxy settings from that environment.
 - Freesound caps ~80 KB/s per connection: put all keys in one `get`.
 - Pixabay is behind Cloudflare; the script auto-uses a curl_cffi venv in ~/.cache/sfx-sources/venv (built on first call). If it starts returning 403, Cloudflare tightened — fall back to WebFetch on the search page for titles.
+
+## Short-Video Loudness & True-Peak Alignment
+- Judge standalone SFX clips by transient peak and context level; never normalize individual SFX stems to program loudness.
+- When mixed into a final short-video deliverable, align with the main pipeline hard gate: **-14.0 LUFS** (±1.5 LUFS) and final true peak **≤ -0.5 dBTP**. Guard against **AAC true-peak overshoot** (+1.0 to +1.2 dBTP during AAC MDCT encoding) by keeping intermediate master WAV peaks at ≤ -1.7 dBTP and remeasuring the decoded final stream. (`-16 LUFS` is an optional reference for podcasts/broadcast only.)

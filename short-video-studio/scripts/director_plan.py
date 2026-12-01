@@ -37,7 +37,11 @@ GBRO_STYLES = tuple(f"style-{i:02d}" for i in range(1, 11))
 _AUDIO_FILENAME = "03_audio_events.json"
 _COMPOSITION_FILENAME = "01b_composition_profile.json"
 _INVENTORY_FILENAME = "00_inventory.json"
-_GENERIC_FRAME8_MARKERS = ("夫妻店到" + "雇人断层", "夫妻店到" + "雇人", "01/02" + "/03")
+_GENERIC_PLACEHOLDER_PATTERNS = (
+    re.compile(r"01\s*/\s*02\s*/\s*03"),
+    re.compile(r"(?i)\b(?:todo|tbd|placeholder)\b"),
+    re.compile(r"(?:通用黑卡|标题占位|文案占位|示例标题|待填写)"),
+)
 _BOUND_NOUN_SUFFIX_BEFORE_COPULA = frozenset("感性度率力化者员师家型制法")
 _HIGH_DENSITY_BEAT_STYLES = frozenset({"style_09", "style_15", "style_16", "style_19", "style_22", "style_24"})
 _DANGLING_HARD_PARTICLES = frozenset("的嘅地得之把被从向给和与在喺是系係")
@@ -57,7 +61,7 @@ _HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]+")
 _LATIN = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")
 _CONNECTIVES = "的地得和与與及以并並跟也都再在就了着著嘅"
 _ENTITY_END = re.compile(r"(?:集团|集團|公司|银行|銀行|资本|資本|科技|基金|证券|證券|大学|大學|"
-                         r"学院|學院|医院|醫院|茶楼|茶樓|餐厅|餐廳|酒店|品牌|先生|女士)$")
+                         r"学院|學院|医院|醫院|餐厅|餐廳|酒店|门店|門店|会馆|會館|品牌|先生|女士)$")
 
 _CN_DIGITS = "零〇一二两兩三四五六七八九"
 _CN_TO_DIGITS = str.maketrans(_CN_DIGITS + "點点萬億", "0012223456789..万亿")
@@ -119,13 +123,18 @@ _CONCLUSION_WEAK_START = frozenset("的地得了是在把他你我她它您咱�
 _LIST_LEAD = re.compile(r"(?P<count>[二两兩三四五六七八九2-9])大(?:天王|招牌|特色|单品|單品|品类|品類|款式)"
                         r"|主要有|包括|分为|分為")
 _LIST_JOIN = re.compile(r"[,，、；;：:]|同埋|以及|还有|還有|加埋")
-_STORE_TERMS = re.compile(r"探店|实体店|實體店|门店|門店|店铺|店舖|门市|門市|展厅|展廳|茶楼|茶樓|点心|點心|"
+_STORE_TERMS = re.compile(r"探店|实体店|實體店|门店|門店|店铺|店舖|门市|門市|展厅|展廳|食府|工坊|工作室|"
                           r"招牌|主打|后厨|後廚|餐厅|餐廳|菜单|菜單|到店|开店|開店|"
-                          r"四大天王|[百千0-9]平")
+                          r"大厅|大堂|包间|包厢|[百千0-9]平")
 _STORE_INTRO = re.compile(r"探店|(?:带|帶)大家(?:逛|睇|看)|走[进進]")
 _SHOWCASE = re.compile(r"(?:招牌|主打|特色)(?:菜|产品|產品|项目|項目)?(?:\s*(?:就)?[是系係]|[：:])")
+_VENUE_NAME_SUFFIX = (
+    r"(?:[门門]店|餐[厅廳]|酒[楼樓店吧]|展[厅廳]|工坊|工作室|品牌|公司|中心|店|"
+    r"[^\s，,。！？!?、；;：:一了着过就也都再的嘅这那下个进進到来來去逛看拍搜点點给給帮幫支收留关關评評私]{1,2}"
+    r"(?:[楼樓]|[馆館]|[厅廳]|坊|堂|[铺舖]|居|[轩軒]|[庄莊]|[厂廠]|屋|院|城))"
+)
 _CTA = re.compile(
-    r"评论区|評論區|留言|关注|關注|(?:点赞|點讚)(?!\s*(?:茶[楼樓]|餐[厅廳]|[门門]店|店))"
+    rf"评论区|評論區|留言|关注|關注|(?:点赞|點讚)(?!\s*{_VENUE_NAME_SUFFIX})"
     r"|收藏|私信|主页|主頁|预约|預約|领取|領取|点击|點擊"
 )
 
@@ -638,9 +647,10 @@ def _contains_frame8_marker(obj: Any) -> Optional[str]:
         blob = json.dumps(obj, ensure_ascii=False)
     except Exception:
         blob = str(obj)
-    for marker in _GENERIC_FRAME8_MARKERS:
-        if marker in blob:
-            return marker
+    for pat in _GENERIC_PLACEHOLDER_PATTERNS:
+        m = pat.search(blob)
+        if m:
+            return m.group(0)
     return None
 
 
@@ -1580,7 +1590,7 @@ def _extract_trio_diagram(
     gp: Dict[str, Any],
     extra_terms: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """捕获「三元并列 + 反转结果」结构（如 `分工·计酬·监督` -> `一雇人 / ✕ 三样全碎`）。"""
+    """捕获「三元并列 + 反转结果」结构（如 `选品·定价·复购` -> `一提价 / ✕ 三项失衡`）。"""
     clean = re.sub(r"[，。！？、；：,.!?;:\s]+", "", text)
     if len(clean) < 10 or _NEGATION.search(text) or _ordinals(text):
         return None
@@ -2309,7 +2319,7 @@ def _is_trivial_lead_or_ordinal(phrase: str, full_text: str = "") -> bool:
         raw_pairs = _raw_pseg_tokens(p)
         if raw_pairs and all(f in (_NON_ENTITY_POS | {"m", "q", "mq", "v", "vg", "a"}) for _, f in raw_pairs):
             if not any(f in _NOUN_ENTITY_POS for _, f in raw_pairs):
-                # 保留真正包含双字实词的短语（如「点赞茶楼」含「茶楼」n），剔除纯虚词/方位/动词碎片
+                # 保留真正包含双字实词的短语（如「招牌老店」含「老店」n），剔除纯虚词/方位/动词碎片
                 if len(p) <= 3 or all(f in (_NON_ENTITY_POS | {"v", "vg", "a"}) for _, f in raw_pairs):
                     return True
         if len(p) <= 3 and p[-1] in _DANGLING_ASPECT_PARTICLES and not any(f in _NOUN_ENTITY_POS for _, f in pairs):
@@ -3854,7 +3864,7 @@ def _build_cover_and_gbro_spec(
     style_m = re.search(r"(\d+)", str(style_id or "style_01"))
     style_num = int(style_m.group(1)) if style_m else 1
 
-    # 跳过纯自我介绍短开场（如“我系牛哥”），取实质性吸睛句
+    # 跳过纯自我介绍短开场（如“我是小李”），取实质性吸睛句
     hook_cand_sents = list(sentences[:3])
     if (
         len(hook_cand_sents) >= 2

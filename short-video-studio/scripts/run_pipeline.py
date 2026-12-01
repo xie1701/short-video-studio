@@ -14,6 +14,7 @@ short-video-studio 专业制片流水线编排器
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import shutil
@@ -1822,8 +1823,51 @@ def _record_cli_style_choices(
         print(f"[pipeline] [WARN] 命令行风格选择未记录为豁免：{exc}")
 
 
-def _enforce_style_lock(pipeline_dir: Path, allow_deviation: bool = False) -> None:
-    """出片前最后一道闸：未经用户同意，不许偏离所选风格的库标准。
+CREATIVE_MODES: Tuple[str, ...] = ("editorial", "replica")
+PIPELINE_PRESETS: Tuple[str, ...] = ("quick", "editorial", "replica")
+
+
+def _persist_applied_creative_mode(pipeline_dir: Path, creative_mode: str) -> None:
+    """将当前 creative_mode 持久化写入 style_spectrum_applied.json，供下游 QA 与进度卡读取。"""
+    applied_p = pipeline_dir / "style_spectrum_applied.json"
+    if not applied_p.is_file():
+        return
+    eff_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    try:
+        applied_obj = read_json(applied_p)
+    except Exception:
+        return
+    if isinstance(applied_obj, dict) and applied_obj.get("creative_mode") != eff_mode:
+        applied_obj["creative_mode"] = eff_mode
+        write_json(applied_p, applied_obj)
+
+
+def _audit_style_lock_compat(
+    audit_fn: Callable[..., Dict[str, Any]],
+    pipeline_dir: Path,
+    creative_mode: str = "editorial",
+) -> Dict[str, Any]:
+    """通过签名探测安全透传 creative_mode，兼容新旧 style_lock.audit_pipeline。"""
+    try:
+        sig = inspect.signature(audit_fn)
+        params = sig.parameters
+        accepts_creative_mode = (
+            "creative_mode" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_creative_mode = False
+    if accepts_creative_mode:
+        return audit_fn(pipeline_dir, creative_mode=creative_mode)
+    return audit_fn(pipeline_dir)
+
+
+def _enforce_style_lock(
+    pipeline_dir: Path,
+    allow_deviation: bool = False,
+    creative_mode: str = "editorial",
+) -> None:
+    """出片前最后一道闸：按创作模式（editorial 视觉 Design Tokens / replica 1:1 全硬锁）校验风格锁。
 
     用户实测过「Agent 会默认改风格的标准」——放大字号、换颜色、加转场、动 B-roll 比例，
     而且不说。这里在渲染前把「库里写的」和「管线里实际在用的」对撞一次，
@@ -1831,7 +1875,8 @@ def _enforce_style_lock(pipeline_dir: Path, allow_deviation: bool = False) -> No
     """
     from style_lock import audit_pipeline, render_report
 
-    rep = audit_pipeline(pipeline_dir)
+    eff_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    rep = _audit_style_lock_compat(audit_pipeline, pipeline_dir, creative_mode=eff_mode)
     if rep.get("ok"):
         return
     print("\n" + render_report(rep))
@@ -2138,10 +2183,19 @@ def run_visual_to_delivery(
     cover_photo: Optional[Path] = None,
     cover_group_photo: Optional[Path] = None,
     hero_photo: Optional[Path] = None,
-    sfx_mode: str = "legacy",
+    sfx_mode: Optional[str] = None,
     audio_palette: Optional[str] = None,
     mix_profile: Optional[str] = None,
+    creative_mode: str = "editorial",
 ) -> Dict[str, Any]:
+    eff_creative_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    eff_sfx_mode = (
+        str(sfx_mode).strip().lower()
+        if sfx_mode is not None
+        else ("legacy" if eff_creative_mode == "replica" else "editorial")
+    )
+    eff_mix_profile = str(mix_profile or "auto").strip().lower()
+    _persist_applied_creative_mode(pipeline_dir, eff_creative_mode)
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
     # 口播干净度：锁定人声再转写一遍，看还有多少秒对不上成稿（别人的话/废话）。
     # 用户实测过「16-19 秒、35-39 秒还有导演/摄影师的声音」——离线指标全绿也拦不住，
@@ -2224,19 +2278,23 @@ def run_visual_to_delivery(
         step6_kwargs: Dict[str, Any] = dict(
             style_id=style_id, no_flower_text=no_flower_text,
             keep_manual_texts=keep_existing_edl and keep_edl, no_v6_director=no_v6_director,
-            sfx_mode=sfx_mode, audio_palette=audio_palette,
+            sfx_mode=eff_sfx_mode, audio_palette=audio_palette,
         )
         if use_kinetic_stage:
             step6_kwargs["enable_v6_director"] = True
         run_step6(pipeline_dir, **step6_kwargs)
         write_source_review(pipeline_dir)
         run_step7(pipeline_dir, track=track, lut_name=lut_name, style_id=style_id)
-        _enforce_style_lock(pipeline_dir, allow_deviation=allow_style_deviation)
+        _enforce_style_lock(
+            pipeline_dir,
+            allow_deviation=allow_style_deviation,
+            creative_mode=eff_creative_mode,
+        )
         run_step8(
             pipeline_dir,
             licenses_path=licenses_path,
             out_dir=(ws or {}).get("out_dir"),
-            mix_profile=mix_profile,
+            mix_profile=eff_mix_profile,
         )
         run_step9(
             pipeline_dir,
@@ -3028,7 +3086,7 @@ def _finalize_knowledge_animation_qa(
     return qa_payload
 
 
-def main() -> None:
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="short-video-studio 专业端到端流水线编排器 (支持三入口与多账号隔离)")
 
     g_entry = parser.add_argument_group("1. 核心入口与项目定位")
@@ -3043,6 +3101,18 @@ def main() -> None:
         choices=["full", "plan-only", "lock-preview", "reedit-visuals", "relock-voice", "patch-lines", "render-locked", "code-video", "knowledge-animation"],
         default=None,
         help="精细执行动作（plan-only 出确认单 / full 全流程 / patch-lines 改几句 / reedit-visuals 只改画面）",
+    )
+    g_entry.add_argument(
+        "--creative-mode",
+        choices=list(CREATIVE_MODES),
+        default=None,
+        help="创作模式：editorial（默认：风格作视觉 Design Tokens + 元素因果软边界 + 减法混音）| replica（1:1 像素硬锁 + 原草稿 legacy 音效契约）",
+    )
+    g_entry.add_argument(
+        "--preset",
+        choices=list(PIPELINE_PRESETS),
+        default=None,
+        help="快捷高频预设：quick（默认 editorial 快速直出 MP4）| editorial（标准创作模式）| replica（1:1 像素复刻模式）",
     )
     g_entry.add_argument("--track", choices=["store", "creator"], default="store", help="账号轨道：store(门店) / creator(个人博主)")
     g_entry.add_argument("--style-id", help="可选：套用风格谱模板 ID (style_01 ~ style_24)")
@@ -3067,8 +3137,18 @@ def main() -> None:
     g_audio.add_argument("--force-tts", action="store_true", help="强制使用文案生成 TTS 配音")
     g_audio.add_argument("--bgm", help="自定义 BGM 文件路径")
     g_audio.add_argument("--audio-palette", help="指定 editorial 声学套系 palette_id（未传 --bgm 时使用 audio_editorial/bgm/<palette_id>）")
-    g_audio.add_argument("--sfx-mode", choices=["legacy", "editorial"], default="legacy", help="音效模式：legacy（默认）| editorial（克制物理拟音）")
-    g_audio.add_argument("--mix-profile", choices=["auto", "legacy", "editorial"], default="auto", help="混音曲线：auto（默认随 sfx_mode）| legacy | editorial")
+    g_audio.add_argument(
+        "--sfx-mode",
+        choices=["legacy", "editorial"],
+        default=None,
+        help="音效模式：未显式指定时 editorial 模式默认 editorial（克制物理拟音），replica 模式默认 legacy（原草稿音效）",
+    )
+    g_audio.add_argument(
+        "--mix-profile",
+        choices=["auto", "legacy", "editorial"],
+        default="auto",
+        help="混音曲线：auto（默认随 sfx_mode 自动切换 editorial 减法混音 / legacy）| legacy | editorial",
+    )
     g_audio.add_argument("--pause-sec", type=float, help="基准句间停顿，显式值覆盖账号配置 (0.14-0.32s)")
     g_audio.add_argument("--patch-json", help="patch-lines 模式：增量改句 JSON 路径（仅替换指定 sentence_id，不动其余原声）")
     g_audio.add_argument("--dialect", choices=["mandarin", "cantonese", "dialect"], default="mandarin", help="口播语种，用于转写与盲听复核")
@@ -3189,8 +3269,62 @@ def main() -> None:
         default=None,
         help="入口 3 (code-video)：7 大美学视觉预设",
     )
+    return parser
+
+
+def resolve_runtime_modes(args: argparse.Namespace) -> Dict[str, Any]:
+    """统一解析 --preset / --creative-mode / --sfx-mode / --mix-profile 的优先级与默认值。"""
+    preset = getattr(args, "preset", None)
+    explicit_creative = getattr(args, "creative_mode", None)
+    if explicit_creative in CREATIVE_MODES:
+        creative_mode = str(explicit_creative)
+    elif preset == "replica":
+        creative_mode = "replica"
+    else:
+        creative_mode = "editorial"
+
+    explicit_sfx = getattr(args, "sfx_mode", None)
+    if explicit_sfx in ("legacy", "editorial"):
+        sfx_mode = str(explicit_sfx)
+    elif creative_mode == "replica":
+        sfx_mode = "legacy"
+    else:
+        sfx_mode = "editorial"
+
+    mix_profile = str(getattr(args, "mix_profile", "auto") or "auto").strip().lower()
+    if mix_profile not in ("auto", "legacy", "editorial"):
+        mix_profile = "auto"
+    resolved_mix_profile = sfx_mode if mix_profile == "auto" else mix_profile
+
+    exports = getattr(args, "exports", None)
+    if exports is None and preset == "quick":
+        exports = "mp4"
+
+    return {
+        "preset": preset,
+        "creative_mode": creative_mode,
+        "sfx_mode": sfx_mode,
+        "mix_profile": mix_profile,
+        "resolved_mix_profile": resolved_mix_profile,
+        "exports": exports,
+    }
+
+
+def main() -> None:
+    parser = build_argument_parser()
     args = parser.parse_args()
+    runtime_modes = resolve_runtime_modes(args)
+    args.creative_mode = runtime_modes["creative_mode"]
+    args.sfx_mode = runtime_modes["sfx_mode"]
+    args.mix_profile = runtime_modes["mix_profile"]
+    if args.exports is None and runtime_modes["exports"] is not None:
+        args.exports = runtime_modes["exports"]
     non_interactive = bool(args.non_interactive or os.environ.get("SVS_NON_INTERACTIVE") == "1")
+    print(
+        f"[pipeline] 创作模式={args.creative_mode}"
+        + (f" (preset={runtime_modes['preset']})" if runtime_modes.get("preset") else "")
+        + f" | 音效={args.sfx_mode} | 混音={args.mix_profile}->{runtime_modes['resolved_mix_profile']}"
+    )
     if args.mode is None:
         if args.entry == "new":
             args.mode = "plan-only"
@@ -3342,12 +3476,13 @@ def main() -> None:
             j_cut_frames = int(rt_cfg["j_cut_frames"])  # 严格保留 0 帧直切，禁止 `or 3` 吞掉
         if args.mode != "render-locked":
             applied_p = apply_to_pipeline(lib_once, active_style_id, pipeline_dir)
+            applied_obj = read_json(applied_p)
+            applied_obj["creative_mode"] = args.creative_mode
             if args.j_cut_frames is not None or args.subtitle_template or args.lut:
-                applied_obj = read_json(applied_p)
                 applied_obj["subtitle_template"] = subtitle_template
                 applied_obj["lut_file"] = lut_name
                 applied_obj["j_cut_frames"] = j_cut_frames
-                write_json(applied_p, applied_obj)
+            write_json(applied_p, applied_obj)
         if bgm_p is None and not getattr(args, "audio_palette", None):
             try:
                 from vibe_sound import get_style_sound_profile
@@ -3817,6 +3952,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
     elif args.mode == "plan-only":
         if args.entry == "new" and not args.raw_dir:
@@ -3950,6 +4086,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
     else:
         if args.mode in ("full", "lock-preview"):
@@ -4098,6 +4235,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
 
     if res.get("paused_for_director"):

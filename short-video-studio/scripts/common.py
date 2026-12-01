@@ -2318,34 +2318,16 @@ def resolve_render_subtitle_template(
     exact_dur: float,
     base_tpl: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """统一解析渲染/导出端字幕模板（基线 template_config + 运行时 truth_subtitle_patch，含 >=12s 旧产物回退与 kinetic_stage 门控）。"""
+    """统一解析渲染/导出端字幕模板（单一视觉真源：仅采用 templates.json 与 05_subtitles.json 的 template_config，废除旁路覆写）。"""
+    _ = (pkg_data, style_id, exact_dur)
     tpl_id = subs_data.get("template_id") or "style_01"
     if isinstance(base_tpl, dict):
         resolved_base = dict(base_tpl)
     else:
         resolved_base = templates.get(tpl_id) or (next(iter(templates.values())) if templates else {})
-    tpl = (
-        {**resolved_base, **subs_data["template_config"]}
-        if isinstance(subs_data.get("template_config"), dict)
-        else dict(resolved_base)
-    )
-    pkg_dict = pkg_data if isinstance(pkg_data, dict) else {}
-    _ks = pkg_dict.get("kinetic_stage") or {}
-    _ks_blocks_patch = bool(_ks.get("enabled")) and not bool(
-        _ks.get("native_subtitles_active") or (_ks.get("stats") or {}).get("native_subtitles_active")
-    )
-    if not _ks_blocks_patch and not subs_data.get("kinetic_stage_suppressed"):
-        raw_patch = subs_data.get("truth_subtitle_patch")
-        _sub_patch = dict(raw_patch) if isinstance(raw_patch, dict) else {}
-        if not _sub_patch and float(exact_dur or 0.0) >= 12.0:
-            try:
-                from style_visual_truth import get_visual_truth
-                _sub_patch = dict(get_visual_truth(style_id).get("subtitle_patch") or {})
-            except Exception:
-                _sub_patch = {}
-        if _sub_patch:
-            tpl = {**tpl, **_sub_patch}
-    return tpl
+    if isinstance(subs_data.get("template_config"), dict):
+        return {**resolved_base, **subs_data["template_config"]}
+    return dict(resolved_base)
 
 
 def build_subtitle_cache_payload(

@@ -654,7 +654,8 @@ class WaveC4ProDirectorTests(unittest.TestCase):
             paint,
         )
 
-        # --pro-director 原生底字幕激活时，resolve_render_subtitle_template 必须保留 style_11 高对比 truth_subtitle_patch (#FFE14D)
+        # 单一视觉真源契约（Wave 0）：已彻底废除 truth_subtitle_patch 旁路覆写，
+        # --pro-director 原生底字幕激活时，resolve_render_subtitle_template 与 subs["template_config"] / templates["style_11"] 100% 一致
         pdir = self.root / "s11_patch"
         _seed_pro_director_pipeline(pdir, "style_11", track="creator")
         write_json(pdir / "04_edl.json", {
@@ -678,10 +679,12 @@ class WaveC4ProDirectorTests(unittest.TestCase):
         write_json(pdir / "03b_director_plan.json", plan)
         pkg = S6.run_step6(pdir, style_id="style_11", enable_v6_director=True)
         templates = load_subtitle_templates()
+        self.assertEqual(dict(SVT.get_visual_truth("style_11").get("subtitle_patch") or {}), {})
+        self.assertNotIn("truth_subtitle_patch", subs)
         tpl = resolve_render_subtitle_template(subs, pkg, templates, "style_11", exact_dur=10.0)
-        expected_kw = SVT.get_visual_truth("style_11")["subtitle_patch"]["keyword_color"]
-        self.assertEqual(tpl["keyword_color"], expected_kw, tpl)
-        self.assertNotEqual(tpl["keyword_color"].upper(), "#B71C1C")
+        self.assertEqual(tpl, subs["template_config"])
+        self.assertEqual(tpl["keyword_color"], templates["style_11"]["keyword_color"], tpl)
+        self.assertEqual(int(tpl.get("stroke_width") or 0), 0, tpl)
 
 
 if __name__ == "__main__":

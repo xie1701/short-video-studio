@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
-style_visual_truth.py · 24 套风格真母本视觉基因单一真值表（V11.0 逐帧核验纠偏版）
+style_visual_truth.py · 24 套风格真母本视觉基因配方表（单一视觉真源对齐版）
 
 严格对照 24 个原版风格视频（style_01 ~ style_24）全片等距 8 帧亲眼核验重编，
 在不篡改 style_spectrum_library.json 既有字段契约（确保 verify_style_parity 528 项全绿）
 的前提下，为 step4（30fps HTML 真动效面板/纸底大纲/杂志白板/柔和羽化圆窗/打字机/方窗/抠像压巨字）、
 step6（全片常驻真母本顶栏/人设卡/30fps 透明动态花字）及 render_mp4 / motion_html_renderer
 提供高保真、高占比、互不串味的风格视觉配方与商业图解换肤主题。
+
+单一视觉真源约定（Wave 0）：
+- 24 套风格的常规字幕样式（字号、主色/关键词色、无描边 stroke_width=0、阴影与底框）
+  唯一真源为 assets/subtitle_templates/templates.json（与 style_spectrum_library.json 同步）。
+- 本表的 subtitle_patch 统一保持空字典 {}（仅保留键结构以向后兼容既有只读调用方），
+  严禁再向常规字幕注入任何描边、字号、底框或配色旁路覆写。
 """
 
 from __future__ import annotations
@@ -24,14 +30,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
         "overlay_override": "s01_clean_store",
         "diagram_theme": {"light_theme": False, "accent": "#FFE14D", "accent2": "#DC2626", "font_role": "sans"},
         "scene_beats": [],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.16,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F2 · 单层一体化动态花字舞台（style_02 独占）─────────────────────────
     "style_02": {
@@ -114,14 +113,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FDE047",
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-            "dual_line_banner": False,
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 高频黑屏圆角白边方窗 + 顶大黄字 + 人后巨字 + 聚焦方窗（style_04）
     "style_04": {
@@ -174,13 +166,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "stroke_width": 4,
-            "stroke_color": "#111318",
-        },
+        "subtitle_patch": {},
     },
     # ── F1/F4 · 纠偏！胸口暗红描边立体大字 + 纯黑中间画中画 + 胸口大白字（style_05）
     "style_05": {
@@ -222,14 +208,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#E05A47",
-            "keyword_scale": 1.18,
-            "stroke_width": 3,
-            "stroke_color": "#1E1A18",
-        },
+        "subtitle_patch": {},
     },
     # ── F3 · 顶部半透暖金双行宋体 + 人设名片 + 暖金发光金句 + 尾段竖排诗句（style_06）
     "style_06": {
@@ -248,14 +227,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
         "overlay_override": "s06_warm_gold_serif",
         "diagram_theme": {"light_theme": False, "accent": "#F4E2A8", "accent2": "#C88A16", "font_role": "serif_bold"},
         "scene_beats": [],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FAF8F2",
-            "keyword_color": "#F3D37A",
-            "keyword_scale": 1.18,
-            "stroke_width": 3,
-            "stroke_color": "#1C1915",
-        },
+        "subtitle_patch": {},
     },
     # ── F5/F4 · 黑屏柔圆窗大红痛点 + 实拍方窗金数 + 人后顶天亮黄巨字（style_07）
     "style_07": {
@@ -316,14 +288,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFD426",
-            "keyword_scale": 1.16,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F3 · 左上角常驻斜杠双色大标 + 黑底条字幕 + 满屏粗黑边白大字冲击（style_08）
     "style_08": {
@@ -340,13 +305,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
         "overlay_override": "s08_giant_white_impact",
         "diagram_theme": {"light_theme": False, "accent": "#FFE14D", "accent2": "#2563EB", "font_role": "oblique"},
         "scene_beats": [],
-        "subtitle_patch": {
-            "bg_box_color": "#0F1116CC",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.12,
-            "stroke_width": 0,
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 高占比纯黑律政纪实双区（左下柔圆窗 + 上区证据/卷宗/红金法条）（style_09）
     "style_09": {
@@ -412,14 +371,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFD426",
-            "keyword_scale": 1.14,
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F5 · 高频人后顶天大红/纯白巨字 + 黑屏绿标签方窗（style_10）─────────
     "style_10": {
@@ -476,14 +428,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE135",
-            "keyword_scale": 1.14,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F5 · 开场人后满屏大白字 + 黑屏圆窗提问 + 纯黑抠像大红/白字（style_11）
     "style_11": {
@@ -538,14 +483,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.12,
-            "stroke_width": 3,
-            "stroke_color": "#111318",
-        },
+        "subtitle_patch": {},
     },
     # ── F1/F3 · 顶部常驻白+亮黄双行标 + 纯黑顶圆窗 + 胶囊气泡（style_12）───
     "style_12": {
@@ -591,14 +529,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE135",
-            "keyword_scale": 1.18,
-            "stroke_width": 4,
-            "stroke_color": "#0B0B0D",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 反诈黑底红字方窗 + 纯黑头顶大黄标 + 虚化圆窗绕圈问号（style_13）
     "style_13": {
@@ -653,14 +584,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.14,
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 黑底大圆窗设问 + 真打字机引语 + 人后顶天亮黄大标（style_14）─────
     "style_14": {
@@ -719,14 +643,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.15,
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F6 · 重大纠偏！style_15 原母本真魂：纸质感白色大纲清单白板 + 发光大白字
     "style_15": {
@@ -787,16 +704,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.15,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-            "font_size": 58,
-            "max_chars_per_line": 10,
-        },
+        "subtitle_patch": {},
     },
     # ── F5 · 暗调创业重虚化连续真打字机 + 人后暗红巨字（style_16）───────────
     "style_16": {
@@ -853,14 +761,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FDE047",
-            "keyword_scale": 1.14,
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 纯黑柔和羽化圆窗金句 + 双圆角对比卡 + 黑条小字幕（style_17）─────
     "style_17": {
@@ -919,13 +820,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#0C0D12CC",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFDE00",
-            "keyword_scale": 1.14,
-            "stroke_width": 0,
-        },
+        "subtitle_patch": {},
     },
     # ── F5 · 户外顶圆窗红引号 + 重虚化白底红字引号条 + 人后暗红巨字（style_18）
     "style_18": {
@@ -984,14 +879,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE14D",
-            "keyword_scale": 1.14,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 律政商业红黑双区 + 卷宗典籍卡 + 红引号逐句高亮法条（style_19）──
     "style_19": {
@@ -1046,14 +934,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFD426",
-            "keyword_scale": 1.14,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 国风黑底顶大圆窗暖金双行 + 纯黑打字机 + 朱红底白字块（style_20）
     "style_20": {
@@ -1103,15 +984,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFDF7",
-            "keyword_color": "#F3D37A",
-            "keyword_scale": 1.12,
-            "stroke_width": 3,
-            "stroke_color": "#1C1410",
-            "dual_line_banner": False,
-        },
+        "subtitle_patch": {},
     },
     # ── F5 · 剪纸粗白边贴纸 + 荧光黄绿箭头大字 + 黑框人后顶天白巨字（style_21）
     "style_21": {
@@ -1168,14 +1041,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#D9F94D",
-            "keyword_scale": 1.15,
-            "stroke_width": 4,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4/F5 · 人后灰白/暗红巨字 + 左下圆窗亮黄引号警示 + 悬浮概念白卡（style_22）
     "style_22": {
@@ -1229,14 +1095,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#DC2626",
-            "keyword_scale": 1.15,
-            "stroke_width": 3,
-            "stroke_color": "#0A0A0A",
-        },
+        "subtitle_patch": {},
     },
     # ── F4 · 人后巨大暖金单字 + 虚化暗底暖黄诗句剪纸 + 暗化圆窗暖黄金句（style_23）
     "style_23": {
@@ -1298,14 +1157,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FAF8F2",
-            "keyword_color": "#FDE68A",
-            "keyword_scale": 1.10,
-            "stroke_width": 3,
-            "stroke_color": "#1A1815",
-        },
+        "subtitle_patch": {},
     },
     # ── F7 · 高占比浅灰杂志纸底多图测评白板 + 黑底圆角冲击窗 + 竖排大黄字（style_24）
     "style_24": {
@@ -1356,14 +1208,7 @@ STYLE_VISUAL_TRUTH: Dict[str, Dict[str, Any]] = {
                 },
             },
         ],
-        "subtitle_patch": {
-            "bg_box_color": "#00000000",
-            "primary_color": "#FFFFFF",
-            "keyword_color": "#FFE135",
-            "keyword_scale": 1.18,
-            "stroke_width": 4,
-            "stroke_color": "#0B0B0D",
-        },
+        "subtitle_patch": {},
     },
 }
 

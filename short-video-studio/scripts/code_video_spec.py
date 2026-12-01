@@ -36,6 +36,7 @@ from common import (
     write_json,
 )
 from motion_html_renderer import OPUS_PRESET_IDS, normalize_opus_style
+from text_utils import clean_punctuation, cut_at_word_boundary
 
 
 def _resolve_visual_preset(visual_preset: Optional[str]) -> Optional[str]:
@@ -51,10 +52,13 @@ _CLAUSE_BAD_TAIL = set("的嘅地得是系係之把被从向给和与在喺着�
 
 
 def extract_scene_clause(raw_text: str, max_chars: int = 12, min_chars: int = 5) -> str:
-    """从台词或短句中提炼完整语义分句/词界短语，杜绝 [:24] 机械腰斩半词。"""
-    txt = re.sub(r"[“”‘’\"'（）()《》【】\[\]]+", "", str(raw_text or "")).strip()
-    txt = re.sub(r"[，,。！？；;、：:\s]+$", "", txt)
-    txt = re.sub(r"^[，,。！？；;、：:\s]+", "", txt)
+    """从台词或短句中提炼完整语义分句/词界短语，杜绝 [:24] 机械腰斩半词（委托 text_utils）。"""
+    txt = clean_punctuation(
+        raw_text,
+        strip_brackets=True,
+        collapse_spaces=False,
+        edge_chars=" \t\r\n，,。！？；;、：:",
+    )
     if not txt:
         return ""
 
@@ -87,37 +91,16 @@ def extract_scene_clause(raw_text: str, max_chars: int = 12, min_chars: int = 5)
     cand_src = next((c for c in clauses if len(c) > max_chars), clauses[0])
     if len(cand_src) <= max_chars:
         return cand_src
-    try:
-        import jieba  # type: ignore
-        tokens = [t for t in jieba.lcut(cand_src, cut_all=False) if t]
-    except Exception:
-        tokens = re.findall(r"\d+(?:\.\d+)?[%％秒天年个次步条万亿]?|[A-Za-z0-9]+|[\u4e00-\u9fff]", cand_src)
-
-    # 合并紧邻数字与量词单位，防把 "3秒" 切开
-    merged_tokens: List[str] = []
-    i_t = 0
-    while i_t < len(tokens):
-        tok = tokens[i_t]
-        if (
-            tok.isdigit()
-            and i_t + 1 < len(tokens)
-            and re.match(r"^(?:%|％|秒|天|年|个|次|步|条|点|招|万|亿|倍|元|块)$", tokens[i_t + 1])
-        ):
-            merged_tokens.append(tok + tokens[i_t + 1])
-            i_t += 2
-            continue
-        merged_tokens.append(tok)
-        i_t += 1
-
-    acc = ""
-    for tok in merged_tokens:
-        if len(acc) + len(tok) > max_chars:
-            break
-        acc += tok
-    if len(acc) < min_chars:
-        acc = cand_src[:max_chars]
-    while len(acc) > min_chars and acc[-1] in _CLAUSE_BAD_TAIL:
-        acc = acc[:-1]
+    acc = cut_at_word_boundary(
+        cand_src,
+        max_chars,
+        min_chars=min_chars,
+        strip_tail=True,
+        protect_num_units=True,
+        tail_chars=_CLAUSE_BAD_TAIL,
+        tail_words=(),
+        check_zhen=False,
+    )
     return acc.strip() or cand_src[:max_chars]
 
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import inspect
+import json
 import math
 import re
 import secrets
@@ -26,7 +28,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -72,6 +74,22 @@ USER_TYPES = (
 )
 BUDGET = 3
 LOCK_FILENAME = "approval_lock.json"
+MULTIMODAL_AUDIT_FILENAME = "10_multimodal_audit.json"
+MULTIMODAL_AUDIT_PREVIEW_FILENAME = "10_audit_preview.mp4"
+MULTIMODAL_REDLINE_KEYS: Tuple[str, ...] = (
+    "same_scene_consistency",
+    "lip_sync_authenticity",
+    "text_visual_emotion_match",
+    "frame_cleanliness",
+    "pacing_matches_theme",
+)
+MULTIMODAL_REDLINE_LABELS: Dict[str, str] = {
+    "same_scene_consistency": "同场一致性",
+    "lip_sync_authenticity": "真假口型检查",
+    "text_visual_emotion_match": "文图与情绪匹配",
+    "frame_cleanliness": "画面干净度",
+    "pacing_matches_theme": "节奏匹配主题",
+}
 
 TEMP_SUBDIRS = (
     "_render_final",
@@ -155,6 +173,7 @@ DELIVERABLE_SYNC_FILES = (
     "10_action_strips.jpg",
     "10_audit_preview.mp4",
     "10_multimodal_audit.md",
+    "10_multimodal_audit.json",
     "10_code_verify_evidence.json",
     "00_code_spec.json",
     "SPEC.md",
@@ -595,11 +614,238 @@ def verify_lock(pipeline_dir: Path) -> Tuple[int, str, Dict[str, Any]]:
     return 0, f"方案锁有效 (sha={cur[:12]}, 锁定于 {st.get('locked_at')})", st
 
 
+def _normalize_multimodal_redlines(raw_redlines: Any) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """校验并规范化 5 条多模态审片红线：每项必须含 passed(bool)、note(str)、evidence_timestamps(list)。"""
+    errors: List[str] = []
+    mapped: Dict[str, Any] = {}
+    if isinstance(raw_redlines, dict):
+        mapped = dict(raw_redlines)
+    elif isinstance(raw_redlines, list):
+        for idx, item in enumerate(raw_redlines):
+            if not isinstance(item, dict):
+                errors.append(f"redlines[{idx}] 必须为对象")
+                continue
+            key = str(item.get("key") or item.get("id") or "").strip()
+            if not key and idx < len(MULTIMODAL_REDLINE_KEYS):
+                key = MULTIMODAL_REDLINE_KEYS[idx]
+            if key:
+                mapped[key] = item
+    else:
+        return {}, ["redlines 必须为包含 5 条红线的 JSON 对象"]
+
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for key in MULTIMODAL_REDLINE_KEYS:
+        lbl = MULTIMODAL_REDLINE_LABELS.get(key, key)
+        if key not in mapped:
+            errors.append(f"缺少红线项：{lbl}[{key}]")
+            continue
+        entry = mapped[key]
+        if not isinstance(entry, dict):
+            errors.append(f"红线项 {lbl}[{key}] 必须为对象")
+            continue
+        passed_val = entry.get("passed")
+        if type(passed_val) is not bool:
+            errors.append(f"红线项 {lbl}[{key}] 的 passed 必须为布尔值")
+            continue
+        note_val = entry.get("note")
+        if not isinstance(note_val, str):
+            errors.append(f"红线项 {lbl}[{key}] 的 note 必须为字符串")
+            continue
+        ts_val = entry.get("evidence_timestamps")
+        if not isinstance(ts_val, list):
+            errors.append(f"红线项 {lbl}[{key}] 的 evidence_timestamps 必须为列表")
+            continue
+        normalized[key] = {
+            "passed": passed_val,
+            "note": note_val.strip(),
+            "evidence_timestamps": list(ts_val),
+        }
+    return normalized, errors
+
+
+def record_multimodal_audit(
+    pipeline_dir: Path,
+    *,
+    auditor: str,
+    redlines: Any,
+    preview_mp4: Optional[str] = None,
+    output_final_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """落盘结构化整片音画审片回执 10_multimodal_audit.json（绑定成片 SHA-256 与 5 条红线）。"""
+    pipeline_dir = Path(pipeline_dir)
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    auditor_clean = str(auditor or "").strip()
+    if not auditor_clean:
+        raise ValueError("auditor 不能为空，请填写审片模型或审片人标识。")
+
+    final_mp4 = pipeline_dir / "output_final.mp4"
+    if output_final_sha256 and str(output_final_sha256).strip():
+        final_sha = str(output_final_sha256).strip()
+    else:
+        if not final_mp4.is_file():
+            raise FileNotFoundError(f"缺少 {final_mp4.name}，无法绑定审片指纹。")
+        final_sha = sha256_file(final_mp4)
+
+    preview_name = str(preview_mp4 or MULTIMODAL_AUDIT_PREVIEW_FILENAME).strip() or MULTIMODAL_AUDIT_PREVIEW_FILENAME
+    preview_path = Path(preview_name)
+    preview_cand = preview_path if preview_path.is_absolute() else (pipeline_dir / preview_path)
+    preview_sha = sha256_file(preview_cand) if preview_cand.is_file() else None
+
+    normalized, errors = _normalize_multimodal_redlines(redlines)
+    if errors:
+        raise ValueError("多模态审片 5 条红线校验失败：" + "；".join(errors))
+
+    all_passed = all(normalized[k]["passed"] is True for k in MULTIMODAL_REDLINE_KEYS)
+    payload: Dict[str, Any] = {
+        "version": 1,
+        "audited_at": _now_iso(),
+        "output_final_sha256": final_sha,
+        "preview_mp4": preview_name,
+        "preview_mp4_sha256": preview_sha,
+        "auditor": auditor_clean,
+        "all_passed": all_passed,
+        "redlines": normalized,
+    }
+    write_json(pipeline_dir / MULTIMODAL_AUDIT_FILENAME, payload)
+    return payload
+
+
+def validate_multimodal_audit(
+    pipeline_dir: Path,
+    expected_final_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """核验 10_multimodal_audit.json 存在性、output_final_sha256 一致性与 5 条红线全绿。"""
+    pipeline_dir = Path(pipeline_dir)
+    audit_p = pipeline_dir / MULTIMODAL_AUDIT_FILENAME
+    if not audit_p.is_file():
+        return {
+            "passed": False,
+            "errors": [
+                f"缺少结构化整片审片回执 {MULTIMODAL_AUDIT_FILENAME}，"
+                "请先完整观看 10_audit_preview.mp4 并运行 workflow_guard.py record-audit"
+            ],
+            "audit": None,
+            "path": str(audit_p),
+        }
+    try:
+        audit = read_json(audit_p)
+    except Exception as exc:
+        return {
+            "passed": False,
+            "errors": [f"{MULTIMODAL_AUDIT_FILENAME} 读取或解析失败：{exc}"],
+            "audit": None,
+            "path": str(audit_p),
+        }
+    if not isinstance(audit, dict):
+        return {
+            "passed": False,
+            "errors": [f"{MULTIMODAL_AUDIT_FILENAME} 内容必须是 JSON 对象"],
+            "audit": None,
+            "path": str(audit_p),
+        }
+
+    errors: List[str] = []
+    recorded_sha = str(audit.get("output_final_sha256") or "").strip()
+    if not recorded_sha:
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 output_final_sha256")
+    else:
+        expected_sha = str(expected_final_sha256 or "").strip()
+        if not expected_sha and (pipeline_dir / "output_final.mp4").is_file():
+            expected_sha = sha256_file(pipeline_dir / "output_final.mp4")
+        if expected_sha and recorded_sha != expected_sha:
+            errors.append(
+                f"审片回执成片指纹不匹配（audit={recorded_sha[:12]} != final={expected_sha[:12]}），"
+                "成片已变化，请重新完整看片并 record-audit"
+            )
+
+    if not str(audit.get("preview_mp4") or "").strip():
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 preview_mp4")
+    if not str(audit.get("auditor") or "").strip():
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 auditor")
+
+    normalized, redline_errors = _normalize_multimodal_redlines(audit.get("redlines"))
+    errors.extend(redline_errors)
+    if not redline_errors:
+        for key in MULTIMODAL_REDLINE_KEYS:
+            item = normalized[key]
+            if item["passed"] is not True:
+                lbl = MULTIMODAL_REDLINE_LABELS.get(key, key)
+                note_s = f"（{item['note']}）" if item.get("note") else ""
+                errors.append(f"红线未通过：{lbl}[{key}]{note_s}")
+
+    if audit.get("all_passed") is False and not any("红线未通过" in e for e in errors):
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 标记 all_passed=False")
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "audit": audit,
+        "path": str(audit_p),
+    }
+
+
+def _parse_cli_redline_entry(raw: str) -> Tuple[str, Dict[str, Any]]:
+    """解析 CLI 单条红线参数：key=pass|note|00:00,00:12（支持 pass/fail/true/false）。"""
+    text = str(raw or "").strip()
+    if "=" not in text:
+        raise ValueError(f"--redline 格式错误（需 key=pass|note|t1,t2）：{raw}")
+    key, rhs = text.split("=", 1)
+    key = key.strip()
+    if key not in MULTIMODAL_REDLINE_KEYS:
+        raise ValueError(f"未知红线键 {key!r}，可选：{', '.join(MULTIMODAL_REDLINE_KEYS)}")
+    parts = rhs.split("|", 2)
+    status_raw = parts[0].strip().lower()
+    if status_raw in ("pass", "passed", "true", "yes", "1"):
+        passed = True
+    elif status_raw in ("fail", "failed", "false", "no", "0"):
+        passed = False
+    else:
+        raise ValueError(f"红线 {key} 状态必须为 pass/fail/true/false，收到：{parts[0]!r}")
+    note = parts[1].strip() if len(parts) >= 2 else ""
+    ts_list = [t.strip() for t in parts[2].split(",") if t.strip()] if len(parts) >= 3 else []
+    return key, {"passed": passed, "note": note, "evidence_timestamps": ts_list}
+
+
+def _load_cli_redlines(redlines_json: str, redline_entries: List[str]) -> Dict[str, Dict[str, Any]]:
+    """汇总 --redlines-json（文件路径或内联 JSON）与 --redline 命令行逐条覆盖。"""
+    merged: Dict[str, Any] = {}
+    raw_src = str(redlines_json or "").strip()
+    if raw_src:
+        if raw_src.startswith("{") or raw_src.startswith("["):
+            parsed = json.loads(raw_src)
+        else:
+            cand_path = Path(raw_src)
+            if not cand_path.is_file():
+                raise FileNotFoundError(f"找不到 --redlines-json 文件：{cand_path}")
+            parsed = read_json(cand_path)
+        if isinstance(parsed, dict) and isinstance(parsed.get("redlines"), (dict, list)):
+            parsed = parsed["redlines"]
+        if isinstance(parsed, dict):
+            merged.update(parsed)
+        elif isinstance(parsed, list):
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, dict):
+                    raise ValueError(f"--redlines-json 第 {idx} 项必须为对象")
+                key = str(item.get("key") or item.get("id") or "").strip()
+                if not key and idx < len(MULTIMODAL_REDLINE_KEYS):
+                    key = MULTIMODAL_REDLINE_KEYS[idx]
+                if not key:
+                    raise ValueError(f"--redlines-json 第 {idx} 项缺少 key/id")
+                merged[key] = item
+        else:
+            raise ValueError("--redlines-json 必须指向 JSON 对象或包含 redlines 的文件")
+    for entry in redline_entries or []:
+        k, v = _parse_cli_redline_entry(entry)
+        merged[k] = v
+    return merged
+
+
 def approve_final(
     pipeline_dir: Path,
     note: str = "",
     reviewed_checks: tuple[str, ...] = (),
     out_dir: Optional[Path] = None,
+    require_multimodal_audit: Optional[bool] = None,
 ) -> Dict[str, Any]:
     qa_p = pipeline_dir / "10_qa_report.json"
     if not qa_p.is_file():
@@ -636,6 +882,22 @@ def approve_final(
         raise RuntimeError(f"当前 EDL/字幕/包装/音色方案已被修改 (sha={cur_digest[:12]} != 锁={st['plan_sha256'][:12]})，请先重新渲染并质检。")
     if st.get("output_final_sha256") and st["output_final_sha256"] != cur_mp4_sha:
         raise RuntimeError("output_final.mp4 与锁定指纹不一致，禁止人工签字。")
+
+    audit_preview_p = pipeline_dir / MULTIMODAL_AUDIT_PREVIEW_FILENAME
+    need_multimodal_audit = (
+        bool(require_multimodal_audit)
+        if require_multimodal_audit is not None
+        else audit_preview_p.is_file()
+    )
+    audit_report: Optional[Dict[str, Any]] = None
+    if need_multimodal_audit:
+        audit_res = validate_multimodal_audit(pipeline_dir, expected_final_sha256=cur_mp4_sha)
+        if not audit_res["passed"]:
+            raise RuntimeError(
+                "多模态整片审片硬门禁未通过，禁止终审签字：" + "；".join(audit_res["errors"])
+            )
+        audit_report = audit_res["audit"]
+
     if not st.get("plan_sha256"):
         st["plan_sha256"] = cur_digest
         st["locked_at"] = _now_iso()
@@ -647,6 +909,9 @@ def approve_final(
     st["reviewed_checks"] = sorted(set(reviewed_checks))
     st["export_mode"] = qa.get("export_mode", "auto")
     st["required_package_hashes"] = qa.get("required_package_hashes", {})
+    if audit_report is not None:
+        st["multimodal_audit_passed"] = True
+        st["multimodal_auditor"] = audit_report.get("auditor")
     write_json(pipeline_dir / LOCK_FILENAME, st)
 
     qa["approval_status"] = "APPROVED"
@@ -690,6 +955,10 @@ def approve_final(
         if md_p.is_file():
             shutil.copy2(md_p, target_out / "10_qa_report.md")
         updated_out_docs: List[str] = []
+        audit_json_src = pipeline_dir / MULTIMODAL_AUDIT_FILENAME
+        if audit_json_src.is_file():
+            shutil.copy2(audit_json_src, target_out / MULTIMODAL_AUDIT_FILENAME)
+            updated_out_docs.append(MULTIMODAL_AUDIT_FILENAME)
         for prog_fn in ("00_progress_card.json", "00_进度看板.md"):
             prog_src = pipeline_dir / prog_fn
             if prog_src.is_file():
@@ -720,7 +989,7 @@ def approve_final(
             files_map = receipt.setdefault("files", {})
             for doc_name in updated_out_docs:
                 out_doc_p = target_out / doc_name
-                if out_doc_p.is_file() and doc_name in files_map:
+                if out_doc_p.is_file() and (doc_name in files_map or doc_name == MULTIMODAL_AUDIT_FILENAME):
                     files_map[doc_name] = sha256_file(out_doc_p)
             write_json(receipt_p, receipt)
     return st
@@ -1411,6 +1680,36 @@ def _safe_style_label(style_id: str, track: str) -> str:
     return "门店实在实景款" if track == "store" else "个人清亮口播款"
 
 
+def _audit_style_lock_with_applied_mode(
+    audit_fn: Callable[..., Dict[str, Any]],
+    pipeline_dir: Path,
+) -> Dict[str, Any]:
+    """从 style_spectrum_applied.json 读取 creative_mode，并通过签名探测安全透传给 style_lock。"""
+    creative_mode: Optional[str] = None
+    applied_p = Path(pipeline_dir) / "style_spectrum_applied.json"
+    if applied_p.is_file():
+        try:
+            applied_doc = read_json(applied_p)
+            raw_cm = str((applied_doc or {}).get("creative_mode") or "").strip().lower()
+            if raw_cm in ("editorial", "replica"):
+                creative_mode = raw_cm
+        except Exception:
+            creative_mode = None
+    if creative_mode is not None:
+        try:
+            sig = inspect.signature(audit_fn)
+            params = sig.parameters
+            accepts_kw = (
+                "creative_mode" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return audit_fn(pipeline_dir, creative_mode=creative_mode)
+    return audit_fn(pipeline_dir)
+
+
 def render_progress_card(
     pipeline_dir: Path,
     user_type: Optional[str] = None,
@@ -1672,7 +1971,7 @@ def render_progress_card(
         _sid_applied = load_style_applied(pipeline_dir)
         if _sid_applied:
             from style_lock import audit_pipeline as _audit_style_lock
-            _sl = _audit_style_lock(pipeline_dir)
+            _sl = _audit_style_lock_with_applied_mode(_audit_style_lock, pipeline_dir)
             _style_label = _safe_style_label(_sid_applied, eff_track)
             if _sl.get("ok"):
                 _waived = _sl.get("waived") or []
@@ -1759,6 +2058,24 @@ def main() -> None:
     p_ap.add_argument("--out-dir", help="可选：自定义归档 out 目录路径")
     p_ap.add_argument("--note", default="", help="记录实际复核结果。剪映导入请写明版本和检查到的轨道")
     p_ap.add_argument("--reviewed", action="append", default=[], help="已完成的人工检查 ID，可重复传参")
+    p_ap.add_argument(
+        "--require-multimodal-audit",
+        action="store_true",
+        help="强制校验 10_multimodal_audit.json（即使目录无 10_audit_preview.mp4 也要求通过 5 条红线）",
+    )
+
+    p_ra = sub.add_parser("record-audit", help="记录整片多模态音画审片 5 红线结构化回执 (10_multimodal_audit.json)")
+    p_ra.add_argument("--pipeline-dir", required=True, type=Path)
+    p_ra.add_argument("--auditor", required=True, help="审片模型或人工审片人标识")
+    p_ra.add_argument("--preview-mp4", default=MULTIMODAL_AUDIT_PREVIEW_FILENAME, help="审片轻量视频文件名或路径")
+    p_ra.add_argument("--redlines-json", default="", help="5 条红线 JSON 文件路径或内联 JSON 字符串")
+    p_ra.add_argument(
+        "--redline",
+        action="append",
+        default=[],
+        help="逐条录入红线，格式 key=pass|note|00:00,00:12（可重复传参）",
+    )
+    p_ra.add_argument("--output-final-sha256", default="", help="可选：显式指定 output_final.mp4 的 SHA-256")
 
     p_rd = sub.add_parser("replication-diff")
     p_rd.add_argument("--reference", required=True)
@@ -1813,8 +2130,25 @@ def main() -> None:
             note=args.note,
             reviewed_checks=tuple(args.reviewed),
             out_dir=Path(args.out_dir) if args.out_dir else None,
+            require_multimodal_audit=True if args.require_multimodal_audit else None,
         )
         print(f"[workflow] 人工终审签字完成 -> APPROVED (at={st['approved_at']})")
+    elif args.cmd == "record-audit":
+        redlines = _load_cli_redlines(args.redlines_json, list(args.redline or []))
+        rec = record_multimodal_audit(
+            args.pipeline_dir,
+            auditor=args.auditor,
+            redlines=redlines,
+            preview_mp4=args.preview_mp4,
+            output_final_sha256=args.output_final_sha256 or None,
+        )
+        status_tag = "PASS" if rec["all_passed"] else "FAIL"
+        print(
+            f"[workflow] 多模态审片回执已落盘 [{status_tag}] -> {args.pipeline_dir / MULTIMODAL_AUDIT_FILENAME} "
+            f"(sha={rec['output_final_sha256'][:12]}, auditor={rec['auditor']})"
+        )
+        if not rec["all_passed"]:
+            raise SystemExit(2)
     elif args.cmd == "verify-out":
         result = verify_archive(args.out_dir)
         print(result)

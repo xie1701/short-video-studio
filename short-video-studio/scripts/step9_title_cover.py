@@ -61,6 +61,12 @@ from generate_code_broll import resolve_style_palette
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from vision_inspector import compute_laplacian_sharpness, inspect_images, segment_person_mask
+from text_utils import (
+    cut_at_word_boundary as _tu_cut_at_word_boundary,
+    semantic_trim as _tu_semantic_trim,
+    strip_dangling_tail as _tu_strip_dangling_tail,
+    tokenize_zh as _tu_tokenize_zh,
+)
 
 _CTA_STOP_KWS = {"评论区", "点赞", "关注", "私信", "门店地址", "戳链接", "收藏"}
 
@@ -865,97 +871,36 @@ def _recover_complete_clause(
 
 
 def _strip_cover_dangling_tail(text: str, min_len: int = 3) -> str:
-    out = str(text or "")
-    while len(out) > min_len:
-        matched_w = next(
-            (w for w in _COVER_DANGLING_WORDS if out.endswith(w) and len(out) - len(w) >= min_len),
-            None,
-        )
-        if matched_w:
-            out = out[: -len(matched_w)]
-            continue
-        if (
-            len(out) >= min_len + 2
-            and out[-1] in "一二两三四五六七八九十几"
-            and out[-2] in "了有是来去挂铺坐买做说问拍换给打放摆拿"
-        ):
-            out = out[:-1]
-            continue
-        if out[-1] in _COVER_DANGLING_CHARS:
-            out = out[:-1]
-            continue
-        if out[-1] == "真" and len(out) >= 2 and out[-2] not in _COVER_ZHEN_PROTECT_PREV:
-            toks = _tokenize_cover_zh(out)
-            if not toks or toks[-1] == "真":
-                out = out[:-1]
-                continue
-        break
-    return out
+    return _tu_strip_dangling_tail(
+        text,
+        min_len=min_len,
+        tail_chars=_COVER_DANGLING_CHARS,
+        tail_words=_COVER_DANGLING_WORDS,
+        check_dangling_numeral=True,
+        check_zhen=True,
+    )
 
 
 def _tokenize_cover_zh(text: str) -> List[str]:
-    """中文分词并整体保护'3步/3倍'等数字+量词词组不被拆散。"""
-    toks: List[str] = []
-    for part in _COVER_NUM_UNIT_RE.split(str(text or "")):
-        if not part:
-            continue
-        if _COVER_NUM_UNIT_RE.fullmatch(part):
-            toks.append(part)
-            continue
-        try:
-            import jieba  # type: ignore
-            jieba.setLogLevel(60)
-            toks.extend(t for t in jieba.lcut(part) if t.strip())
-        except Exception:
-            toks.extend(re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]{1,2}", part))
-    return toks
+    """中文分词并整体保护'3步/3倍'等数字+量词词组不被拆散（委托 text_utils）。"""
+    return _tu_tokenize_zh(text, protect_num_units=True, hmm=True)
 
 
 def _semantic_phrase_trim(text: str, max_chars: int = 12) -> str:
-    """按标点与完整语义短语边界裁剪封面文案，杜绝机械切片造成半截词/鬼畜截词/副词介词停尾。"""
-    s = re.sub(r"[\[\]【】（）()《》<>\"'“”‘’]+", "", re.sub(r"\s+", " ", str(text or "")))
-    s = s.strip(" ，,。！？!?、；;：:.,~-|…—～·｜")
-    if not s or not re.sub(r"[，,。！？!?、；;：:.,~…—\-｜|\s]+", "", s):
-        return ""
-    if len(s) <= max_chars:
-        return s
-    no_time = _LEADING_TIME_SCENE_PREFIX_RE.sub("", s).strip(" ，,。！？!?、；;：:.,~-|…—～·｜")
-    if no_time and 4 <= len(no_time) <= max_chars:
-        return _strip_cover_dangling_tail(no_time, min_len=3)
-    clauses = [c.strip() for c in re.split(r"[，。！？；：、·｜|]+", s) if c.strip()]
-    if clauses:
-        if len(clauses[0]) <= max_chars:
-            acc = clauses[0]
-            for cl in clauses[1:]:
-                if len(acc) + 1 + len(cl) <= max_chars:
-                    acc = f"{acc}·{cl}"
-                else:
-                    break
-            if len(acc) >= 3:
-                return _strip_cover_dangling_tail(acc, min_len=3)
-        s = clauses[0]
-    if len(s) <= max_chars:
-        return s
-    toks = _tokenize_cover_zh(s)
-    if toks:
-        buf = ""
-        for tk in toks:
-            if len(buf) + len(tk) <= max_chars:
-                buf += tk
-            else:
-                break
-        if len(buf) >= 3:
-            trimmed_tok = _strip_cover_dangling_tail(buf, min_len=3)
-            if (
-                len(trimmed_tok) >= 4
-                and trimmed_tok[-1] in "一二两三四五六七八九十几"
-                and trimmed_tok[-2] in "了有是来去挂铺坐买做说问拍换给打放摆拿"
-            ):
-                trimmed_tok = _strip_cover_dangling_tail(trimmed_tok[:-1], min_len=3)
-            return trimmed_tok
-    # 不得停在虚词、副词、介词或单字碎词上
-    cut = s[:max_chars]
-    return _strip_cover_dangling_tail(cut, min_len=3)
+    """按标点与完整语义短语边界裁剪封面文案，杜绝机械切片造成半截词/副词介词停尾（委托 text_utils）。"""
+    return _tu_semantic_trim(
+        text,
+        max_chars=max_chars,
+        min_chars=3,
+        fallback="",
+        clause_joiner="·",
+        clause_split_re=r"[，。！？；：、·｜|]+",
+        leading_prefix_re=_LEADING_TIME_SCENE_PREFIX_RE,
+        tail_chars=_COVER_DANGLING_CHARS,
+        tail_words=_COVER_DANGLING_WORDS,
+        check_dangling_numeral=True,
+        check_zhen=True,
+    )
 
 
 _COVER_FILLER_KWS = {
@@ -1033,17 +978,17 @@ def _trim_sentence_boundary(text: str, max_chars: int = 28) -> str:
     if acc and len(acc) >= 4:
         return _strip_cover_dangling_tail(acc.rstrip("，,。！？!?；;：:"), min_len=3)
     first_clause = parts[0].strip() if parts else s
-    toks = _tokenize_cover_zh(first_clause)
-    if toks:
-        buf = ""
-        for tk in toks:
-            if len(buf) + len(tk) <= max_chars:
-                buf += tk
-            else:
-                break
-        if len(buf) >= 3:
-            return _strip_cover_dangling_tail(buf, min_len=3)
-    return _strip_cover_dangling_tail(s[:max_chars], min_len=3)
+    return _tu_cut_at_word_boundary(
+        first_clause or s,
+        max_chars,
+        min_chars=3,
+        strip_tail=True,
+        protect_num_units=True,
+        tail_chars=_COVER_DANGLING_CHARS,
+        tail_words=_COVER_DANGLING_WORDS,
+        check_dangling_numeral=True,
+        check_zhen=True,
+    )
 
 
 def _extract_clean_clauses(sentences: List[Dict[str, Any]], max_sentences: int = 6) -> List[str]:
