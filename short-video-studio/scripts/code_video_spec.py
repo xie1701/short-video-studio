@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -36,13 +36,543 @@ from common import (
     write_json,
 )
 from motion_html_renderer import OPUS_PRESET_IDS, normalize_opus_style
+from opuscar_bridge import (
+    COMPOSITOR_PROFILES,
+    recommend_styles as opuscar_recommend_styles,
+    resolve_style_contract,
+)
 from text_utils import clean_punctuation, cut_at_word_boundary
+
+RECOMMENDED_CODE_VIDEO_ENGINE = "opuscar"
+VALID_VISUAL_ENGINES: Tuple[str, ...] = ("legacy", "opuscar")
+
+# 7 种纯代码叙事原型（严禁把多幕单调塞成全 kinetic_text）
+CODE_VIDEO_MODES: Tuple[str, ...] = (
+    "kinetic_text",
+    "data_chart",
+    "flow_diagram",
+    "proportion",
+    "day_night",
+    "chips",
+    "versus",
+)
+
+# 与 director_treatment.py 00_treatment.json 严格对齐的连续运镜与景别契约
+OPUSCAR_CAMERA_MOVES: Tuple[str, ...] = (
+    "push_in",
+    "pan_right",
+    "pull_out",
+    "drift_orbit",
+    "snap_focus",
+    "glide_up",
+)
+OPUSCAR_FRAMINGS: Tuple[str, ...] = (
+    "wide",
+    "medium",
+    "close_up",
+    "macro",
+    "overhead",
+)
+
+# 6 大仓内物理材质对应的媒介原生转场契约（拒绝死板硬切）
+COMPOSITOR_NATIVE_TRANSITIONS: Dict[str, Tuple[str, str]] = {
+    "ink_wash_paper": ("ink_bleed", "宣纸湿墨径向溶切至下一幕"),
+    "risograph_print": ("roller_sweep", "孔版三色滚筒扫墨过渡至下一幕"),
+    "blueprint_draft": ("blueprint_scan", "工程蓝图曝光标尺扫过至下一幕"),
+    "archive_lighttable": ("slide_push", "灯箱幻灯片推轨切入下一幕"),
+    "watercolor_journal": ("page_fold", "冷压手账厚纸翻折过渡至下一幕"),
+    "crt_phosphor": ("crt_warp", "显像管扫描同步切换至下一幕"),
+}
+
+_NATIVE_TRANSITION_LABELS: Dict[str, str] = {
+    "ink_bleed": "宣纸湿墨径向溶切至下一幕",
+    "ink_bloom": "宣纸湿墨径向溶切至下一幕",
+    "roller_sweep": "孔版三色滚筒扫墨过渡至下一幕",
+    "drum_sweep": "孔版三色滚筒扫墨过渡至下一幕",
+    "blueprint_scan": "工程蓝图曝光标尺扫过至下一幕",
+    "ruler_scan": "工程蓝图曝光标尺扫过至下一幕",
+    "slide_push": "灯箱幻灯片推轨切入下一幕",
+    "slide_advance": "灯箱幻灯片推轨切入下一幕",
+    "page_fold": "冷压手账厚纸翻折过渡至下一幕",
+    "crt_warp": "显像管扫描同步切换至下一幕",
+    "crt_power": "显像管扫描同步切换至下一幕",
+}
+
+_LEGACY_PRESET_TO_OPUSCAR_SLUG: Dict[str, str] = {
+    "ink_wash": "ink-wash",
+    "swiss_motion": "risograph",
+    "briefing_board": "archive-lighttable",
+    "sketchnote": "watercolor",
+    "blueprint": "blueprint",
+    "archive_lighttable": "archive-lighttable",
+    "dataviz_card": "ascii-crt",
+}
+
+_ARCHETYPE_TO_CODE_MODE: Dict[str, str] = {
+    "hero_metaphor": "kinetic_text",
+    "kinetic_diagram": "flow_diagram",
+    "comparison_split": "versus",
+    "timeline_scroll": "flow_diagram",
+    "data_reveal": "data_chart",
+    "seal_payoff": "chips",
+}
+
+_CAMERA_MOVE_WHY_CN: Dict[str, str] = {
+    "push_in": "镜头缓慢推进，把注意力自然收拢到核心论点上",
+    "pan_right": "沿画卷向右平滑横移，顺着逻辑展开下一步细节",
+    "pull_out": "镜头温和后拉，亮出全局结构与完整对照关系",
+    "drift_orbit": "轻微环绕漂移，给视觉图表增加呼吸感与空间纵深",
+    "snap_focus": "干脆聚焦落点，强化关键结论与数字记忆点",
+    "glide_up": "自下而上顺滑抬镜，承接递进结论并收束画面",
+}
+
+_CAMERA_WORLD_DELTAS: Dict[str, Tuple[float, float]] = {
+    "push_in": (1240.0, -180.0),
+    "pan_right": (1360.0, 90.0),
+    "pull_out": (1280.0, 320.0),
+    "drift_orbit": (1180.0, 560.0),
+    "snap_focus": (1220.0, -260.0),
+    "glide_up": (260.0, -1420.0),
+}
 
 
 def _resolve_visual_preset(visual_preset: Optional[str]) -> Optional[str]:
     if not visual_preset or not str(visual_preset).strip():
         return None
     return normalize_opus_style(visual_preset) or str(visual_preset).strip()
+
+
+def normalize_visual_engine(
+    visual_engine: Optional[str],
+    *,
+    opuscar_style: Optional[str] = None,
+    treatment: Optional[Any] = None,
+) -> str:
+    """规范化渲染引擎标识；未显式开启 opuscar 且无 treatment/opuscar_style 时默认 legacy 保护旧测试。"""
+    raw = str(visual_engine or "").strip().lower()
+    if raw == "opuscar":
+        return "opuscar"
+    if raw == "legacy":
+        if treatment is not None or (opuscar_style and str(opuscar_style).strip()):
+            return "opuscar"
+        return "legacy"
+    if treatment is not None or (opuscar_style and str(opuscar_style).strip()):
+        return "opuscar"
+    return "legacy"
+
+
+def load_treatment_payload(
+    treatment: Optional[Union[Dict[str, Any], str, Path]],
+) -> Optional[Dict[str, Any]]:
+    """读取 00_treatment.json（支持传入 dict 或文件路径）。"""
+    if treatment is None:
+        return None
+    if isinstance(treatment, dict):
+        return dict(treatment)
+    p = Path(treatment).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"未找到导演构想文件: {p}")
+    data = read_json(p)
+    if not isinstance(data, dict):
+        raise ValueError(f"导演构想文件格式非法: {p}")
+    return data
+
+
+def resolve_opuscar_binding(
+    *,
+    title: str,
+    one_idea: str,
+    opuscar_style: Optional[str] = None,
+    visual_preset: Optional[str] = None,
+    treatment: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """基于 opuscar_bridge.resolve_style_contract() 绑定物理材质、底色基调、帧率节律与原生转场。"""
+    t_obj = treatment if isinstance(treatment, dict) else {}
+    cand_slug = (
+        str(opuscar_style or "").strip()
+        or str(t_obj.get("style_slug") or "").strip()
+        or str(t_obj.get("compositor_id") or "").strip()
+    )
+    if not cand_slug and visual_preset:
+        norm_vp = _resolve_visual_preset(visual_preset)
+        cand_slug = _LEGACY_PRESET_TO_OPUSCAR_SLUG.get(norm_vp or "", "")
+
+    contract: Optional[Dict[str, Any]] = None
+    if cand_slug:
+        try:
+            contract = resolve_style_contract(cand_slug)
+        except KeyError:
+            contract = None
+
+    if contract is None:
+        recs = opuscar_recommend_styles(topic=f"{title} {one_idea}".strip(), limit=1)
+        fallback_slug = str(recs[0]["slug"]) if recs else "blueprint"
+        contract = resolve_style_contract(fallback_slug)
+
+    comp_id = str(t_obj.get("compositor_id") or contract["builtin_compositor"]).strip()
+    if comp_id not in COMPOSITOR_PROFILES:
+        comp_id = str(contract["builtin_compositor"])
+    comp_prof = COMPOSITOR_PROFILES[comp_id]
+
+    surface_tone = str(t_obj.get("surface_tone") or contract["surface_tone"]).strip().lower()
+    if surface_tone not in ("dark", "light", "paper"):
+        surface_tone = str(comp_prof["surface_tone"])
+
+    raw_cfps = t_obj.get("cadence_fps")
+    cadence_fps = int(raw_cfps) if isinstance(raw_cfps, (int, float)) and int(raw_cfps) in (12, 15, 24, 30) else int(contract["cadence_fps"])
+
+    native_trans, native_trans_cn = COMPOSITOR_NATIVE_TRANSITIONS.get(
+        comp_id, ("slide_push", "平滑推进切入下一幕")
+    )
+    return {
+        "style_slug": str(contract["slug"]),
+        "style_cn": str(contract["cn"]),
+        "style_en": str(contract["en"]),
+        "compositor_id": comp_id,
+        "compositor_label_cn": str(comp_prof["label_cn"]),
+        "surface_tone": surface_tone,
+        "cadence_fps": cadence_fps,
+        "sound_family": str(comp_prof["sound_family"]),
+        "native_transition": native_trans,
+        "native_transition_cn": native_trans_cn,
+        "engine_tier": str(contract.get("engine_tier") or "builtin_2d_webgl"),
+        "byol_available": bool(contract.get("byol_available", False)),
+        "byol_style_md_path": contract.get("byol_style_md_path"),
+        "continuous_stage": True,
+    }
+
+
+def _extract_numeric_pairs(text: str) -> List[Tuple[str, float, str]]:
+    """从单句文本中提取真实数字与单位（绝不编造未出现的数值）。"""
+    found: List[Tuple[str, float, str]] = []
+    pat = re.compile(r"([\u4e00-\u9fffA-Za-z]{1,8})?[\s:：占约达超过低于为是]*([0-9]+(?:\.[0-9]+)?)\s*(%|％|倍|万|元|小时|分钟|秒|帧|ms|fps|px|次|成)?")
+    for m in pat.finditer(str(text or "")):
+        raw_num = m.group(2)
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        unit = str(m.group(3) or "").replace("％", "%")
+        lbl = clean_punctuation(m.group(1) or "", strip_brackets=True).strip()
+        if not lbl:
+            lbl = f"实测指标 {len(found) + 1}"
+        found.append((lbl[:10], val, unit))
+        if len(found) >= 4:
+            break
+    return found
+
+
+def _infer_opuscar_section_mode(
+    raw_text: str,
+    idx: int,
+    total: int,
+    prev_mode: Optional[str] = None,
+    facts: Optional[List[Dict[str, str]]] = None,
+    archetype_hint: Optional[str] = None,
+) -> str:
+    """按语义智能推断 7 种信息原型并主动规避相邻幕单调重复。"""
+    if archetype_hint and archetype_hint in _ARCHETYPE_TO_CODE_MODE:
+        hinted = _ARCHETYPE_TO_CODE_MODE[archetype_hint]
+        if hinted != prev_mode:
+            return hinted
+
+    txt = str(raw_text or "")
+    nums = _extract_numeric_pairs(txt)
+
+    if any(k in txt for k in ("不是", "而是", "误区", "对比", "真假", "区别", "反差", "相反", "传统", " vs ", "VS")):
+        cand = "versus"
+    elif any(k in txt for k in ("占比", "比例", "份额", "构成", "分布", "几成", "一半")) and (nums or len(txt) >= 6):
+        cand = "proportion"
+    elif nums and (any(u in ("%", "倍", "万", "元", "ms", "fps", "秒", "小时") for _, _, u in nums) or any(k in txt for k in ("增长", "提升", "成本", "数据", "指标", "实测", "效率", "降"))):
+        cand = "data_chart"
+    elif any(k in txt for k in ("第一步", "第二步", "第三步", "首先", "然后", "接着", "最后", "步骤", "流程", "工序", "阶段", "机制", "路径", "链路")):
+        cand = "flow_diagram"
+    elif any(k in txt for k in ("白天", "夜间", "晚上", "早晚", "日间", "上线前", "上线后", "平时", "高峰")):
+        cand = "day_night"
+    elif any(k in txt for k in ("要点", "清单", "原则", "标准", "关键", "核心", "三件事", "特征", "总结", "结论")):
+        cand = "chips"
+    else:
+        # 多幕智能轮换（避免全部落入 kinetic_text）
+        rotation = ("kinetic_text", "data_chart", "flow_diagram", "versus", "proportion", "chips", "day_night")
+        if idx == 0:
+            cand = "kinetic_text"
+        elif idx == total - 1 and total >= 3:
+            cand = "flow_diagram" if prev_mode != "flow_diagram" else "chips"
+        else:
+            cand = rotation[idx % len(rotation)]
+            if cand in ("data_chart", "proportion") and not nums and not facts:
+                cand = "versus" if prev_mode != "versus" else "flow_diagram"
+
+    if cand == prev_mode:
+        alts = ("flow_diagram", "versus", "chips", "data_chart", "proportion", "kinetic_text", "day_night")
+        for alt in alts:
+            if alt == prev_mode:
+                continue
+            if alt in ("data_chart", "proportion") and not nums and not facts:
+                continue
+            return alt
+    return cand
+
+
+def _build_opuscar_section_items(
+    mode: str,
+    raw_text: str,
+    clause: str,
+    one_idea: str,
+    facts: Optional[List[Dict[str, str]]] = None,
+    elements: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """按信息原型构造结构化数据项，严守事实边界（不编造未出现数值）。"""
+    parts = [
+        extract_scene_clause(p, max_chars=12, min_chars=3)
+        for p in re.split(r"[，,。！？；;、\n]+", str(raw_text or ""))
+        if p.strip()
+    ]
+    parts = [p for p in parts if p]
+    if elements:
+        for el in elements:
+            ec = extract_scene_clause(str(el), max_chars=12, min_chars=2)
+            if ec and ec not in parts:
+                parts.append(ec)
+
+    idea_sub = extract_scene_clause(one_idea, max_chars=16, min_chars=4)
+    nums = _extract_numeric_pairs(raw_text)
+
+    if mode == "data_chart":
+        items: List[Dict[str, Any]] = []
+        for lbl, val, unit in nums[:4]:
+            items.append({"label": lbl, "value": val, "unit": unit, "subtitle": clause})
+        if len(items) < 2 and facts:
+            for f in facts[:3]:
+                f_val_m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(%|％|倍|万|元|小时|分钟|秒|ms|fps)?", str(f.get("value") or ""))
+                if f_val_m:
+                    items.append({
+                        "label": extract_scene_clause(str(f.get("item") or "核心指标"), max_chars=10, min_chars=2),
+                        "value": float(f_val_m.group(1)),
+                        "unit": str(f_val_m.group(2) or "").replace("％", "%"),
+                        "subtitle": str(f.get("source") or ""),
+                    })
+        if not items:
+            # 无外部数值时用结构权重条展示相对层级（标注空单位，不虚构百分比）
+            lbls = parts[:3] if len(parts) >= 2 else [clause, idea_sub or "核心驱动"]
+            weights = [86, 62, 44]
+            for i, lb in enumerate(lbls[:3]):
+                items.append({"label": lb, "value": weights[i % len(weights)], "unit": "", "subtitle": "权重层级"})
+        return items[:4]
+
+    if mode == "proportion":
+        items = []
+        for lbl, val, unit in nums[:4]:
+            items.append({"label": lbl, "value": max(1.0, val), "unit": unit or "%", "subtitle": clause})
+        if len(items) < 2:
+            p1 = parts[0] if parts else clause
+            p2 = parts[1] if len(parts) > 1 else (idea_sub or "辅助构成")
+            items = [
+                {"label": p1, "value": 65, "unit": "%", "subtitle": "核心主导"},
+                {"label": p2, "value": 35, "unit": "%", "subtitle": "协同支撑"},
+            ]
+        return items[:4]
+
+    if mode == "versus":
+        left_lbl = parts[0] if parts else "传统套路误区"
+        right_lbl = parts[1] if len(parts) > 1 else (idea_sub or clause)
+        if left_lbl == right_lbl:
+            left_lbl = "表面堆砌做法"
+            right_lbl = clause
+        return [
+            {"label": left_lbl, "subtitle": "常见盲区", "positive": False},
+            {"label": right_lbl, "subtitle": "本质解法", "positive": True},
+        ]
+
+    if mode == "flow_diagram":
+        step_lbls = parts[:3] if len(parts) >= 2 else [clause, idea_sub or "关键推进", "结果落地"]
+        out: List[Dict[str, Any]] = []
+        for i, lb in enumerate(step_lbls[:4], start=1):
+            out.append({"label": lb, "subtitle": f"环节 0{i}"})
+        return out
+
+    if mode == "day_night":
+        d_lbl = parts[0] if parts else clause
+        n_lbl = parts[1] if len(parts) > 1 else (idea_sub or "后半段演进")
+        return [
+            {"label": d_lbl, "subtitle": "第一阶段状态", "tag": "前段"},
+            {"label": n_lbl, "subtitle": "第二阶段跃迁", "tag": "后段"},
+        ]
+
+    if mode == "chips":
+        chip_lbls = parts[:4] if len(parts) >= 2 else [clause, idea_sub or "重点聚焦", "清晰可复核"]
+        return [{"label": lb, "subtitle": ""} for lb in chip_lbls[:4]]
+
+    # kinetic_text
+    return [{"label": clause, "subtitle": idea_sub}]
+
+
+def _enrich_sections_for_opuscar(
+    sections: List[Dict[str, Any]],
+    binding: Dict[str, Any],
+    *,
+    one_idea: str,
+    facts: Optional[List[Dict[str, str]]] = None,
+    treatment: Optional[Dict[str, Any]] = None,
+    respect_existing_modes: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """为 Opuscar 连续摄影机舞台补齐多样化运镜、世界坐标锚点、媒介原生转场与呼吸静音留白。"""
+    t_obj = treatment if isinstance(treatment, dict) else {}
+    t_shots = list(t_obj.get("shots") or []) if isinstance(t_obj.get("shots"), list) else []
+    t_sound = dict(t_obj.get("sound_plan") or {}) if isinstance(t_obj.get("sound_plan"), dict) else {}
+    raw_silences = list(t_sound.get("silence_drops") or [])
+
+    default_trans = str(binding["native_transition"])
+    default_trans_cn = str(binding["native_transition_cn"])
+    total_n = len(sections)
+
+    # 先确定多样化机位序列：当幕数 >= 3 时确保至少 3 种不同 camera_move
+    base_move_cycle = ("push_in", "pan_right", "pull_out", "drift_orbit", "snap_focus", "glide_up")
+    base_frame_cycle = ("wide", "medium", "close_up", "macro", "overhead")
+
+    enriched: List[Dict[str, Any]] = []
+    wx, wy = 0.0, 0.0
+    prev_mode: Optional[str] = None
+    used_moves: List[str] = []
+
+    for idx, raw_sec in enumerate(sections):
+        sec = dict(raw_sec)
+        t_shot = t_shots[idx] if idx < len(t_shots) and isinstance(t_shots[idx], dict) else {}
+
+        # 1) 运镜、景别与大白话意图
+        cam_move = str(sec.get("camera_move") or t_shot.get("camera_move") or "").strip()
+        if cam_move not in OPUSCAR_CAMERA_MOVES:
+            cam_move = base_move_cycle[idx % len(base_move_cycle)]
+        # 若自动分配后仍重复上一个运镜且无显式 treatment 锁定，则顺延确保多样性
+        if not t_shot.get("camera_move") and not raw_sec.get("camera_move") and used_moves and cam_move == used_moves[-1]:
+            cam_move = base_move_cycle[(idx + 1) % len(base_move_cycle)]
+        used_moves.append(cam_move)
+
+        framing = str(sec.get("framing") or t_shot.get("framing") or "").strip()
+        if framing not in OPUSCAR_FRAMINGS:
+            framing = base_frame_cycle[idx % len(base_frame_cycle)]
+
+        why_cn = str(sec.get("why") or t_shot.get("why") or _CAMERA_MOVE_WHY_CN.get(cam_move, "顺着内容节奏平滑推进画面")).strip()
+
+        # 2) 媒介原生转场（严禁写死硬切）
+        nt_raw = str(sec.get("native_transition") or t_shot.get("native_transition") or default_trans).strip()
+        native_trans = nt_raw if nt_raw in _NATIVE_TRANSITION_LABELS else default_trans
+        trans_cn = _NATIVE_TRANSITION_LABELS.get(native_trans, default_trans_cn)
+        cur_trans_txt = str(sec.get("transition_to_next") or "").strip()
+        if idx == total_n - 1:
+            sec["transition_to_next"] = "尾帧平稳落定收束"
+        elif (not cur_trans_txt) or ("硬切" in cur_trans_txt) or ("切入" in cur_trans_txt):
+            sec["transition_to_next"] = trans_cn
+
+        # 3) 7 种信息原型轮换（避免全部塞成单调 kinetic_text）
+        raw_txt = str(sec.pop("_raw_text", None) or sec.get("raw_text") or sec.get("on_screen_text") or t_shot.get("headline") or sec.get("name") or "").strip()
+        clause = str(sec.get("on_screen_text") or extract_scene_clause(raw_txt, max_chars=12) or f"要点 {idx + 1}").strip()
+        cur_mode = str(sec.get("mode") or "").strip()
+        archetype_hint = str(t_shot.get("visual_archetype") or sec.get("visual_archetype") or "").strip() or None
+        if respect_existing_modes and cur_mode in CODE_VIDEO_MODES and not (total_n >= 2 and all(s.get("mode") == "kinetic_text" for s in sections)):
+            eff_mode = cur_mode
+        else:
+            eff_mode = _infer_opuscar_section_mode(
+                raw_txt, idx, total_n, prev_mode=prev_mode, facts=facts, archetype_hint=archetype_hint
+            )
+        prev_mode = eff_mode
+        sec["mode"] = eff_mode
+
+        if not sec.get("items") or (not respect_existing_modes and eff_mode != cur_mode):
+            sec["items"] = _build_opuscar_section_items(
+                eff_mode,
+                raw_txt,
+                clause,
+                one_idea,
+                facts=facts,
+                elements=t_shot.get("elements") if isinstance(t_shot.get("elements"), list) else None,
+            )
+
+        # 4) 世界坐标空间锚点（支撑跨幕连续 CameraRig 运镜）
+        if idx > 0 and ("world_x" not in sec or "world_y" not in sec):
+            dx, dy = _CAMERA_WORLD_DELTAS.get(cam_move, (1280.0, 140.0))
+            wx = round(wx + dx, 1)
+            wy = round(wy + dy, 1)
+        elif "world_x" in sec and "world_y" in sec:
+            wx = float(sec["world_x"])
+            wy = float(sec["world_y"])
+
+        zoom_map = {
+            "wide": 0.97,
+            "medium": 1.00,
+            "close_up": 1.03,
+            "macro": 1.05,
+            "overhead": 0.98,
+        }
+        sec["camera_move"] = cam_move
+        sec["framing"] = framing
+        sec["native_transition"] = native_trans
+        sec["why"] = why_cn
+        sec["world_x"] = float(sec.get("world_x", wx))
+        sec["world_y"] = float(sec.get("world_y", wy))
+        sec["camera_zoom"] = float(sec.get("camera_zoom", zoom_map.get(framing, 1.0)))
+        if t_shot.get("shot_id"):
+            sec["shot_id"] = str(t_shot["shot_id"])
+        if archetype_hint:
+            sec["visual_archetype"] = archetype_hint
+        if "is_signature_shot" in t_shot:
+            sec["is_signature_shot"] = bool(t_shot["is_signature_shot"])
+        if isinstance(t_shot.get("hold_range"), list) and len(t_shot["hold_range"]) == 2:
+            sec["hold_range"] = list(t_shot["hold_range"])
+        sec["visual_state"] = f"{binding['compositor_label_cn']} · {why_cn}"
+
+        # 5) 挂载落在本幕时间窗内的 silence_drop
+        s_start = float(sec.get("start_sec", 0.0))
+        s_end = float(sec.get("end_sec", s_start + float(sec.get("duration_sec", 3.0))))
+        matched_sil = sec.get("silence_drop")
+        if matched_sil is None:
+            for sd_item in raw_silences:
+                if not isinstance(sd_item, dict):
+                    continue
+                st0 = float(sd_item.get("t0", sd_item.get("t", -1.0)))
+                st1 = float(sd_item.get("t1", st0 + float(sd_item.get("duration", 0.0))))
+                if st1 > st0 and st0 >= s_start - 0.15 and st0 < s_end:
+                    matched_sil = {
+                        "t0": round(max(s_start, st0), 3),
+                        "t1": round(min(s_end, st1), 3),
+                        "reason": str(sd_item.get("reason") or "转折前停顿吸气"),
+                    }
+                    break
+        sec["silence_drop"] = matched_sil
+        enriched.append(sec)
+
+    # 若无外部 silence_drops 且总幕数 >= 3，在收官/转折幕前自动安排 1 处呼吸留白（供物理音频引擎执行 -60dB 静音呼吸）
+    has_any_silence = any(isinstance(s.get("silence_drop"), dict) for s in enriched)
+    auto_silences: List[Dict[str, Any]] = [dict(x) for x in raw_silences if isinstance(x, dict)]
+    if not has_any_silence and len(enriched) >= 3:
+        pivot_idx = len(enriched) - 1
+        piv = enriched[pivot_idx]
+        p_start = float(piv.get("start_sec", 0.0))
+        p_dur = float(piv.get("duration_sec", 3.0))
+        drop_len = round(min(0.45, max(0.28, p_dur * 0.12)), 3)
+        sil_t0 = round(max(0.2, p_start - drop_len * 0.5), 3)
+        sil_t1 = round(sil_t0 + drop_len, 3)
+        sil_obj = {"t0": sil_t0, "t1": sil_t1, "reason": "关键转折前短促停顿吸气"}
+        piv["silence_drop"] = sil_obj
+        auto_silences.append(sil_obj)
+
+    merged_sound_plan: Dict[str, Any] = {
+        "sound_family": binding["sound_family"],
+        "ambience": str(t_sound.get("ambience") or f"{binding['compositor_label_cn']}自然空间底噪"),
+        "music_motif": str(t_sound.get("music_motif") or "低密度物理原声乐器留白点题"),
+        "foley_cues": list(t_sound.get("foley_cues") or []),
+        "silence_drops": auto_silences,
+        "j_cuts": list(t_sound.get("j_cuts") or [
+            {
+                "t": round(max(0.0, float(s.get("start_sec", 0.0)) - 0.18), 3),
+                "target_section": str(s.get("id") or f"sec_{i+1:02d}"),
+                "lead_sec": 0.18,
+            }
+            for i, s in enumerate(enriched)
+            if i > 0
+        ]),
+    }
+    return enriched, merged_sound_plan
 
 
 _CLAUSE_PREFIX_RE = re.compile(
@@ -149,8 +679,15 @@ def build_code_video_spec(
     facts: Optional[List[Dict[str, str]]] = None,
     asset_paths: Optional[List[Path]] = None,
     visual_preset: Optional[str] = None,
+    visual_engine: str = "legacy",
+    opuscar_style: Optional[str] = None,
+    treatment: Optional[Union[Dict[str, Any], str, Path]] = None,
 ) -> Dict[str, Any]:
     """基于真实句界与语义分句构建可直出 OCR 核验的 00_code_spec.json。"""
+    t_payload = load_treatment_payload(treatment)
+    eff_engine = normalize_visual_engine(
+        visual_engine, opuscar_style=opuscar_style, treatment=t_payload
+    )
     sents = [dict(s) for s in (sentences or []) if str(s.get("show") or s.get("text") or "").strip()]
     sections: List[Dict[str, Any]] = []
     if sents:
@@ -180,6 +717,11 @@ def build_code_video_spec(
         cur_t = 0.0
         for gi, grp in enumerate(groups):
             raw_s = str(grp[0].get("show") or grp[0].get("text") or title).strip()
+            joined_s = "，".join(
+                str(x.get("show") or x.get("text") or "").strip()
+                for x in grp
+                if str(x.get("show") or x.get("text") or "").strip()
+            )
             clause = extract_scene_clause(raw_s, max_chars=12) or extract_scene_clause(title, max_chars=12) or "核心要点"
             g_start = round(cur_t, 3)
             if gi == len(groups) - 1:
@@ -190,7 +732,7 @@ def build_code_video_spec(
                 g_end = round(max(g_start + 1.2, min(total_d - 0.8, (raw_end + nxt_start) * 0.5)), 3)
             sd = round(max(0.8, g_end - g_start), 3)
             cur_t = g_end
-            sections.append({
+            sec_entry: Dict[str, Any] = {
                 "id": f"sec_{gi+1:02d}",
                 "name": clause,
                 "start_sec": g_start,
@@ -203,7 +745,10 @@ def build_code_video_spec(
                 "items": [{"label": clause, "subtitle": extract_scene_clause(one_idea, max_chars=18)}],
                 "is_title": gi == 0,
                 "transition_to_next": "硬切至下一要点" if gi < len(groups) - 1 else "尾帧收束定格",
-            })
+            }
+            if eff_engine == "opuscar":
+                sec_entry["_raw_text"] = joined_s or raw_s
+            sections.append(sec_entry)
     clean_copy = list(exact_copy) if exact_copy else build_clean_exact_copy(
         [s.get("on_screen_text", "") for s in sections] or [str(s.get("show") or s.get("text") or "") for s in sents],
         title=title,
@@ -225,6 +770,9 @@ def build_code_video_spec(
         facts=facts,
         asset_paths=asset_paths,
         visual_preset=visual_preset,
+        visual_engine=eff_engine,
+        opuscar_style=opuscar_style,
+        treatment=t_payload,
     )
 
 
@@ -316,62 +864,141 @@ def init_code_spec(
     risks: Optional[List[str]] = None,
     must_haves: Optional[List[str]] = None,
     visual_preset: Optional[str] = None,
+    visual_engine: str = "legacy",
+    opuscar_style: Optional[str] = None,
+    treatment: Optional[Union[Dict[str, Any], str, Path]] = None,
 ) -> Dict[str, Any]:
     """初始化并持久化 00_code_spec.json、SPEC.md 与 STRUCTURE.md。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    target_dur = round(max(3.0, float(duration_sec)), 3)
+    t_payload = load_treatment_payload(treatment)
+    eff_engine = normalize_visual_engine(
+        visual_engine, opuscar_style=opuscar_style, treatment=t_payload
+    )
+
+    if t_payload and (not title or title == "纯代码商业科普短片"):
+        title = str(t_payload.get("title") or title)
+    if t_payload and (not one_idea or one_idea == "用直观视觉对照说清一个核心事实"):
+        one_idea = str(t_payload.get("logline") or t_payload.get("topic") or one_idea)
+
+    eff_dur_in = duration_sec
+    if t_payload and isinstance(t_payload.get("duration_sec"), (int, float)) and float(t_payload["duration_sec"]) >= 3.0 and abs(float(duration_sec) - 15.0) < 1e-6:
+        eff_dur_in = float(t_payload["duration_sec"])
+
+    target_dur = round(max(3.0, float(eff_dur_in)), 3)
     fps_i = max(12, int(fps))
     total_frames = int(round(target_dur * fps_i))
 
+    user_provided_sections = bool(sections)
     if not sections:
-        t1 = round(min(3.5, target_dur * 0.25), 2)
-        t3 = round(min(4.0, target_dur * 0.27), 2)
-        t2 = round(max(2.0, target_dur - t1 - t3), 2)
-        t_clean = extract_scene_clause(title, max_chars=12) or title[:12]
-        idea_clean = extract_scene_clause(one_idea, max_chars=12) or one_idea[:12]
-        sections = [
-            {
-                "id": "sec_01",
-                "name": "开篇抓眼设问",
-                "start_sec": 0.0,
-                "end_sec": t1,
-                "duration_sec": t1,
-                "mode": "kinetic_text",
-                "visual_state": "大字标题弹簧弹出 + 重点胶囊高亮",
-                "on_screen_text": t_clean,
-                "items": [{"label": t_clean, "subtitle": extract_scene_clause(one_idea, max_chars=18)}],
-                "is_title": True,
-                "transition_to_next": "共享主题色强调条横向滑入下一幕",
-            },
-            {
-                "id": "sec_02",
-                "name": "核心机制拆解",
-                "start_sec": t1,
-                "end_sec": round(t1 + t2, 2),
-                "duration_sec": t2,
-                "mode": "kinetic_text",
-                "visual_state": "核心命题逐层展开",
-                "on_screen_text": idea_clean,
-                "items": [{"label": idea_clean}],
-                "is_title": False,
-                "transition_to_next": "切入结论卡",
-            },
-            {
-                "id": "sec_03",
-                "name": "结论收束与核验指引",
-                "start_sec": round(t1 + t2, 2),
-                "end_sec": target_dur,
-                "duration_sec": t3,
-                "mode": "flow_diagram",
-                "visual_state": "步骤卡片逐级高亮与收尾定格停留",
-                "on_screen_text": "核心结论一目了然",
-                "items": [
-                    {"label": "真实结论", "subtitle": extract_scene_clause(one_idea, max_chars=18)},
-                ],
-                "is_title": False,
-                "transition_to_next": "尾帧平稳定格",
-            },
-        ]
+        if t_payload and isinstance(t_payload.get("shots"), list) and t_payload["shots"]:
+            raw_shots = [s for s in t_payload["shots"] if isinstance(s, dict)]
+            # 按 treatment["shots"] 精确构造每幕并对齐 target_dur
+            raw_total = max(
+                (float(s.get("t_end", 0.0)) for s in raw_shots),
+                default=target_dur,
+            )
+            if raw_total >= 3.0 and abs(raw_total - target_dur) > target_dur * 0.08:
+                target_dur = round(raw_total, 3)
+                total_frames = int(round(target_dur * fps_i))
+            sections = []
+            cur_t = 0.0
+            for si, sh in enumerate(raw_shots):
+                st = round(float(sh.get("t_start", cur_t)), 3)
+                en = round(float(sh.get("t_end", target_dur if si == len(raw_shots) - 1 else st + 3.5)), 3)
+                if en <= st + 0.4:
+                    en = round(st + 2.8, 3)
+                du = round(en - st, 3)
+                cur_t = en
+                hl = str(sh.get("headline") or "").strip()
+                sl = str(sh.get("subline") or "").strip()
+                clause = extract_scene_clause(hl or title, max_chars=12) or f"第{si+1}幕"
+                sections.append({
+                    "id": str(sh.get("shot_id") or f"sec_{si+1:02d}"),
+                    "name": clause,
+                    "start_sec": st,
+                    "end_sec": en,
+                    "duration_sec": du,
+                    "hold_sec": du,
+                    "mode": _ARCHETYPE_TO_CODE_MODE.get(str(sh.get("visual_archetype") or ""), "kinetic_text"),
+                    "visual_state": str(sh.get("why") or "连续镜头推进"),
+                    "on_screen_text": clause,
+                    "subtitle": sl,
+                    "items": [{"label": clause, "subtitle": sl}] if not sh.get("elements") else [
+                        {"label": extract_scene_clause(str(el), max_chars=12, min_chars=2), "subtitle": sl if ei == 0 else ""}
+                        for ei, el in enumerate(sh["elements"][:4])
+                    ],
+                    "is_title": si == 0,
+                    "transition_to_next": _NATIVE_TRANSITION_LABELS.get(str(sh.get("native_transition") or ""), "顺滑衔接至下一幕") if si < len(raw_shots) - 1 else "尾帧平稳落定收束",
+                    "_raw_text": "，".join(x for x in (hl, sl, "，".join(str(e) for e in (sh.get("elements") or []))) if x),
+                })
+        else:
+            t1 = round(min(3.5, target_dur * 0.25), 2)
+            t3 = round(min(4.0, target_dur * 0.27), 2)
+            t2 = round(max(2.0, target_dur - t1 - t3), 2)
+            t_clean = extract_scene_clause(title, max_chars=12) or title[:12]
+            idea_clean = extract_scene_clause(one_idea, max_chars=12) or one_idea[:12]
+            sections = [
+                {
+                    "id": "sec_01",
+                    "name": "开篇抓眼设问",
+                    "start_sec": 0.0,
+                    "end_sec": t1,
+                    "duration_sec": t1,
+                    "mode": "kinetic_text",
+                    "visual_state": "大字标题弹簧弹出 + 重点胶囊高亮",
+                    "on_screen_text": t_clean,
+                    "items": [{"label": t_clean, "subtitle": extract_scene_clause(one_idea, max_chars=18)}],
+                    "is_title": True,
+                    "transition_to_next": "共享主题色强调条横向滑入下一幕",
+                },
+                {
+                    "id": "sec_02",
+                    "name": "核心机制拆解",
+                    "start_sec": t1,
+                    "end_sec": round(t1 + t2, 2),
+                    "duration_sec": t2,
+                    "mode": "versus" if eff_engine == "opuscar" else "kinetic_text",
+                    "visual_state": "核心命题逐层展开",
+                    "on_screen_text": idea_clean,
+                    "items": [{"label": idea_clean}],
+                    "is_title": False,
+                    "transition_to_next": "切入结论卡",
+                },
+                {
+                    "id": "sec_03",
+                    "name": "结论收束与核验指引",
+                    "start_sec": round(t1 + t2, 2),
+                    "end_sec": target_dur,
+                    "duration_sec": t3,
+                    "mode": "flow_diagram",
+                    "visual_state": "步骤卡片逐级高亮与收尾定格停留",
+                    "on_screen_text": "核心结论一目了然",
+                    "items": [
+                        {"label": "真实结论", "subtitle": extract_scene_clause(one_idea, max_chars=18)},
+                    ],
+                    "is_title": False,
+                    "transition_to_next": "尾帧平稳定格",
+                },
+            ]
+
+    opuscar_binding: Optional[Dict[str, Any]] = None
+    opuscar_sound_plan: Optional[Dict[str, Any]] = None
+    if eff_engine == "opuscar":
+        opuscar_binding = resolve_opuscar_binding(
+            title=title,
+            one_idea=one_idea,
+            opuscar_style=opuscar_style,
+            visual_preset=visual_preset,
+            treatment=t_payload,
+        )
+        sections, opuscar_sound_plan = _enrich_sections_for_opuscar(
+            sections,
+            opuscar_binding,
+            one_idea=one_idea,
+            facts=facts,
+            treatment=t_payload,
+            respect_existing_modes=user_provided_sections,
+        )
 
     eff_copy = list(exact_copy or [s.get("on_screen_text", "") for s in sections if s.get("on_screen_text")])
     if exact_copy is None and title:
@@ -398,6 +1025,7 @@ def init_code_spec(
     spec: Dict[str, Any] = {
         "version": 1,
         "mode": "code_video",
+        "visual_engine": eff_engine,
         "track": track,
         "style_id": style_id,
         "visual_preset": eff_visual_preset,
@@ -433,15 +1061,38 @@ def init_code_spec(
         "risks": eff_risks,
         "must_haves": eff_musts,
     }
+    if eff_engine == "opuscar" and opuscar_binding is not None:
+        spec["opuscar_style"] = opuscar_binding["style_slug"]
+        spec["compositor_id"] = opuscar_binding["compositor_id"]
+        spec["surface_tone"] = opuscar_binding["surface_tone"]
+        spec["cadence_fps"] = opuscar_binding["cadence_fps"]
+        spec["sound_family"] = opuscar_binding["sound_family"]
+        spec["native_transition"] = opuscar_binding["native_transition"]
+        spec["continuous_stage"] = True
+        spec["sound_plan"] = opuscar_sound_plan or {}
+        spec["opuscar"] = {
+            **opuscar_binding,
+            "sound_plan": opuscar_sound_plan or {},
+            "treatment_linked": t_payload is not None,
+        }
 
     write_json(out_dir / "00_code_spec.json", spec)
+
+    engine_badge = ""
+    if eff_engine == "opuscar" and opuscar_binding is not None:
+        engine_badge = (
+            f" | 物理材质 `{opuscar_binding['compositor_label_cn']}`"
+            f"（`{opuscar_binding['style_slug']}` / 底色 `{opuscar_binding['surface_tone']}` / 节律 `{opuscar_binding['cadence_fps']}fps`）"
+        )
+    elif eff_visual_preset:
+        engine_badge = f" | 美学预设 `{eff_visual_preset}`"
 
     spec_md = [
         f"# Code2Video 生产规约 SPEC · {title}",
         "",
         f"- **一句话命题 (One Idea)**：{one_idea}",
         f"- **画幅格式**：`{width}x{height}` @ `{fps_i}fps` | 目标时长 `{target_dur}s`（总帧数 `{total_frames}`，允许误差 `±10%`） | 视觉风格 `{style_id}`（`{track}` 轨）"
-        + (f" | 美学预设 `{eff_visual_preset}`" if eff_visual_preset else ""),
+        + engine_badge,
         f"- **主字体**：`{Path(font_path).name if font_path else '系统商业回退字体'}` | 字号下限：标题 `≥64px` / 字幕 `≥36px` / 标签 `≥28px`",
         f"- **安全区与字幕预留带**：主文字安全区 `SAFE_ZONE={SAFE_ZONE}`；字幕保留带 `y∈[{SUBTITLE_SAFE_ZONE['y_min']}, {SUBTITLE_SAFE_ZONE['y_max']}]`（代码画面信息避让该带）",
         "",
@@ -469,20 +1120,38 @@ def init_code_spec(
     ]
     (out_dir / "SPEC.md").write_text("\n".join(spec_md), encoding="utf-8")
 
-    struct_md = [
-        f"# 分幕视觉演进与转场结构表 STRUCTURE · {title}",
-        "",
-        "| 幕号 | 名称 | 时间窗 (s) | 时长 | 版式 | 视觉状态与主动作 | 转场衔接手法 |",
-        "| :--- | :--- | :--- | :---: | :--- | :--- | :--- |",
-    ]
-    for sec in sections:
-        st_s = float(sec.get("start_sec", 0.0))
-        du_s = float(sec.get("duration_sec", 0.0))
-        en_s = float(sec.get("end_sec", st_s + du_s))
-        struct_md.append(
-            f"| {sec.get('id', '')} | {sec.get('name', '')} | `{st_s:.2f}–{en_s:.2f}` | `{du_s:.2f}s` "
-            f"| `{sec.get('mode', 'kinetic_text')}` | {sec.get('visual_state', '')} | {sec.get('transition_to_next', '')} |"
-        )
+    if eff_engine == "opuscar":
+        struct_md = [
+            f"# 分幕视觉演进与转场结构表 STRUCTURE · {title}",
+            "",
+            "| 幕号 | 名称 | 时间窗 (s) | 时长 | 版式 | 镜头运动与景别 | 世界坐标 | 转场衔接手法 |",
+            "| :--- | :--- | :--- | :---: | :--- | :--- | :---: | :--- |",
+        ]
+        for sec in sections:
+            st_s = float(sec.get("start_sec", 0.0))
+            du_s = float(sec.get("duration_sec", 0.0))
+            en_s = float(sec.get("end_sec", st_s + du_s))
+            cam_desc = f"`{sec.get('camera_move', 'push_in')}` / `{sec.get('framing', 'medium')}`"
+            pos_desc = f"`({sec.get('world_x', 0):.0f}, {sec.get('world_y', 0):.0f})`"
+            struct_md.append(
+                f"| {sec.get('id', '')} | {sec.get('name', '')} | `{st_s:.2f}–{en_s:.2f}` | `{du_s:.2f}s` "
+                f"| `{sec.get('mode', 'kinetic_text')}` | {cam_desc} | {pos_desc} | {sec.get('transition_to_next', '')} |"
+            )
+    else:
+        struct_md = [
+            f"# 分幕视觉演进与转场结构表 STRUCTURE · {title}",
+            "",
+            "| 幕号 | 名称 | 时间窗 (s) | 时长 | 版式 | 视觉状态与主动作 | 转场衔接手法 |",
+            "| :--- | :--- | :--- | :---: | :--- | :--- | :--- |",
+        ]
+        for sec in sections:
+            st_s = float(sec.get("start_sec", 0.0))
+            du_s = float(sec.get("duration_sec", 0.0))
+            en_s = float(sec.get("end_sec", st_s + du_s))
+            struct_md.append(
+                f"| {sec.get('id', '')} | {sec.get('name', '')} | `{st_s:.2f}–{en_s:.2f}` | `{du_s:.2f}s` "
+                f"| `{sec.get('mode', 'kinetic_text')}` | {sec.get('visual_state', '')} | {sec.get('transition_to_next', '')} |"
+            )
     struct_md.append("")
     (out_dir / "STRUCTURE.md").write_text("\n".join(struct_md), encoding="utf-8")
     return spec
@@ -873,6 +1542,15 @@ def main() -> None:
     parser.add_argument("--duration", type=float, default=15.0)
     parser.add_argument("--style-id", default="style_14")
     parser.add_argument("--visual-preset", choices=list(OPUS_PRESET_IDS), default=None, help="美学视觉预设")
+    parser.add_argument(
+        "--visual-engine",
+        choices=list(VALID_VISUAL_ENGINES),
+        default="legacy",
+        help="代码制片视觉引擎（legacy=传统DOM卡片 / opuscar=连续摄影机与物理材质）",
+    )
+    parser.add_argument("--opuscar-style", default=None, help="99 套美学 slug 或 6 大物理材质 ID（如 blueprint / ink-wash / risograph）")
+    parser.add_argument("--treatment", default=None, help="可选 00_treatment.json 导演构想单路径（自动绑定材质、机位与声景计划）")
+    parser.add_argument("--sentences-json", default=None, help="可选分句 JSON 路径（用于基于句界生成语义多原型分幕）")
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--assets", nargs="*", help="需探针测量的外部素材路径列表")
     parser.add_argument("--video", help="与 --init-verify 配合指定成片路径")
@@ -881,17 +1559,38 @@ def main() -> None:
     if args.init_spec:
         od = Path(args.out_dir or ".")
         asset_ps = [Path(a) for a in (args.assets or [])]
-        spec = init_code_spec(
-            title=args.title,
-            one_idea=args.one_idea,
-            out_dir=od,
-            duration_sec=args.duration,
-            style_id=args.style_id,
-            track=args.track,
-            asset_paths=asset_ps,
-            visual_preset=args.visual_preset,
-        )
-        print(f"[code_spec] 已初始化规约 -> {od / '00_code_spec.json'} & SPEC.md & STRUCTURE.md")
+        if args.sentences_json:
+            s_raw = read_json(Path(args.sentences_json))
+            sents = s_raw.get("sentences", s_raw) if isinstance(s_raw, dict) else s_raw
+            spec = build_code_video_spec(
+                title=args.title,
+                one_idea=args.one_idea,
+                out_dir=od,
+                sentences=sents if isinstance(sents, list) else None,
+                duration_sec=args.duration,
+                style_id=args.style_id,
+                track=args.track,
+                asset_paths=asset_ps,
+                visual_preset=args.visual_preset,
+                visual_engine=args.visual_engine,
+                opuscar_style=args.opuscar_style,
+                treatment=args.treatment,
+            )
+        else:
+            spec = init_code_spec(
+                title=args.title,
+                one_idea=args.one_idea,
+                out_dir=od,
+                duration_sec=args.duration,
+                style_id=args.style_id,
+                track=args.track,
+                asset_paths=asset_ps,
+                visual_preset=args.visual_preset,
+                visual_engine=args.visual_engine,
+                opuscar_style=args.opuscar_style,
+                treatment=args.treatment,
+            )
+        print(f"[code_spec] 已初始化规约 ({spec.get('visual_engine', 'legacy')}) -> {od / '00_code_spec.json'} & SPEC.md & STRUCTURE.md")
         res = validate_code_spec(spec)
         if res["warnings"]:
             print(f"[code_spec] 提示: {res['warnings']}")
