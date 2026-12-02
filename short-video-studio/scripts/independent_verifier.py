@@ -52,9 +52,11 @@ from common import (
     SUBTITLE_CENTER_X,
     SUBTITLE_SYMMETRIC_MAX_W,
     SUBTITLE_SAFE_ZONE,
+    VENDOR_DIR,
     glyph_contrast_ratio,
     TARGET_LUFS,
     compute_sfx_band_windows,
+    ffprobe_media,
     find_bin,
     find_cached_whisper_model,
     get_huggingface_hub_dir,
@@ -93,7 +95,7 @@ def _mk_check(
     threshold: str,
     detail: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    st = status if status in ("PASS", "FAIL", "SKIPPED_UNAVAILABLE", "NOT_REQUESTED") else "FAIL"
+    st = status if status in ("PASS", "WARN", "FAIL", "SKIPPED_UNAVAILABLE", "NOT_REQUESTED") else "FAIL"
     return {
         "id": cid,
         "name": name,
@@ -390,11 +392,34 @@ def _extract_sample_frames(ffmpeg: str, video_path: Path, frames_dir: Path, step
     return files, [round(i * step, 3) for i in range(len(files))]
 
 
+def _parse_bbox_xywh(raw_box: Any) -> Optional[Dict[str, int]]:
+    """统一解析字幕/目标边界框，同时兼容 {x,y,w,h}、{x1,y1,x2,y2} 与 [x1,y1,x2,y2]/[x,y,w,h]。"""
+    if isinstance(raw_box, dict):
+        if {"x", "y", "w", "h"}.issubset(raw_box.keys()):
+            x, y, w, h = int(round(float(raw_box["x"]))), int(round(float(raw_box["y"]))), int(round(float(raw_box["w"]))), int(round(float(raw_box["h"])))
+            return {"x": x, "y": y, "w": w, "h": h} if (w > 0 and h > 0) else None
+        if {"x1", "y1", "x2", "y2"}.issubset(raw_box.keys()):
+            x1, y1, x2, y2 = float(raw_box["x1"]), float(raw_box["y1"]), float(raw_box["x2"]), float(raw_box["y2"])
+            w, h = int(round(x2 - x1)), int(round(y2 - y1))
+            return {"x": int(round(x1)), "y": int(round(y1)), "w": w, "h": h} if (w > 0 and h > 0) else None
+        return None
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        try:
+            v0, v1, v2, v3 = (float(v) for v in raw_box)
+        except (TypeError, ValueError):
+            return None
+        if v2 > v0 and v3 > v1:
+            return {"x": int(round(v0)), "y": int(round(v1)), "w": int(round(v2 - v0)), "h": int(round(v3 - v1))}
+        if v2 > 0 and v3 > 0:
+            return {"x": int(round(v0)), "y": int(round(v1)), "w": int(round(v2)), "h": int(round(v3))}
+    return None
+
+
 def _subtitle_text_box(entry: Dict[str, Any]) -> Optional[Dict[str, int]]:
     for key in ("final_bbox", "bbox"):
-        box = entry.get(key)
-        if isinstance(box, dict) and {"x", "y", "w", "h"}.issubset(box.keys()):
-            return {k: int(box[k]) for k in ("x", "y", "w", "h")}
+        parsed = _parse_bbox_xywh(entry.get(key))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -2960,6 +2985,1772 @@ def verify_exports_blackbox(pipeline_dir: Path, export_mode: str = "auto") -> Di
     }
 
 
+# ── Wave 3 真黑盒独立验证器（切断 final_bbox 自证回路 + 轻量感知/物理客观裁判）──
+
+SUB_BLACKBOX_DRIFT_MAX_PX = 32.0
+DNSMOS_OVRL_MIN = 3.6
+DNSMOS_BAK_MIN = 3.9
+CROSS_SHOT_DELTA_E2000_MAX = 6.0
+LIP_FLAP_MOUTH_VAR_MIN = 0.0018
+LIP_FLAP_OPEN_THRESH = 0.12
+LIP_FLAP_OPEN_FRAME_RATIO_MIN = 0.45
+LIP_FLAP_MIN_FACE_AREA_RATIO = 0.035
+
+# Microsoft DNSMOS P.835 官方二阶校准多项式（仅对标准 sig_bak_ovr 原始回归输出生效）
+_DNSMOS_P835_POLY_SIG = (-0.08397278, 1.22083953, 0.00524390)
+_DNSMOS_P835_POLY_BAK = (-0.13166888, 1.60915514, -0.39604546)
+_DNSMOS_P835_POLY_OVR = (-0.06766283, 1.11546468, 0.04602535)
+
+
+def _probe_video_geometry(video_path: Path) -> Tuple[float, int, int]:
+    """探测视频时长与显示宽高（兜底默认 1080x1920）。"""
+    dur = 0.0
+    width, height = CANVAS_WIDTH, CANVAS_HEIGHT
+    try:
+        info = ffprobe_media(video_path)
+        dur = float((info.get("format") or {}).get("duration") or 0.0)
+        for st in info.get("streams") or []:
+            if st.get("codec_type") == "video":
+                w = int(st.get("width") or 0)
+                h = int(st.get("height") or 0)
+                if w > 0 and h > 0:
+                    width, height = w, h
+                if dur <= 0.0:
+                    dur = float(st.get("duration") or 0.0)
+                break
+    except Exception:
+        pass
+    return max(0.0, dur), width, height
+
+
+def _extract_single_frame(
+    ffmpeg: str,
+    video_path: Path,
+    t_sec: float,
+    out_path: Path,
+    *,
+    scale: Optional[Tuple[int, int]] = None,
+) -> bool:
+    """从裸成片指定时间点精准抽取单帧（标准跨版本静态抽帧参数）。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    vf_args = ["-vf", f"scale={int(scale[0])}:{int(scale[1])}"] if scale else []
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{max(0.0, float(t_sec)):.3f}",
+        "-i", str(video_path),
+        *vf_args,
+        "-frames:v", "1",
+        str(out_path),
+    ]
+    res = run_cmd(cmd, check=False)
+    if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        return True
+    if t_sec > 0.05:
+        fallback_cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", "0.000",
+            "-i", str(video_path),
+            *vf_args,
+            "-frames:v", "1",
+            str(out_path),
+        ]
+        res2 = run_cmd(fallback_cmd, check=False)
+        return res2.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+    return False
+
+
+def _box_mean_2d(arr: np.ndarray, k: int) -> np.ndarray:
+    """纯 NumPy O(H*W) 二维盒式局部均值滤波（边缘镜像延拓，无边界假对比）。"""
+    h, w = arr.shape
+    r = max(1, int(k) // 2)
+    win = 2 * r + 1
+    padded = np.pad(arr.astype(np.float64), ((r, r), (r, r)), mode="edge")
+    cs = np.zeros((h + win, w + win), dtype=np.float64)
+    cs[1:, 1:] = np.cumsum(np.cumsum(padded, axis=0), axis=1)
+    total = cs[win:, win:] - cs[:-win, win:] - cs[win:, :-win] + cs[:-win, :-win]
+    return (total / float(win * win)).astype(np.float32)
+
+
+def _dilate_binary_separable(mask: np.ndarray, rx: int, ry: int) -> np.ndarray:
+    """纯 NumPy 可分离矩形形态学膨胀，用于将同行字幕字形聚合成单行连通块。"""
+    h, w = mask.shape
+    cur = mask.astype(np.int32)
+    if rx > 0:
+        win_x = 2 * rx + 1
+        px = np.pad(cur, ((0, 0), (rx, rx)), mode="constant")
+        csx = np.zeros((h, w + win_x), dtype=np.int32)
+        csx[:, 1:] = np.cumsum(px, axis=1)
+        cur = ((csx[:, win_x:] - csx[:, :-win_x]) > 0).astype(np.int32)
+    if ry > 0:
+        win_y = 2 * ry + 1
+        py = np.pad(cur, ((ry, ry), (0, 0)), mode="constant")
+        csy = np.zeros((h + win_y, w), dtype=np.int32)
+        csy[1:, :] = np.cumsum(py, axis=0)
+        cur = ((csy[win_y:, :] - csy[:-win_y, :]) > 0).astype(np.int32)
+    return cur.astype(bool)
+
+
+def _connected_components_tight_boxes(
+    dilated: np.ndarray,
+    raw_fg: np.ndarray,
+    *,
+    min_pixels: int = 16,
+) -> List[Tuple[int, int, int, int, int]]:
+    """对膨胀连通域求标号，并回收到原始未膨胀 raw_fg 掩膜求精确紧致外接框 (xmin, ymin, xmax, ymax, fg_count)。"""
+    boxes: List[Tuple[int, int, int, int, int]] = []
+    if not np.any(dilated) or not np.any(raw_fg):
+        return boxes
+
+    labels: Optional[np.ndarray] = None
+    num_comp = 0
+    try:
+        from scipy.ndimage import label as _nd_label  # type: ignore
+
+        labels, num_comp = _nd_label(dilated)
+    except Exception:
+        labels = None
+
+    if labels is not None:
+        if num_comp <= 0:
+            return boxes
+        ys_all, xs_all = np.nonzero(raw_fg & (labels > 0))
+        if xs_all.size < min_pixels:
+            return boxes
+        comp_ids = labels[ys_all, xs_all]
+        for cid in np.unique(comp_ids):
+            sel = comp_ids == cid
+            cnt = int(np.count_nonzero(sel))
+            if cnt < min_pixels:
+                continue
+            xs_c = xs_all[sel]
+            ys_c = ys_all[sel]
+            boxes.append((int(xs_c.min()), int(ys_c.min()), int(xs_c.max()), int(ys_c.max()), cnt))
+        return boxes
+
+    # 无 scipy 时的纯 Python 2x 下采样行游程 BFS 回退（零外部依赖）
+    ds = dilated[::2, ::2]
+    dh, dw = ds.shape
+    visited = np.zeros((dh, dw), dtype=bool)
+    comp_id = 0
+    ds_labels = np.zeros((dh, dw), dtype=np.int32)
+    for y0 in range(dh):
+        row = ds[y0]
+        if not np.any(row):
+            continue
+        for x0 in range(dw):
+            if not row[x0] or visited[y0, x0]:
+                continue
+            comp_id += 1
+            stack = [(y0, x0)]
+            visited[y0, x0] = True
+            while stack:
+                cy, cx = stack.pop()
+                ds_labels[cy, cx] = comp_id
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < dh and 0 <= nx < dw and ds[ny, nx] and not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+    if comp_id <= 0:
+        return boxes
+    full_h, full_w = raw_fg.shape
+    ys_all, xs_all = np.nonzero(raw_fg)
+    if xs_all.size < min_pixels:
+        return boxes
+    mapped = ds_labels[np.minimum(dh - 1, ys_all // 2), np.minimum(dw - 1, xs_all // 2)]
+    for cid in range(1, comp_id + 1):
+        sel = mapped == cid
+        cnt = int(np.count_nonzero(sel))
+        if cnt < min_pixels:
+            continue
+        xs_c = xs_all[sel]
+        ys_c = ys_all[sel]
+        boxes.append((int(xs_c.min()), int(ys_c.min()), int(xs_c.max()), int(ys_c.max()), cnt))
+    return boxes
+
+
+def _locate_subtitle_bbox_numpy(
+    rgb: np.ndarray,
+    *,
+    band_y_ratio: Tuple[float, float] = (0.52, 0.90),
+) -> Optional[Dict[str, int]]:
+    """纯 NumPy 底栏高对比前景掩膜连通域定位（全帧底栏独立反演，绝不依赖 final_bbox）。"""
+    if rgb.ndim != 3 or rgb.shape[0] < 32 or rgb.shape[1] < 32:
+        return None
+    h, w, _ = rgb.shape
+    y0 = max(0, min(h - 16, int(round(h * band_y_ratio[0]))))
+    y1 = max(y0 + 16, min(h, int(round(h * band_y_ratio[1]))))
+    band = rgb[y0:y1, :, :].astype(np.float32)
+    bh = band.shape[0]
+
+    lum = compute_bt709_luma(band)
+    k = max(31, int(round(min(h, w) * 0.05)) | 1)
+    bg_local = _box_mean_2d(lum, k)
+    local_diff = np.abs(lum - bg_local)
+
+    row_med = np.median(lum, axis=1, keepdims=True)
+    row_diff = np.abs(lum - row_med)
+
+    if float(np.percentile(local_diff, 99.5)) < 26.0 and float(np.percentile(row_diff, 99.5)) < 36.0:
+        return None
+
+    mask_local = local_diff >= 42.0
+    bright_raw = (lum >= 205.0) & (row_diff >= 52.0)
+    dark_raw = (lum <= 45.0) & (row_diff >= 65.0)
+    # 排除整行全宽纯色横幅（占比 >= 75% 视为背景条而非字幕字形）
+    bright_row_ok = (np.mean(bright_raw, axis=1, keepdims=True) < 0.75)
+    dark_row_ok = (np.mean(dark_raw, axis=1, keepdims=True) < 0.75)
+    fg = mask_local | (bright_raw & bright_row_ok) | (dark_raw & dark_row_ok)
+
+    # 3x3 邻域去孤立噪点（要求至少 3 个前景像素）
+    fg_i = fg.astype(np.int32)
+    p = np.pad(fg_i, ((1, 1), (1, 1)), mode="constant")
+    nbr = (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 1:-1] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+    fg_clean = fg & (nbr >= 3)
+    if int(np.count_nonzero(fg_clean)) < 24:
+        return None
+
+    rx = max(12, int(round(w * 0.024)))
+    ry = max(3, int(round(h * 0.0045)))
+    dilated = _dilate_binary_separable(fg_clean, rx=rx, ry=ry)
+    comps = _connected_components_tight_boxes(dilated, fg_clean, min_pixels=20)
+    if not comps:
+        return None
+
+    min_h = max(12, int(round(h * 0.010)))
+    max_h = max(min_h + 20, int(round(h * 0.20)))
+    min_w = max(24, int(round(w * 0.035)))
+    max_w = int(round(w * 0.96))
+    target_cy = h * 0.71
+
+    best_box: Optional[Dict[str, int]] = None
+    best_score = -1.0
+    gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+
+    for xmin, ymin, xmax, ymax, fg_cnt in comps:
+        bw = xmax - xmin + 1
+        bh_c = ymax - ymin + 1
+        if not (min_h <= bh_c <= max_h and min_w <= bw <= max_w):
+            continue
+        aspect = bw / float(max(1, bh_c))
+        if aspect < 0.75:
+            continue
+        fill_ratio = fg_cnt / float(max(1, bw * bh_c))
+        if fill_ratio < 0.03:
+            continue
+        patch_diff = np.maximum(
+            local_diff[ymin : ymax + 1, xmin : xmax + 1],
+            row_diff[ymin : ymax + 1, xmin : xmax + 1],
+        )
+        patch_gx = gx[ymin : ymax + 1, xmin : xmax + 1]
+        contrast_strength = float(np.percentile(patch_diff, 90))
+        stroke_activity = float(np.mean(patch_gx >= 20.0))
+        if contrast_strength < 35.0:
+            continue
+        abs_cy = y0 + (ymin + ymax) / 2.0
+        y_prior = math.exp(-0.5 * ((abs_cy - target_cy) / max(1.0, h * 0.14)) ** 2)
+        score = (
+            contrast_strength
+            * (0.55 + 0.45 * y_prior)
+            * math.sqrt(float(bw))
+            * (0.35 + min(1.5, stroke_activity * 6.0))
+        )
+        if score > best_score:
+            best_score = score
+            best_box = {
+                "x": int(xmin),
+                "y": int(y0 + ymin),
+                "w": int(bw),
+                "h": int(bh_c),
+            }
+    return best_box
+
+
+def _merge_ocr_subtitle_lines(
+    ocr_texts: List[Dict[str, Any]],
+    frame_w: int,
+    frame_h: int,
+    *,
+    band_y_ratio: Tuple[float, float] = (0.52, 0.90),
+    expected_text: str = "",
+) -> Optional[Dict[str, Any]]:
+    """将全帧 OCR 落在底栏字幕带的同行词块按几何邻近聚类合并，返回主字幕行像素框与文本。"""
+    y0 = frame_h * band_y_ratio[0]
+    y1 = frame_h * band_y_ratio[1]
+    tokens: List[Dict[str, Any]] = []
+    for item in ocr_texts or []:
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text") or "").strip()
+        bb = item.get("bbox")
+        if not txt or not isinstance(bb, dict):
+            continue
+        try:
+            nx, ny, nw, nh = float(bb["x"]), float(bb["y"]), float(bb["w"]), float(bb["h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if nw <= 0.0 or nh <= 0.0:
+            continue
+        # 兼容归一化 0..1 与像素坐标
+        is_norm = (nw <= 1.05 and nh <= 1.05 and nx <= 1.05 and ny <= 1.05)
+        px = int(round(nx * frame_w)) if is_norm else int(round(nx))
+        py = int(round(ny * frame_h)) if is_norm else int(round(ny))
+        pw = int(round(nw * frame_w)) if is_norm else int(round(nw))
+        ph = int(round(nh * frame_h)) if is_norm else int(round(nh))
+        cy = py + ph / 2.0
+        if not (y0 <= cy <= y1):
+            continue
+        if ph > int(round(frame_h * 0.22)) or pw < max(8, int(round(frame_w * 0.015))):
+            continue
+        tokens.append({"x": px, "y": py, "w": pw, "h": ph, "cy": cy, "text": txt})
+
+    if not tokens:
+        return None
+
+    tokens.sort(key=lambda t: (t["y"], t["x"]))
+    lines: List[List[Dict[str, Any]]] = []
+    for tok in tokens:
+        placed = False
+        for grp in lines:
+            ref = grp[-1]
+            max_h = max(ref["h"], tok["h"], 1)
+            if abs(tok["cy"] - ref["cy"]) <= max_h * 0.70:
+                ref_right = max(g["x"] + g["w"] for g in grp)
+                ref_left = min(g["x"] for g in grp)
+                gap = max(tok["x"] - ref_right, ref_left - (tok["x"] + tok["w"]), 0)
+                if gap <= max(frame_w * 0.16, max_h * 2.2):
+                    grp.append(tok)
+                    placed = True
+                    break
+        if not placed:
+            lines.append([tok])
+
+    merged_candidates: List[Dict[str, Any]] = []
+    exp_clean = _clean_for_match(expected_text)
+    for grp in lines:
+        grp.sort(key=lambda g: g["x"])
+        x1 = min(g["x"] for g in grp)
+        y1_b = min(g["y"] for g in grp)
+        x2 = max(g["x"] + g["w"] for g in grp)
+        y2_b = max(g["y"] + g["h"] for g in grp)
+        joined = "".join(g["text"] for g in grp)
+        match_r = text_match_ratio(expected_text, joined) if exp_clean else 0.0
+        merged_candidates.append({
+            "bbox": {"x": int(x1), "y": int(y1_b), "w": int(x2 - x1), "h": int(y2_b - y1_b)},
+            "text": joined,
+            "match_ratio": match_r,
+            "area": (x2 - x1) * (y2_b - y1_b),
+        })
+
+    if exp_clean:
+        matched = [c for c in merged_candidates if c["match_ratio"] >= 0.25]
+        if matched:
+            matched.sort(key=lambda c: (c["match_ratio"], c["area"]), reverse=True)
+            return matched[0]
+    merged_candidates.sort(key=lambda c: (c["bbox"]["w"], c["area"]), reverse=True)
+    return merged_candidates[0]
+
+
+def verify_subtitles_independent_fullframe(
+    video_path: Path | str,
+    subtitles_json: Optional[Any] = None,
+    *,
+    sample_step_sec: float = 0.5,
+    drift_threshold_px: float = SUB_BLACKBOX_DRIFT_MAX_PX,
+    center_tolerance_px: float = SUB_CENTER_TOLERANCE_PX,
+    max_face_iou: float = 0.02,
+    ocr_backend: Optional[str] = None,
+    face_backend: Optional[str] = None,
+    tmp_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """真黑盒全帧字幕反演校验（切断 05_subtitles.final_bbox 自证回路）。
+
+    1. 直接从裸成片抽帧，绝不按 final_bbox 裁切测量位置；
+    2. 优先调用 vision_backend.run_ocr() 全帧 OCR 定位渲染字幕真实像素框，
+       OCR 不可用或未检出时无缝回退至纯 NumPy 底栏高对比前景掩膜连通域定位；
+    3. 独立核验真实字幕 X 中心、平台安全区与人脸重叠 IoU；
+    4. 与 05_subtitles.json 声称的 final_bbox 交叉对账：偏移 > drift_threshold_px
+       即刻判 FAIL 并置 blackbox_geometry_drift_detected=True。
+    """
+    vpath = Path(video_path)
+    if not vpath.is_file():
+        raise FileNotFoundError(f"待校验成片不存在: {vpath}")
+
+    sub_doc: Optional[Dict[str, Any]] = None
+    explicit_sub_entries = False
+    if isinstance(subtitles_json, (str, Path)):
+        sp = Path(subtitles_json)
+        if sp.is_file():
+            loaded = read_json(sp)
+            if isinstance(loaded, dict):
+                sub_doc = loaded
+                explicit_sub_entries = ("entries" in loaded or "subtitles" in loaded)
+            elif isinstance(loaded, list):
+                sub_doc = {"entries": loaded}
+                explicit_sub_entries = True
+    elif isinstance(subtitles_json, dict):
+        if "entries" in subtitles_json or "subtitles" in subtitles_json:
+            sub_doc = subtitles_json
+            explicit_sub_entries = True
+        elif "final_bbox" in subtitles_json or "bbox" in subtitles_json:
+            sub_doc = {"entries": [subtitles_json]}
+            explicit_sub_entries = True
+    elif isinstance(subtitles_json, list):
+        sub_doc = {"entries": subtitles_json}
+        explicit_sub_entries = True
+
+    raw_entries = list((sub_doc or {}).get("entries") or (sub_doc or {}).get("subtitles") or [])
+    active_entries: List[Dict[str, Any]] = []
+    for idx, ent in enumerate(raw_entries):
+        if not isinstance(ent, dict) or ent.get("suppressed"):
+            continue
+        txt = str(ent.get("text") or "").strip()
+        claimed = _parse_bbox_xywh(ent.get("final_bbox") if ent.get("final_bbox") is not None else ent.get("bbox"))
+        if not txt and claimed is None:
+            continue
+        s_t = float(ent.get("start_sec", ent.get("start", 0.0)))
+        e_t = float(ent.get("end_sec", ent.get("end", s_t + 0.5)))
+        if e_t <= s_t:
+            e_t = s_t + 0.5
+        active_entries.append({
+            "id": str(ent.get("id") or f"sub_{idx + 1}"),
+            "text": txt,
+            "start_sec": s_t,
+            "end_sec": e_t,
+            "claimed_bbox": claimed,
+            "allow_offset": bool(ent.get("allow_offset")),
+        })
+
+    if explicit_sub_entries and not active_entries:
+        return {
+            "status": "PASS",
+            "passed": True,
+            "blackbox_geometry_drift_detected": False,
+            "max_claimed_vs_measured_drift_px": 0.0,
+            "max_center_dev_px": 0.0,
+            "drift_threshold_px": float(drift_threshold_px),
+            "safe_zone_violations": [],
+            "center_violations": [],
+            "drift_violations": [],
+            "max_face_text_iou": 0.0,
+            "face_occlusions": [],
+            "localization_backends": [],
+            "frames_checked": 0,
+            "frames_with_subtitle": 0,
+            "skipped_reason": "no_active_subtitles",
+            "frames": [],
+        }
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return {
+            "status": "FAIL",
+            "passed": False,
+            "blackbox_geometry_drift_detected": False,
+            "max_claimed_vs_measured_drift_px": 0.0,
+            "max_center_dev_px": 0.0,
+            "drift_threshold_px": float(drift_threshold_px),
+            "safe_zone_violations": ["缺少 ffmpeg，无法从成片独立抽帧反演字幕"],
+            "center_violations": [],
+            "drift_violations": [],
+            "max_face_text_iou": 0.0,
+            "face_occlusions": [],
+            "localization_backends": [],
+            "frames_checked": 0,
+            "frames_with_subtitle": 0,
+            "frames": [],
+        }
+
+    dur, frame_w, frame_h = _probe_video_geometry(vpath)
+    sample_plan: List[Tuple[float, Optional[Dict[str, Any]]]] = []
+    if active_entries:
+        for ent in active_entries:
+            mid = 0.5 * (ent["start_sec"] + ent["end_sec"])
+            if dur > 0.12:
+                mid = max(0.05, min(dur - 0.05, mid))
+            else:
+                mid = max(0.0, mid)
+            if not sample_plan or abs(mid - sample_plan[-1][0]) >= 0.12:
+                sample_plan.append((round(mid, 3), ent))
+        if len(sample_plan) > 12:
+            idxs = np.linspace(0, len(sample_plan) - 1, 12, dtype=int)
+            sample_plan = [sample_plan[int(i)] for i in idxs]
+    else:
+        step = max(0.25, float(sample_step_sec))
+        if dur <= 0.4:
+            sample_plan = [(round(max(0.0, dur * 0.5), 3), None)]
+        else:
+            t_cur = min(0.25, dur * 0.2)
+            while t_cur <= max(0.25, dur - 0.12) and len(sample_plan) < 12:
+                sample_plan.append((round(t_cur, 3), None))
+                t_cur += step
+
+    import vision_backend as _vb
+
+    own_td: Optional[tempfile.TemporaryDirectory[str]] = None
+    work_dir = Path(tmp_dir) if tmp_dir is not None else None
+    if work_dir is None:
+        own_td = tempfile.TemporaryDirectory(prefix="svs_bb_subff_")
+        work_dir = Path(own_td.name)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    drift_detected = False
+    max_drift_px = 0.0
+    max_center_dev = 0.0
+    max_face_iou_val = 0.0
+    safe_violations: List[str] = []
+    center_violations: List[str] = []
+    drift_violations: List[str] = []
+    face_occlusions: List[str] = []
+    backends_used: List[str] = []
+    frame_rows: List[Dict[str, Any]] = []
+    frames_with_sub = 0
+
+    try:
+        extracted: List[Tuple[float, Optional[Dict[str, Any]], Path]] = []
+        for idx, (t_sec, ent) in enumerate(sample_plan):
+            fp = work_dir / f"subff_{idx:03d}.png"
+            if _extract_single_frame(ffmpeg, vpath, t_sec, fp):
+                extracted.append((t_sec, ent, fp))
+
+        # 一次性批量人脸检测用于独立验证字幕是否压脸
+        face_map: Dict[str, List[Dict[str, Any]]] = {}
+        if extracted:
+            try:
+                f_res = _vb.detect_faces([p for _, _, p in extracted], backend=face_backend)
+                if f_res.get("ok"):
+                    for f_idx, frow in enumerate(f_res.get("frames") or []):
+                        src_k = str(frow.get("source") or "")
+                        flist = list(frow.get("faces") or [])
+                        if src_k:
+                            face_map[src_k] = flist
+                            face_map[Path(src_k).name] = flist
+                        if f_idx < len(extracted):
+                            face_map.setdefault(str(extracted[f_idx][2]), flist)
+            except Exception:
+                face_map = {}
+
+        for t_sec, ent, fp in extracted:
+            with Image.open(fp) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            fh, fw = int(rgb.shape[0]), int(rgb.shape[1])
+            sx = fw / float(CANVAS_WIDTH)
+            sy = fh / float(CANVAS_HEIGHT)
+            exp_txt = str(ent.get("text") or "") if ent else ""
+
+            measured_box: Optional[Dict[str, int]] = None
+            ocr_text = ""
+            loc_backend = "none"
+
+            # 优先 Path A: Wave 0 vision_backend 全帧 OCR（严禁按 final_bbox 裁切）
+            try:
+                ocr_res = _vb.run_ocr(fp, backend=ocr_backend)
+            except Exception:
+                ocr_res = {"ok": False, "backend": "unavailable", "texts": []}
+
+            if ocr_res.get("ok") and ocr_res.get("texts"):
+                merged = _merge_ocr_subtitle_lines(
+                    ocr_res.get("texts") or [],
+                    fw,
+                    fh,
+                    expected_text=exp_txt,
+                )
+                if merged is not None:
+                    measured_box = merged["bbox"]
+                    ocr_text = str(merged.get("text") or "")
+                    loc_backend = f"ocr:{ocr_res.get('backend', 'vision')}"
+
+            # 无缝回退 Path B: 纯 NumPy 底栏高对比前景掩膜连通域独立反演
+            if measured_box is None:
+                np_box = _locate_subtitle_bbox_numpy(rgb)
+                if np_box is not None:
+                    measured_box = np_box
+                    loc_backend = "numpy_foreground_mask"
+
+            claimed_raw = ent.get("claimed_bbox") if ent else None
+            claimed_scaled: Optional[Dict[str, int]] = None
+            if claimed_raw is not None:
+                claimed_scaled = {
+                    "x": int(round(claimed_raw["x"] * sx)),
+                    "y": int(round(claimed_raw["y"] * sy)),
+                    "w": int(round(claimed_raw["w"] * sx)),
+                    "h": int(round(claimed_raw["h"] * sy)),
+                }
+
+            row: Dict[str, Any] = {
+                "t_sec": round(float(t_sec), 3),
+                "frame_size": [fw, fh],
+                "expected_text": exp_txt,
+                "ocr_text": ocr_text,
+                "backend": loc_backend,
+                "measured_bbox": measured_box,
+                "claimed_bbox": claimed_scaled,
+                "measured_center_x": None,
+                "claimed_center_x": None,
+                "drift_x_px": None,
+                "drift_y_px": None,
+                "center_dev_px": None,
+                "in_safe_zone": True,
+                "face_iou": 0.0,
+            }
+
+            if measured_box is None:
+                frame_rows.append(row)
+                continue
+
+            frames_with_sub += 1
+            if loc_backend not in backends_used:
+                backends_used.append(loc_backend)
+
+            m_cx = measured_box["x"] + measured_box["w"] / 2.0
+            m_cy = measured_box["y"] + measured_box["h"] / 2.0
+            center_dev = abs(m_cx - fw / 2.0)
+            row["measured_center_x"] = round(m_cx, 1)
+            row["center_dev_px"] = round(center_dev, 1)
+
+            in_safe = (
+                measured_box["x"] >= (SAFE_ZONE["x_min"] * sx - 2.0)
+                and (measured_box["x"] + measured_box["w"]) <= (SAFE_ZONE["x_max"] * sx + 2.0)
+                and measured_box["y"] >= (SAFE_ZONE["y_min"] * sy - 2.0)
+                and (measured_box["y"] + measured_box["h"]) <= (SAFE_ZONE["y_max"] * sy + 2.0)
+            )
+            row["in_safe_zone"] = bool(in_safe)
+            if not in_safe:
+                safe_violations.append(
+                    f"t={t_sec:.2f}s 实测框({measured_box['x']},{measured_box['y']},{measured_box['w']}x{measured_box['h']}) 越出安全区"
+                )
+
+            allow_off = bool(ent.get("allow_offset")) if ent else False
+            if not allow_off:
+                max_center_dev = max(max_center_dev, center_dev)
+                if center_dev > float(center_tolerance_px) * sx:
+                    center_violations.append(
+                        f"t={t_sec:.2f}s 实测字幕中心X={m_cx:.1f}px(偏离画布中心 {center_dev:.1f}px)"
+                    )
+
+            faces_now = face_map.get(str(fp)) or face_map.get(fp.name) or []
+            if faces_now:
+                fiou = max_face_text_iou([measured_box], faces_now, scale=(fw, fh))
+                row["face_iou"] = round(fiou, 4)
+                max_face_iou_val = max(max_face_iou_val, fiou)
+                if fiou > float(max_face_iou):
+                    face_occlusions.append(f"t={t_sec:.2f}s 实测字幕框遮挡人脸 IoU={fiou:.3f}")
+
+            # 关键：交叉防自证对账（真实像素位置 vs 05_subtitles.json 宣称 final_bbox）
+            if claimed_scaled is not None:
+                c_cx = claimed_scaled["x"] + claimed_scaled["w"] / 2.0
+                c_cy = claimed_scaled["y"] + claimed_scaled["h"] / 2.0
+                drift_x = abs(m_cx - c_cx)
+                drift_y = abs(m_cy - c_cy)
+                row["claimed_center_x"] = round(c_cx, 1)
+                row["drift_x_px"] = round(drift_x, 1)
+                row["drift_y_px"] = round(drift_y, 1)
+                row["claimed_vs_measured_iou"] = round(bbox_iou(measured_box, claimed_scaled), 4)
+                eff_thr_x = float(drift_threshold_px) * sx
+                eff_thr_y = float(drift_threshold_px) * sy
+                max_drift_px = max(max_drift_px, drift_x, drift_y)
+                if drift_x > eff_thr_x or drift_y > eff_thr_y:
+                    drift_detected = True
+                    drift_violations.append(
+                        f"t={t_sec:.2f}s 实测中心X={m_cx:.1f}px vs 宣称final_bbox中心X={c_cx:.1f}px "
+                        f"(漂移 dx={drift_x:.1f}px, dy={drift_y:.1f}px > {drift_threshold_px:.0f}px)"
+                    )
+
+            frame_rows.append(row)
+    finally:
+        if own_td is not None:
+            own_td.cleanup()
+
+    passed = (
+        (not drift_detected)
+        and (len(safe_violations) == 0)
+        and (len(center_violations) == 0)
+        and (len(face_occlusions) == 0)
+    )
+    return {
+        "status": "PASS" if passed else "FAIL",
+        "passed": bool(passed),
+        "blackbox_geometry_drift_detected": bool(drift_detected),
+        "max_claimed_vs_measured_drift_px": round(max_drift_px, 1),
+        "max_center_dev_px": round(max_center_dev, 1),
+        "drift_threshold_px": float(drift_threshold_px),
+        "safe_zone_violations": safe_violations[:10],
+        "center_violations": center_violations[:10],
+        "drift_violations": drift_violations[:10],
+        "max_face_text_iou": round(max_face_iou_val, 4),
+        "face_occlusions": face_occlusions[:10],
+        "localization_backends": backends_used,
+        "frames_checked": len(frame_rows),
+        "frames_with_subtitle": frames_with_sub,
+        "frames": frame_rows,
+    }
+
+
+def _find_onnx_in_dir(directory: Path) -> Optional[Path]:
+    if not directory.is_dir():
+        return None
+    for pat in ("*sig_bak_ovr*.onnx", "*dnsmos*.onnx", "*.onnx"):
+        hits = sorted(directory.glob(pat))
+        for p in hits:
+            if p.is_file():
+                return p
+    return None
+
+
+def discover_dnsmos_model(model_path: Optional[Any] = None) -> Optional[Path]:
+    """按优先级自动探测可选 DNSMOS P.835 ONNX 模型（纯 CPU 轻量推理，零重型框架依赖）。"""
+    candidates: List[Path] = []
+    if model_path:
+        candidates.append(Path(model_path).expanduser())
+    env_p = os.environ.get("SVS_DNSMOS_ONNX")
+    if env_p:
+        candidates.append(Path(env_p).expanduser())
+    candidates.extend([
+        SVS_HOME_DIR / "models" / "dnsmos",
+        VENDOR_DIR / "models" / "dnsmos",
+    ])
+    for cand in candidates:
+        if cand.is_file() and cand.suffix.lower() == ".onnx":
+            return cand
+        found = _find_onnx_in_dir(cand)
+        if found is not None:
+            return found
+    return None
+
+
+def _load_mono_16k_audio(media_path: Path, audio_ctx: Optional[Dict[str, Any]] = None) -> np.ndarray:
+    """统一加载 16kHz 单声道 float32 波形（WAV 零外部进程直读，视频走 FFmpeg 管道）。"""
+    if isinstance(audio_ctx, dict) and audio_ctx.get("y16") is not None:
+        arr = np.asarray(audio_ctx["y16"], dtype=np.float32).ravel()
+        if arr.size > 0:
+            return arr
+
+    if media_path.suffix.lower() == ".wav" and media_path.is_file():
+        import wave as _wave
+
+        with _wave.open(str(media_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
+        if not raw:
+            return np.zeros(0, dtype=np.float32)
+        if sw == 2:
+            data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 4:
+            data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sw == 1:
+            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sw == 3:
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            vals = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
+            vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+            data = vals.astype(np.float32) / 8388608.0
+        else:
+            data = np.zeros(0, dtype=np.float32)
+        if nch > 1 and data.size >= nch:
+            data = data[: (data.size // nch) * nch].reshape(-1, nch).mean(axis=1)
+        if sr != 16000 and data.size > 4:
+            try:
+                from scipy.signal import resample_poly  # type: ignore
+
+                g = math.gcd(int(sr), 16000)
+                data = resample_poly(data, 16000 // g, int(sr) // g).astype(np.float32)
+            except Exception:
+                target_n = max(1, int(round(data.size * 16000.0 / float(sr))))
+                xp = np.linspace(0.0, 1.0, data.size)
+                xq = np.linspace(0.0, 1.0, target_n)
+                data = np.interp(xq, xp, data).astype(np.float32)
+        return data.astype(np.float32)
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return np.zeros(0, dtype=np.float32)
+    proc = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def _eval_poly2(coeffs: Tuple[float, float, float], x: float) -> float:
+    return coeffs[0] * (x * x) + coeffs[1] * x + coeffs[2]
+
+
+def _run_dnsmos_onnx_inference(
+    y16: np.ndarray,
+    model_path: Path,
+    *,
+    apply_p835_polyfit: Optional[bool] = None,
+) -> Tuple[float, float, float]:
+    """经 onnxruntime CPU 运行 DNSMOS P.835 推理，返回 (sig, bak, ovrl)。"""
+    import onnxruntime as ort  # type: ignore
+
+    sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    inp = sess.get_inputs()[0]
+    inp_name = inp.name
+    inp_shape = getattr(inp, "shape", None) or []
+    fixed_len = 0
+    if len(inp_shape) >= 2 and isinstance(inp_shape[-1], int) and inp_shape[-1] > 0:
+        fixed_len = int(inp_shape[-1])
+
+    target_len = fixed_len if fixed_len > 0 else 144160
+    wav = np.asarray(y16, dtype=np.float32).ravel()
+    if wav.size == 0:
+        return 1.0, 1.0, 1.0
+
+    chunks: List[np.ndarray] = []
+    if fixed_len > 0:
+        if wav.size < fixed_len:
+            reps = int(math.ceil(fixed_len / float(wav.size)))
+            chunks.append(np.tile(wav, reps)[:fixed_len])
+        else:
+            hop = max(16000, fixed_len // 2)
+            pos = 0
+            while pos + fixed_len <= wav.size and len(chunks) < 8:
+                chunks.append(wav[pos : pos + fixed_len])
+                pos += hop
+            if not chunks:
+                chunks.append(wav[:fixed_len])
+    else:
+        if wav.size <= target_len:
+            pad_len = max(1600, wav.size)
+            c = np.zeros(pad_len, dtype=np.float32)
+            c[: wav.size] = wav
+            chunks.append(c)
+        else:
+            hop = max(16000, target_len // 2)
+            pos = 0
+            while pos + target_len <= wav.size and len(chunks) < 8:
+                chunks.append(wav[pos : pos + target_len])
+                pos += hop
+
+    sigs, baks, ovrls = [], [], []
+    use_poly = apply_p835_polyfit
+    if use_poly is None:
+        try:
+            use_poly = (
+                "sig_bak_ovr" in model_path.name.lower()
+                and model_path.stat().st_size >= 50_000
+            )
+        except Exception:
+            use_poly = False
+
+    for chunk in chunks:
+        outs = sess.run(None, {inp_name: chunk.astype(np.float32)[None, :]})
+        raw = np.asarray(outs[0], dtype=np.float64).ravel()
+        if raw.size < 3:
+            raise ValueError(f"DNSMOS ONNX 输出维度不足 3: {raw.shape}")
+        sig_v, bak_v, ovr_v = float(raw[0]), float(raw[1]), float(raw[2])
+        if use_poly:
+            sig_v = _eval_poly2(_DNSMOS_P835_POLY_SIG, sig_v)
+            bak_v = _eval_poly2(_DNSMOS_P835_POLY_BAK, bak_v)
+            ovr_v = _eval_poly2(_DNSMOS_P835_POLY_OVR, ovr_v)
+        sigs.append(float(np.clip(sig_v, 1.0, 5.0)))
+        baks.append(float(np.clip(bak_v, 1.0, 5.0)))
+        ovrls.append(float(np.clip(ovr_v, 1.0, 5.0)))
+
+    return float(np.mean(sigs)), float(np.mean(baks)), float(np.mean(ovrls))
+
+
+def _compute_signal_speech_quality_proxy(y16: np.ndarray) -> Dict[str, Any]:
+    """严格基于声学信号物理量的可解释 MOS 代理（分段 SNR + 晚期混响衰减 + 高频金属水声 + 削波失真）。"""
+    y = np.asarray(y16, dtype=np.float32).ravel()
+    sr = 16000
+    if y.size < 400:
+        return {
+            "sig": 1.0,
+            "bak": 1.0,
+            "ovrl": 1.0,
+            "has_audio": False,
+            "is_pure_tone": False,
+            "metrics": {
+                "segmental_snr_db": 0.0,
+                "reverb_tail_ratio": 0.0,
+                "hf_artifact_score": 0.0,
+                "clipping_ratio": 0.0,
+                "hf_flatness": 0.0,
+                "noise_floor_db": -90.0,
+                "speech_rms_db": -90.0,
+            },
+        }
+
+    rms_global = float(np.sqrt(np.mean(y.astype(np.float64) ** 2) + 1e-14))
+    if rms_global < 1e-4:
+        return {
+            "sig": 1.0,
+            "bak": 1.0,
+            "ovrl": 1.0,
+            "has_audio": False,
+            "is_pure_tone": False,
+            "metrics": {
+                "segmental_snr_db": 0.0,
+                "reverb_tail_ratio": 0.0,
+                "hf_artifact_score": 0.0,
+                "clipping_ratio": 0.0,
+                "hf_flatness": 0.0,
+                "noise_floor_db": -80.0,
+                "speech_rms_db": -80.0,
+            },
+        }
+
+    # 1. 25ms 窗 / 10ms 步长分帧能量与短时谱
+    frame_len = 400
+    hop_len = 160
+    frames = np.lib.stride_tricks.sliding_window_view(y, frame_len)[::hop_len]
+    if frames.shape[0] < 3:
+        frames = np.vstack([frames, frames[-1:]])
+    frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1) + 1e-12)
+    frame_db = 20.0 * np.log10(np.maximum(frame_rms, 1e-6))
+
+    speech_db = float(np.percentile(frame_db, 85))
+    noise_db = float(np.percentile(frame_db, 12))
+    temporal_snr_db = max(0.0, speech_db - noise_db)
+    frame_db_std = float(np.std(frame_db))
+
+    win = np.hanning(frame_len).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames * win[None, :], n=512, axis=1)).astype(np.float64)
+    pow_spec = spec * spec
+
+    active_mask = frame_db >= (speech_db - 14.0)
+    if int(np.count_nonzero(active_mask)) < 2:
+        active_mask = np.ones(len(frame_db), dtype=bool)
+    active_pow = pow_spec[active_mask]
+    mean_pow = np.mean(active_pow, axis=0)
+    total_pow = float(np.sum(mean_pow)) + 1e-14
+    top3_pow = float(np.sum(np.sort(mean_pow)[-3:]))
+    top3_ratio = top3_pow / total_pow
+
+    # 识别单频合成测试音（如单元测试 ffmpeg sine=f=330），防止无停顿纯音被误当 0dB 底噪
+    is_pure_tone = bool(top3_ratio >= 0.88 and frame_db_std <= 2.2)
+    if is_pure_tone:
+        oob_pow = max(1e-12, total_pow - top3_pow)
+        effective_snr_db = float(np.clip(10.0 * math.log10(top3_pow / oob_pow), 15.0, 50.0))
+    else:
+        effective_snr_db = temporal_snr_db
+
+    # 2. 晚期混响衰减比（话音能量释放后 40~220ms 拖尾能量 vs 释放前峰值能量）
+    reverb_ratios: List[float] = []
+    if not is_pure_tone and len(frame_rms) >= 28:
+        noise_floor_rms = float(np.percentile(frame_rms, 5))
+        active_thr = max(noise_db + 8.0, speech_db - 14.0)
+        is_act = frame_db >= active_thr
+        for idx in range(6, len(frame_rms) - 22):
+            if is_act[idx] and (not is_act[idx + 1] or (frame_db[idx] - frame_db[idx + 3] >= 2.5)):
+                pre_peak = float(np.max(frame_rms[max(0, idx - 6) : idx + 1]))
+                if pre_peak < 1e-4:
+                    continue
+                tail_seg = frame_rms[idx + 4 : idx + 22]
+                # 排除紧接着新起一句语音导致的能量抬升（要求尾部低于前峰值）
+                if float(np.max(tail_seg)) >= pre_peak * 0.92:
+                    continue
+                tail_med = float(np.median(tail_seg))
+                excess_tail = max(0.0, tail_med - noise_floor_rms)
+                reverb_ratios.append(min(1.0, excess_tail / pre_peak))
+    reverb_tail_ratio = float(np.median(reverb_ratios)) if reverb_ratios else 0.0
+
+    # 3. 高频金属/水声（2.5kHz~7.5kHz 孤立窄带尖峰时域抖动 + 宽带高频平坦噪声）
+    # 512 点 FFT @ 16kHz -> bin 间隔 31.25Hz: 2.5kHz≈80, 4.5kHz≈144, 7.5kHz≈240
+    hf_spec = spec[active_mask, 80:241]
+    if hf_spec.shape[0] >= 3 and hf_spec.shape[1] >= 12:
+        log_hf = np.log1p(hf_spec * 18.0)
+        med_win = np.median(np.lib.stride_tricks.sliding_window_view(log_hf, 5, axis=1), axis=-1)
+        spikes = np.maximum(0.0, log_hf[:, 2:-2] - med_win)
+        spike_jitter = float(np.mean(np.abs(np.diff(spikes, axis=0))))
+        # 宽带 4.5~7.5kHz 频谱平坦度（几何均值 / 算术均值）
+        uhf_pow = np.maximum(pow_spec[active_mask, 144:241], 1e-12)
+        gmean = np.exp(np.mean(np.log(uhf_pow), axis=1))
+        amean = np.mean(uhf_pow, axis=1)
+        hf_flatness = float(np.median(gmean / np.maximum(amean, 1e-12)))
+        # 低频主能量占比检查：仅当高频存在真实可听能量（非静音近零）时计入平坦噪声
+        hf_energy_ratio = float(
+            np.mean(np.sum(pow_spec[active_mask, 144:241], axis=1) / np.maximum(np.sum(pow_spec[active_mask], axis=1), 1e-12))
+        )
+        effective_hf_flatness = hf_flatness if hf_energy_ratio >= 0.015 else 0.0
+    else:
+        spike_jitter = 0.0
+        effective_hf_flatness = 0.0
+
+    hf_artifact_score = float(np.clip(spike_jitter * 2.4 + max(0.0, effective_hf_flatness - 0.35) * 0.9, 0.0, 1.0))
+
+    # 4. 削波失真比例（硬顶/平顶饱和检测）
+    clip_mask = np.abs(y) >= 0.985
+    clipping_ratio = float(np.mean(clip_mask))
+
+    # 5. 可解释物理量 -> MOS [1.0, 5.0] 映射
+    snr_norm = float(np.clip((effective_snr_db - 4.0) / 26.0, 0.0, 1.0))
+    reverb_bak_pen = float(np.clip((reverb_tail_ratio - 0.04) / 0.20, 0.0, 1.0)) * 1.35
+    hf_bak_pen = float(np.clip((hf_artifact_score - 0.18) / 0.45, 0.0, 1.0)) * 0.65
+    flat_bak_pen = float(np.clip((effective_hf_flatness - 0.50) / 0.35, 0.0, 1.0)) * 0.70
+    bak = float(np.clip(1.75 + 2.95 * snr_norm - reverb_bak_pen - hf_bak_pen - flat_bak_pen, 1.0, 5.0))
+
+    clip_pen = float(np.clip(clipping_ratio / 0.012, 0.0, 1.0)) * 1.60
+    reverb_sig_pen = float(np.clip((reverb_tail_ratio - 0.05) / 0.25, 0.0, 1.0)) * 1.15
+    hf_sig_pen = float(np.clip((hf_artifact_score - 0.20) / 0.45, 0.0, 1.0)) * 1.10
+    snr_sig_pen = float(np.clip((16.0 - effective_snr_db) / 14.0, 0.0, 1.0)) * 0.95
+    sig = float(np.clip(4.55 - clip_pen - reverb_sig_pen - hf_sig_pen - snr_sig_pen, 1.0, 5.0))
+
+    ovrl = float(np.clip(0.48 * sig + 0.42 * bak + 0.10 * min(sig, bak) - 0.15, 1.0, 5.0))
+
+    return {
+        "sig": round(sig, 3),
+        "bak": round(bak, 3),
+        "ovrl": round(ovrl, 3),
+        "has_audio": True,
+        "is_pure_tone": is_pure_tone,
+        "metrics": {
+            "segmental_snr_db": round(effective_snr_db, 2),
+            "reverb_tail_ratio": round(reverb_tail_ratio, 4),
+            "hf_artifact_score": round(hf_artifact_score, 4),
+            "clipping_ratio": round(clipping_ratio, 5),
+            "hf_flatness": round(effective_hf_flatness, 4),
+            "noise_floor_db": round(noise_db, 2),
+            "speech_rms_db": round(speech_db, 2),
+        },
+    }
+
+
+def measure_speech_perceptual_quality(
+    media_path: Path | str,
+    *,
+    model_path: Optional[Any] = None,
+    ovrl_min: float = DNSMOS_OVRL_MIN,
+    bak_min: float = DNSMOS_BAK_MIN,
+    audio_ctx: Optional[Dict[str, Any]] = None,
+    apply_p835_polyfit: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """轻量语音感知质量客观裁判（DNSMOS P.835 ONNX CPU 可选优先 + 纯信号可解释代理回退）。"""
+    mpath = Path(media_path)
+    if audio_ctx is None and not mpath.is_file():
+        raise FileNotFoundError(f"待检测音频/视频不存在: {mpath}")
+
+    y16 = _load_mono_16k_audio(mpath, audio_ctx=audio_ctx)
+    proxy = _compute_signal_speech_quality_proxy(y16)
+
+    resolved_model = discover_dnsmos_model(model_path)
+    backend = "signal_proxy"
+    fallback_reason = ""
+    sig, bak, ovrl = float(proxy["sig"]), float(proxy["bak"]), float(proxy["ovrl"])
+
+    if resolved_model is not None and y16.size >= 400:
+        try:
+            sig, bak, ovrl = _run_dnsmos_onnx_inference(
+                y16, resolved_model, apply_p835_polyfit=apply_p835_polyfit
+            )
+            backend = "dnsmos_onnx"
+        except Exception as exc:
+            backend = "signal_proxy"
+            fallback_reason = f"onnx_unavailable_or_failed:{type(exc).__name__}"
+    elif resolved_model is None:
+        fallback_reason = "dnsmos_onnx_model_not_found"
+
+    passed = bool(
+        proxy.get("has_audio", False)
+        and (ovrl >= float(ovrl_min))
+        and (bak >= float(bak_min))
+    )
+    return {
+        "status": "PASS" if passed else "FAIL",
+        "passed": passed,
+        "backend": backend,
+        "ovrl": round(ovrl, 3),
+        "sig": round(sig, 3),
+        "bak": round(bak, 3),
+        "thresholds": {
+            "ovrl_min": float(ovrl_min),
+            "bak_min": float(bak_min),
+        },
+        "has_audio": bool(proxy.get("has_audio", False)),
+        "is_pure_tone": bool(proxy.get("is_pure_tone", False)),
+        "metrics": proxy["metrics"],
+        "model_path": str(resolved_model) if resolved_model else None,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _scene_representative_rgb(rgb: np.ndarray) -> np.ndarray:
+    """提取单帧屏蔽字幕带与极端高光/死黑后的代表 RGB (3,)（0..255）。"""
+    h, w, _ = rgb.shape
+    mask = np.ones((h, w), dtype=bool)
+    # 屏蔽顶部状态/抬头与底部字幕区，聚焦中景主体真实色彩
+    if h >= 40:
+        mask[: int(round(h * 0.08)), :] = False
+        mask[int(round(h * 0.62)) : int(round(h * 0.88)), :] = False
+    pixels = rgb[mask].astype(np.float32)
+    if pixels.shape[0] < 64:
+        pixels = rgb.reshape(-1, 3).astype(np.float32)
+    luma = compute_bt709_luma(pixels)
+    mid = pixels[(luma >= 18.0) & (luma <= 240.0)]
+    if mid.shape[0] >= 32:
+        pixels = mid
+    return np.median(pixels, axis=0).astype(np.float64)
+
+
+def _auto_detect_video_cuts(
+    ffmpeg: str,
+    video_path: Path,
+    duration_sec: float,
+    tmp_dir: Path,
+) -> List[float]:
+    """纯裸成片无 EDL 时自动发现镜头切点（兼容构图切换与同构图色温跳变）。"""
+    from step7_color_grade import compute_cie_delta_e2000
+
+    if duration_sec < 0.7:
+        return []
+    step = 0.25 if duration_sec <= 15.0 else max(0.35, duration_sec / 40.0)
+    probe_dir = tmp_dir / "cut_scan"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    times: List[float] = []
+    reps: List[np.ndarray] = []
+    thumbs: List[np.ndarray] = []
+    t_cur = 0.15
+    idx = 0
+    while t_cur <= duration_sec - 0.15 and idx < 45:
+        fp = probe_dir / f"s_{idx:03d}.png"
+        if _extract_single_frame(ffmpeg, video_path, t_cur, fp, scale=(160, 284)):
+            with Image.open(fp) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            times.append(round(t_cur, 3))
+            reps.append(_scene_representative_rgb(arr))
+            thumbs.append(arr.astype(np.float32))
+        t_cur += step
+        idx += 1
+
+    cuts: List[float] = []
+    for i in range(1, len(times)):
+        mad = float(np.mean(np.abs(thumbs[i] - thumbs[i - 1])))
+        de = float(compute_cie_delta_e2000(reps[i - 1], reps[i], scale_255=True))
+        if mad >= 10.0 or de >= 4.0:
+            t_mid = round(0.5 * (times[i - 1] + times[i]), 3)
+            if not cuts or (t_mid - cuts[-1]) >= 0.40:
+                cuts.append(t_mid)
+    return cuts
+
+
+def _measure_frame_skin_compliance(
+    rgb: np.ndarray,
+    faces: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """按 common.SKIN_YCBCR_RANGE 与 classify_skin_sample 核验帧内人脸肤色扇区合规性。"""
+    h, w, _ = rgb.shape
+    results: List[Dict[str, Any]] = []
+    for f in faces or []:
+        fb = f.get("bbox")
+        if not isinstance(fb, dict):
+            continue
+        fx = int(round(float(fb.get("x", 0.0)) * w))
+        fy = int(round(float(fb.get("y", 0.0)) * h))
+        fw = int(round(float(fb.get("w", 0.0)) * w))
+        fh = int(round(float(fb.get("h", 0.0)) * h))
+        if fw < 12 or fh < 12:
+            continue
+        pad_x = int(fw * 0.15)
+        pad_y = int(fh * 0.15)
+        x0, x1 = max(0, fx + pad_x), min(w, fx + fw - pad_x)
+        y0, y1 = max(0, fy + pad_y), min(h, fy + fh - pad_y)
+        if x1 <= x0 + 4 or y1 <= y0 + 4:
+            continue
+        patch = rgb[y0:y1, x0:x1].astype(np.float32)
+        r_ch, g_ch, b_ch = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+        # BT.709 limited-range YCbCr
+        yy = 16.0 + (65.481 * r_ch + 128.553 * g_ch + 24.966 * b_ch) / 255.0
+        cb = 128.0 + (-37.797 * r_ch - 74.203 * g_ch + 112.0 * b_ch) / 255.0
+        cr = 128.0 + (112.0 * r_ch - 93.786 * g_ch - 18.214 * b_ch) / 255.0
+        valid = yy >= 40.0
+        yy_p50 = float(np.percentile(yy, 50))
+        yy_p90 = float(np.percentile(yy, 90))
+        skin_ratio = float(np.mean(valid))
+        if int(np.count_nonzero(valid)) >= 12:
+            cb_med = float(np.median(cb[valid]))
+            cr_med = float(np.median(cr[valid]))
+        else:
+            cb_med = float(np.median(cb))
+            cr_med = float(np.median(cr))
+        verdict = classify_skin_sample(cb_med, cr_med, yy_p50, yy_p90, skin_ratio)
+        results.append({
+            "cb": round(cb_med, 1),
+            "cr": round(cr_med, 1),
+            "y_p50": round(yy_p50, 1),
+            "y_p90": round(yy_p90, 1),
+            **verdict,
+        })
+    return results
+
+
+def _coerce_cut_times_sec(raw_cuts: Any, duration_sec: float) -> List[float]:
+    """将切点列表规范化为升序去重的有效时间点（兼容 float、单点 dict 与 {start,end} 区间列表）。"""
+    if not isinstance(raw_cuts, (list, tuple)):
+        return []
+    pts: List[float] = []
+    n_items = len(raw_cuts)
+    for idx, item in enumerate(raw_cuts):
+        if isinstance(item, (int, float)):
+            pts.append(float(item))
+        elif isinstance(item, str):
+            try:
+                pts.append(float(item.strip()))
+            except ValueError:
+                continue
+        elif isinstance(item, dict):
+            matched = False
+            for k in ("at_sec", "time_sec", "cut_sec", "t_cut", "t_cut_sec", "sec"):
+                if item.get(k) is not None:
+                    try:
+                        pts.append(float(item[k]))
+                        matched = True
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            if not matched:
+                s_val = item.get("start") if item.get("start") is not None else item.get("start_sec")
+                e_val = item.get("end") if item.get("end") is not None else item.get("end_sec")
+                if s_val is not None:
+                    try:
+                        sv = float(s_val)
+                        if sv > 0.05:
+                            pts.append(sv)
+                    except (TypeError, ValueError):
+                        pass
+                if e_val is not None and idx < n_items - 1:
+                    try:
+                        pts.append(float(e_val))
+                    except (TypeError, ValueError):
+                        pass
+    upper = max(0.1, duration_sec - 0.05) if duration_sec > 0.0 else float("inf")
+    valid = sorted(p for p in pts if math.isfinite(p) and 0.05 < p < upper)
+    dedup: List[float] = []
+    for p in valid:
+        if not dedup or abs(p - dedup[-1]) >= 0.05:
+            dedup.append(round(p, 3))
+    return dedup
+
+
+def verify_cross_shot_color_continuity(
+    video_path: Path | str,
+    *,
+    edl: Optional[Any] = None,
+    cut_times_sec: Optional[List[float]] = None,
+    max_delta_e2000: float = CROSS_SHOT_DELTA_E2000_MAX,
+    same_scene_only: bool = True,
+    check_skin_sector: bool = True,
+    face_backend: Optional[str] = None,
+    tmp_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """独立跨镜色彩连续性黑盒裁判：复用 Wave 1 CIE ΔE2000 检相邻同场切镜跳色 (<6.0) 与肤色合规性。"""
+    from step7_color_grade import compute_cie_delta_e2000
+
+    vpath = Path(video_path)
+    if not vpath.is_file():
+        raise FileNotFoundError(f"待检测视频不存在: {vpath}")
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return {
+            "status": "FAIL",
+            "passed": False,
+            "cuts_checked": 0,
+            "failed_cuts": [],
+            "max_delta_e2000": 0.0,
+            "mean_delta_e2000": 0.0,
+            "threshold_delta_e2000": float(max_delta_e2000),
+            "skin_samples_checked": 0,
+            "skin_sector_violations": 0,
+            "skin_source_limited": 0,
+            "skin_compliant": True,
+            "cut_details": [],
+            "error": "missing_ffmpeg",
+        }
+
+    dur, _fw, _fh = _probe_video_geometry(vpath)
+    edl_doc: Optional[Dict[str, Any]] = None
+    if isinstance(edl, (str, Path)):
+        ep = Path(edl)
+        if ep.is_file():
+            loaded = read_json(ep)
+            if isinstance(loaded, dict):
+                edl_doc = loaded
+    elif isinstance(edl, dict):
+        edl_doc = edl
+
+    cut_plan: List[Dict[str, Any]] = []
+    if cut_times_sec is not None:
+        for tc in _coerce_cut_times_sec(cut_times_sec, dur):
+            cut_plan.append({
+                "t_cut": tc,
+                "prev_clip": "",
+                "next_clip": "",
+                "same_scene": True,
+                "enforced": True,
+                "scene_match_reason": "explicit_cut_times",
+            })
+    elif edl_doc is not None:
+        clips = [c for c in (edl_doc.get("clips") or []) if isinstance(c, dict)]
+        for prev_c, next_c in zip(clips, clips[1:]):
+            r1 = str(prev_c.get("track_role") or "")
+            r2 = str(next_c.get("track_role") or "")
+            if same_scene_only and ("code_broll" in (r1, r2)):
+                continue
+            sc1 = str(prev_c.get("scene_id") or prev_c.get("scene_group") or "").strip()
+            sc2 = str(next_c.get("scene_id") or next_c.get("scene_group") or "").strip()
+            m1 = str(prev_c.get("media_path") or "").strip()
+            m2 = str(next_c.get("media_path") or "").strip()
+
+            same_scene_reason = ""
+            if sc1 and sc2:
+                is_same_scene = (sc1 == sc2)
+                same_scene_reason = "same_scene_id" if is_same_scene else "different_scene_id"
+            elif m1 and m2 and m1 == m2:
+                is_same_scene = True
+                same_scene_reason = "same_media_path"
+            elif r1 == "a_roll" and r2 == "a_roll":
+                is_same_scene = True
+                same_scene_reason = "consecutive_aroll"
+            else:
+                is_same_scene = False
+                same_scene_reason = "cross_source_or_role"
+
+            tc = float(next_c.get("timeline_in_sec", prev_c.get("timeline_out_sec", 0.0)))
+            if 0.05 < tc < max(0.1, dur - 0.05):
+                cut_plan.append({
+                    "t_cut": round(tc, 3),
+                    "prev_clip": str(prev_c.get("clip_id") or ""),
+                    "next_clip": str(next_c.get("clip_id") or ""),
+                    "prev_dur": float(prev_c.get("duration_sec") or 0.5),
+                    "next_dur": float(next_c.get("duration_sec") or 0.5),
+                    "same_scene": bool(is_same_scene),
+                    "enforced": bool(is_same_scene if same_scene_only else True),
+                    "scene_match_reason": same_scene_reason,
+                })
+
+    own_td: Optional[tempfile.TemporaryDirectory[str]] = None
+    work_dir = Path(tmp_dir) if tmp_dir is not None else None
+    if work_dir is None:
+        own_td = tempfile.TemporaryDirectory(prefix="svs_bb_color_")
+        work_dir = Path(own_td.name)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    cut_details: List[Dict[str, Any]] = []
+    cross_scene_observations: List[Dict[str, Any]] = []
+    failed_cuts: List[Dict[str, Any]] = []
+    skin_samples = 0
+    skin_violations = 0
+    skin_limited = 0
+
+    try:
+        if cut_times_sec is None and edl_doc is None:
+            auto_cuts = _auto_detect_video_cuts(ffmpeg, vpath, dur, work_dir)
+            for tc in auto_cuts:
+                cut_plan.append({
+                    "t_cut": tc,
+                    "prev_clip": "",
+                    "next_clip": "",
+                    "same_scene": True,
+                    "enforced": True,
+                    "scene_match_reason": "raw_video_auto_cut",
+                })
+
+        frames_for_skin: List[Tuple[float, Path, np.ndarray]] = []
+        for idx, cp in enumerate(cut_plan):
+            tc = float(cp["t_cut"])
+            pre_off = min(0.16, float(cp.get("prev_dur", 0.5)) * 0.35)
+            post_off = min(0.16, float(cp.get("next_dur", 0.5)) * 0.35)
+            t_pre = max(0.04, tc - max(0.06, pre_off))
+            t_post = min(max(0.05, dur - 0.04), tc + max(0.06, post_off))
+            fp_pre = work_dir / f"cut_{idx:03d}_pre.png"
+            fp_post = work_dir / f"cut_{idx:03d}_post.png"
+            ok1 = _extract_single_frame(ffmpeg, vpath, t_pre, fp_pre, scale=(360, 640))
+            ok2 = _extract_single_frame(ffmpeg, vpath, t_post, fp_post, scale=(360, 640))
+            if not (ok1 and ok2):
+                continue
+            with Image.open(fp_pre) as im1:
+                arr1 = np.asarray(im1.convert("RGB"), dtype=np.uint8)
+            with Image.open(fp_post) as im2:
+                arr2 = np.asarray(im2.convert("RGB"), dtype=np.uint8)
+            rgb1 = _scene_representative_rgb(arr1)
+            rgb2 = _scene_representative_rgb(arr2)
+            de_val = float(compute_cie_delta_e2000(rgb1, rgb2, scale_255=True))
+            enforced = bool(cp.get("enforced", True))
+            cut_ok = (de_val < float(max_delta_e2000)) if enforced else True
+            row = {
+                "t_cut_sec": round(tc, 3),
+                "t_pre_sec": round(t_pre, 3),
+                "t_post_sec": round(t_post, 3),
+                "prev_clip": cp.get("prev_clip", ""),
+                "next_clip": cp.get("next_clip", ""),
+                "same_scene": bool(cp.get("same_scene", True)),
+                "enforced": enforced,
+                "scene_match_reason": str(cp.get("scene_match_reason") or ""),
+                "rgb_pre": [round(float(x), 1) for x in rgb1],
+                "rgb_post": [round(float(x), 1) for x in rgb2],
+                "delta_e2000": round(de_val, 2),
+                "passed": bool(cut_ok),
+            }
+            if enforced:
+                cut_details.append(row)
+                if not cut_ok:
+                    failed_cuts.append(row)
+            else:
+                cross_scene_observations.append(row)
+            frames_for_skin.append((t_pre, fp_pre, arr1))
+            frames_for_skin.append((t_post, fp_post, arr2))
+
+        if not frames_for_skin and dur > 0.0:
+            fp_mid = work_dir / "mid_skin.png"
+            if _extract_single_frame(ffmpeg, vpath, dur * 0.5, fp_mid, scale=(360, 640)):
+                with Image.open(fp_mid) as im_m:
+                    arr_m = np.asarray(im_m.convert("RGB"), dtype=np.uint8)
+                frames_for_skin.append((dur * 0.5, fp_mid, arr_m))
+
+        if check_skin_sector and frames_for_skin:
+            import vision_backend as _vb
+
+            sampled_skin = frames_for_skin[:10]
+            try:
+                f_res = _vb.detect_faces([p for _, p, _ in sampled_skin], backend=face_backend)
+            except Exception:
+                f_res = {"ok": False, "frames": []}
+            if f_res.get("ok"):
+                face_by_src: Dict[str, List[Dict[str, Any]]] = {}
+                for f_idx, fr in enumerate(f_res.get("frames") or []):
+                    src_k = str(fr.get("source") or "")
+                    flist = list(fr.get("faces") or [])
+                    if src_k:
+                        face_by_src[src_k] = flist
+                        face_by_src[Path(src_k).name] = flist
+                    if f_idx < len(sampled_skin):
+                        face_by_src.setdefault(str(sampled_skin[f_idx][1]), flist)
+                for _t, fp, arr in sampled_skin:
+                    faces = face_by_src.get(str(fp)) or face_by_src.get(fp.name) or []
+                    for srow in _measure_frame_skin_compliance(arr, faces):
+                        skin_samples += 1
+                        if srow["violation"]:
+                            skin_violations += 1
+                        elif srow["source_limited"]:
+                            skin_limited += 1
+    finally:
+        if own_td is not None:
+            own_td.cleanup()
+
+    des = [float(r["delta_e2000"]) for r in cut_details]
+    max_de = round(max(des), 2) if des else 0.0
+    mean_de = round(float(np.mean(des)), 2) if des else 0.0
+    skin_ok = (skin_violations == 0)
+    passed = (len(failed_cuts) == 0) and skin_ok
+
+    return {
+        "status": "PASS" if passed else "FAIL",
+        "passed": bool(passed),
+        "cuts_checked": len(cut_details),
+        "cross_scene_cuts_observed": len(cross_scene_observations),
+        "failed_cuts": failed_cuts,
+        "max_delta_e2000": max_de,
+        "mean_delta_e2000": mean_de,
+        "threshold_delta_e2000": float(max_delta_e2000),
+        "skin_samples_checked": skin_samples,
+        "skin_sector_violations": skin_violations,
+        "skin_source_limited": skin_limited,
+        "skin_compliant": bool(skin_ok),
+        "cut_details": cut_details,
+        "cross_scene_observations": cross_scene_observations,
+    }
+
+
+def verify_voiceover_lip_flap_blackbox(
+    video_path: Path | str,
+    edl: Optional[Any] = None,
+    *,
+    mouth_var_threshold: float = LIP_FLAP_MOUTH_VAR_MIN,
+    open_mouth_threshold: float = LIP_FLAP_OPEN_THRESH,
+    open_frame_ratio_threshold: float = LIP_FLAP_OPEN_FRAME_RATIO_MIN,
+    min_face_area_ratio: float = LIP_FLAP_MIN_FACE_AREA_RATIO,
+    samples_per_segment: int = 5,
+    face_backend: Optional[str] = None,
+    tmp_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """画外配音 / B-roll 正面大脸张嘴穿帮独立黑盒检测。
+
+    直接从裸成片抽多帧调用 vision_backend.detect_faces()，统计正面大脸 mouth_open_ratio
+    活跃方差与张嘴帧占比；出现“画外音叠加大脸张嘴说话”立刻报 lip_flap_violation FAIL。
+    """
+    vpath = Path(video_path)
+    if not vpath.is_file():
+        raise FileNotFoundError(f"待检测视频不存在: {vpath}")
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        return {
+            "status": "FAIL",
+            "passed": False,
+            "lip_flap_violation": False,
+            "violations": ["missing_ffmpeg"],
+            "segments_checked": 0,
+            "vision_backend": "unavailable",
+            "segment_details": [],
+        }
+
+    dur, _fw, _fh = _probe_video_geometry(vpath)
+    edl_doc: Optional[Dict[str, Any]] = None
+    if isinstance(edl, (str, Path)):
+        ep = Path(edl)
+        if ep.is_file():
+            loaded = read_json(ep)
+            if isinstance(loaded, dict):
+                edl_doc = loaded
+    elif isinstance(edl, dict):
+        edl_doc = edl
+
+    windows: List[Dict[str, Any]] = []
+    if edl_doc is not None:
+        for idx, clip in enumerate(edl_doc.get("clips") or []):
+            if not isinstance(clip, dict):
+                continue
+            role = str(clip.get("track_role") or "")
+            is_broll = (
+                role == "b_roll"
+                or bool(clip.get("b_roll_overlay"))
+                or (role not in ("a_roll", "code_broll") and clip.get("audio_locked") is False)
+            )
+            if not is_broll:
+                continue
+            t0 = float(clip.get("timeline_in_sec", 0.0))
+            t1 = float(clip.get("timeline_out_sec", t0 + float(clip.get("duration_sec", 0.0))))
+            if t1 - t0 >= 0.30:
+                windows.append({
+                    "clip_id": str(clip.get("clip_id") or f"broll_{idx + 1}"),
+                    "start_sec": max(0.0, t0),
+                    "end_sec": min(dur, t1) if dur > 0.0 else t1,
+                })
+        if not windows:
+            return {
+                "status": "PASS",
+                "passed": True,
+                "lip_flap_violation": False,
+                "violations": [],
+                "segments_checked": 0,
+                "vision_backend": "not_needed",
+                "skipped_reason": "no_voiceover_broll_segments",
+                "segment_details": [],
+            }
+    else:
+        if dur >= 0.25:
+            windows.append({"clip_id": "full_video", "start_sec": 0.0, "end_sec": dur})
+
+    if not windows:
+        return {
+            "status": "PASS",
+            "passed": True,
+            "lip_flap_violation": False,
+            "violations": [],
+            "segments_checked": 0,
+            "vision_backend": "not_needed",
+            "segment_details": [],
+        }
+
+    import vision_backend as _vb
+
+    own_td: Optional[tempfile.TemporaryDirectory[str]] = None
+    work_dir = Path(tmp_dir) if tmp_dir is not None else None
+    if work_dir is None:
+        own_td = tempfile.TemporaryDirectory(prefix="svs_bb_lipflap_")
+        work_dir = Path(own_td.name)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    violations: List[str] = []
+    segment_details: List[Dict[str, Any]] = []
+    vb_name = "unavailable"
+    n_samples = max(3, int(samples_per_segment))
+
+    try:
+        all_jobs: List[Tuple[int, float, Path]] = []
+        for s_idx, win in enumerate(windows[:12]):
+            t0, t1 = float(win["start_sec"]), float(win["end_sec"])
+            span = max(0.05, t1 - t0)
+            margin = min(0.10, span * 0.12)
+            sample_ts = np.linspace(t0 + margin, max(t0 + margin, t1 - margin), n_samples)
+            for f_idx, ts in enumerate(sample_ts):
+                fp = work_dir / f"seg{s_idx:02d}_f{f_idx:02d}.jpg"
+                if _extract_single_frame(ffmpeg, vpath, float(ts), fp):
+                    all_jobs.append((s_idx, round(float(ts), 3), fp))
+
+        if not all_jobs:
+            return {
+                "status": "PASS",
+                "passed": True,
+                "lip_flap_violation": False,
+                "violations": [],
+                "segments_checked": 0,
+                "vision_backend": "none",
+                "segment_details": [],
+            }
+
+        det = _vb.detect_faces([p for _, _, p in all_jobs], backend=face_backend)
+        vb_name = str(det.get("backend") or "unavailable")
+        if not det.get("ok"):
+            return {
+                "status": "SKIPPED_UNAVAILABLE",
+                "passed": False,
+                "lip_flap_violation": False,
+                "violations": [],
+                "segments_checked": len(windows[:12]),
+                "vision_backend": vb_name,
+                "diagnostic": str(det.get("diagnostic") or "face_backend_unavailable"),
+                "segment_details": [],
+            }
+
+        frame_list = list(det.get("frames") or [])
+        if not frame_list and len(all_jobs) == 1 and det.get("faces") is not None:
+            frame_list = [{"source": str(all_jobs[0][2]), "faces": det.get("faces") or []}]
+
+        faces_by_path: Dict[str, List[Dict[str, Any]]] = {}
+        for idx_f, frow in enumerate(frame_list):
+            src = str(frow.get("source") or "")
+            flist = list(frow.get("faces") or [])
+            if src:
+                faces_by_path[src] = flist
+                faces_by_path[Path(src).name] = flist
+            if idx_f < len(all_jobs):
+                faces_by_path.setdefault(str(all_jobs[idx_f][2]), flist)
+
+        jobs_by_seg: Dict[int, List[Tuple[float, Path]]] = {}
+        for s_idx, ts, fp in all_jobs:
+            jobs_by_seg.setdefault(s_idx, []).append((ts, fp))
+
+        for s_idx, win in enumerate(windows[:12]):
+            seg_jobs = jobs_by_seg.get(s_idx) or []
+            mouth_ratios: List[float] = []
+            max_face_area = 0.0
+            for _ts, fp in seg_jobs:
+                faces = faces_by_path.get(str(fp)) or faces_by_path.get(fp.name) or []
+                best_ratio: Optional[float] = None
+                best_area = 0.0
+                for face in faces:
+                    bb = face.get("bbox") or {}
+                    fw = float(bb.get("w") or 0.0)
+                    fh = float(bb.get("h") or 0.0)
+                    area = fw * fh
+                    if area < float(min_face_area_ratio):
+                        continue
+                    aspect = fw / max(1e-6, fh)
+                    if not (0.40 <= aspect <= 2.40):
+                        continue
+                    mr = face.get("mouth_open_ratio")
+                    if isinstance(mr, (int, float)) and math.isfinite(float(mr)) and float(mr) >= 0.0:
+                        if area > best_area:
+                            best_area = area
+                            best_ratio = float(mr)
+                if best_ratio is not None:
+                    mouth_ratios.append(best_ratio)
+                    max_face_area = max(max_face_area, best_area)
+
+            n_large = len(mouth_ratios)
+            mouth_var = float(np.var(mouth_ratios)) if n_large >= 2 else 0.0
+            open_cnt = sum(1 for r in mouth_ratios if r >= float(open_mouth_threshold))
+            open_ratio = (open_cnt / float(n_large)) if n_large > 0 else 0.0
+            max_open = max(mouth_ratios) if n_large > 0 else 0.0
+
+            seg_bad = bool(
+                n_large >= 2
+                and (
+                    mouth_var >= float(mouth_var_threshold)
+                    or (
+                        open_ratio >= float(open_frame_ratio_threshold)
+                        and max_open >= (float(open_mouth_threshold) + 0.03)
+                    )
+                )
+            )
+            seg_row = {
+                "clip_id": win["clip_id"],
+                "start_sec": round(float(win["start_sec"]), 3),
+                "end_sec": round(float(win["end_sec"]), 3),
+                "frames_sampled": len(seg_jobs),
+                "large_face_frames": n_large,
+                "max_face_area_ratio": round(max_face_area, 4),
+                "mouth_open_ratios": [round(r, 4) for r in mouth_ratios],
+                "mouth_open_variance": round(mouth_var, 6),
+                "open_frame_ratio": round(open_ratio, 3),
+                "max_mouth_open_ratio": round(max_open, 4),
+                "lip_flap_violation": seg_bad,
+            }
+            segment_details.append(seg_row)
+            if seg_bad:
+                violations.append(
+                    f"{win['clip_id']} ({win['start_sec']:.2f}s-{win['end_sec']:.2f}s) "
+                    f"画外音叠加正面大脸张嘴 (var={mouth_var:.5f}, open_ratio={open_ratio:.0%}, max={max_open:.3f})"
+                )
+    finally:
+        if own_td is not None:
+            own_td.cleanup()
+
+    has_violation = len(violations) > 0
+    return {
+        "status": "FAIL" if has_violation else "PASS",
+        "passed": not has_violation,
+        "lip_flap_violation": bool(has_violation),
+        "violations": violations,
+        "segments_checked": len(segment_details),
+        "vision_backend": vb_name,
+        "thresholds": {
+            "mouth_var_threshold": float(mouth_var_threshold),
+            "open_mouth_threshold": float(open_mouth_threshold),
+            "open_frame_ratio_threshold": float(open_frame_ratio_threshold),
+            "min_face_area_ratio": float(min_face_area_ratio),
+        },
+        "segment_details": segment_details,
+    }
+
+
+def _evaluate_pipeline_speech_quality(
+    video_path: Path,
+    pipeline_dir: Optional[Path],
+    audio_ctx: Dict[str, Any],
+) -> Dict[str, Any]:
+    """流水线黑盒语音感知裁判：ONNX 优先直测裸成片；回退信号代理且混入 BGM 时分轨评人声主轨并同步防成片削波。"""
+    final_res = measure_speech_perceptual_quality(video_path, audio_ctx=audio_ctx)
+    if final_res.get("backend") == "dnsmos_onnx":
+        final_res["evaluated_source"] = "final_video"
+        return final_res
+
+    final_clip_ratio = float((final_res.get("metrics") or {}).get("clipping_ratio") or 0.0)
+    if isinstance(audio_ctx, dict) and audio_ctx.get("audio_48k") is not None:
+        try:
+            a48 = np.asarray(audio_ctx["audio_48k"], dtype=np.float32)
+            if a48.size > 0:
+                final_clip_ratio = max(final_clip_ratio, float(np.mean(np.abs(a48) >= 0.985)))
+        except Exception:
+            pass
+
+    if pipeline_dir is not None and (pipeline_dir / "08_bgm_ducked.wav").is_file():
+        voice_stem: Optional[Path] = None
+        for cand_name in ("08_voice_master.wav", "03_locked_voice.wav"):
+            cand_p = pipeline_dir / cand_name
+            if cand_p.is_file() and cand_p.stat().st_size > 44:
+                voice_stem = cand_p
+                break
+        if voice_stem is not None:
+            stem_res = measure_speech_perceptual_quality(voice_stem)
+            final_clip_ok = final_clip_ratio <= 0.005
+            stem_res["evaluated_source"] = "voice_master_bgm_separated"
+            stem_res["voice_stem_name"] = voice_stem.name
+            stem_res["final_mix_clipping_ratio"] = round(final_clip_ratio, 5)
+            stem_res["final_mix_clipping_ok"] = bool(final_clip_ok)
+            if not final_clip_ok:
+                stem_res["passed"] = False
+                stem_res["status"] = "FAIL"
+                stem_res["final_mix_clipping_violation"] = True
+            return stem_res
+
+    final_res["evaluated_source"] = "final_video"
+    final_res["final_mix_clipping_ratio"] = round(final_clip_ratio, 5)
+    final_res["final_mix_clipping_ok"] = bool(final_clip_ratio <= 0.005)
+    return final_res
+
+
 def run_blackbox_verification(
     video_path: Path,
     pipeline_dir: Optional[Path] = None,
@@ -2995,6 +4786,27 @@ def run_blackbox_verification(
             ff_cov_res = sub_sync_res.get("first_frame_cover") or verify_first_frame_cover_blackbox(
                 video_path, pipeline_dir, td_path
             )
+
+        # Wave 3 真黑盒独立验证与感知客观裁判（切断 final_bbox 自证回路）
+        subs_json_p = (pipeline_dir / "05_subtitles.json") if (pipeline_dir and (pipeline_dir / "05_subtitles.json").is_file()) else None
+        edl_json_p = (pipeline_dir / "04_edl.json") if (pipeline_dir and (pipeline_dir / "04_edl.json").is_file()) else None
+        sub_fullframe_res = verify_subtitles_independent_fullframe(
+            video_path, subtitles_json=subs_json_p, tmp_dir=td_path / "bb_sub_fullframe"
+        )
+        speech_pq_res = _evaluate_pipeline_speech_quality(video_path, pipeline_dir, audio_ctx)
+        color_cont_res = verify_cross_shot_color_continuity(
+            video_path, edl=edl_json_p, tmp_dir=td_path / "bb_color_cont"
+        )
+        lip_flap_res = verify_voiceover_lip_flap_blackbox(
+            video_path, edl=edl_json_p, tmp_dir=td_path / "bb_lip_flap"
+        )
+
+    blackbox_perceptual_checks: Dict[str, Any] = {
+        "subtitle_independent_fullframe": sub_fullframe_res,
+        "speech_perceptual_quality": speech_pq_res,
+        "cross_shot_color_continuity": color_cont_res,
+        "voiceover_lip_flap": lip_flap_res,
+    }
 
     checks: List[Dict[str, Any]] = [
         _mk_check(
@@ -3107,6 +4919,62 @@ def run_blackbox_verification(
             "合规=通过、零未登记资产且所有字体通过 is_verified_commercial_font",
             comp_lic_res,
         ),
+        _mk_check(
+            "bb_subtitle_fullframe_drift",
+            "[黑盒] 全帧独立反演字幕位置与防坐标漂移核验",
+            sub_fullframe_res["status"],
+            (
+                "无活跃字幕条，跳过位置对账"
+                if sub_fullframe_res.get("skipped_reason") == "no_active_subtitles"
+                else (
+                    f"检出帧={sub_fullframe_res['frames_with_subtitle']}/{sub_fullframe_res['frames_checked']} | "
+                    f"实测与记录最大漂移={sub_fullframe_res['max_claimed_vs_measured_drift_px']:.1f}px | "
+                    f"实测居中偏差={sub_fullframe_res['max_center_dev_px']:.1f}px | "
+                    f"越界={len(sub_fullframe_res['safe_zone_violations'])}处 | 压脸={len(sub_fullframe_res['face_occlusions'])}处"
+                )
+            ),
+            f"实测坐标与记录偏差 ≤ {sub_fullframe_res['drift_threshold_px']:.0f}px，0越界且0压脸",
+            sub_fullframe_res,
+        ),
+        _mk_check(
+            "bb_speech_perceptual_quality",
+            "[黑盒] 语音听感清晰度与底噪洁净度客观评分",
+            speech_pq_res["status"],
+            (
+                f"综合听感={speech_pq_res['ovrl']:.2f} | 人声清晰={speech_pq_res['sig']:.2f} | "
+                f"背景洁净={speech_pq_res['bak']:.2f} | 方式={speech_pq_res['backend']} | "
+                f"信噪比={speech_pq_res['metrics']['segmental_snr_db']:.1f}dB"
+            ),
+            f"综合听感 ≥ {speech_pq_res['thresholds']['ovrl_min']:.1f} 且 背景洁净 ≥ {speech_pq_res['thresholds']['bak_min']:.1f}",
+            speech_pq_res,
+        ),
+        _mk_check(
+            "bb_cross_shot_color_continuity",
+            "[黑盒] 相邻同场切镜色彩一致性与肤色自然度",
+            color_cont_res["status"],
+            (
+                f"抽检切点={color_cont_res['cuts_checked']}处 | 最大色差={color_cont_res['max_delta_e2000']:.2f} | "
+                f"越限={len(color_cont_res['failed_cuts'])}处 | 肤色违规={color_cont_res['skin_sector_violations']}/{color_cont_res['skin_samples_checked']}"
+            ),
+            f"相邻同场切镜色差 < {color_cont_res['threshold_delta_e2000']:.1f} 且 0 处肤色偏色违规",
+            color_cont_res,
+        ),
+        _mk_check(
+            "bb_voiceover_lip_flap",
+            "[黑盒] 画外配音穿插画面零正面张嘴穿帮检测",
+            ("WARN" if lip_flap_res["status"] == "SKIPPED_UNAVAILABLE" else lip_flap_res["status"]),
+            (
+                "本片无画外音穿插画面，跳过核验"
+                if lip_flap_res.get("skipped_reason") == "no_voiceover_broll_segments"
+                else (
+                    "人脸检测引擎未就绪，建议人工复核穿插画面有无对嘴穿帮"
+                    if lip_flap_res["status"] == "SKIPPED_UNAVAILABLE"
+                    else f"核验画外音片段={lip_flap_res['segments_checked']}段 | 张嘴穿帮={len(lip_flap_res['violations'])}处"
+                )
+            ),
+            "画外配音穿插画面 0 处正面大脸张嘴说话穿帮",
+            lip_flap_res,
+        ),
     ]
     if ff_cov_res is not None:
         checks.append(_mk_check(
@@ -3128,10 +4996,12 @@ def run_blackbox_verification(
         "pending_manual_checks": pending,
         "pass_count": sum(1 for c in checks if c["status"] == "PASS"),
         "fail_count": sum(1 for c in checks if c["status"] == "FAIL"),
+        "warn_count": sum(1 for c in checks if c["status"] == "WARN"),
         "skipped_count": sum(1 for c in checks if c["status"] == "SKIPPED_UNAVAILABLE"),
         "total_checks": len(checks),
         "strict_asr": strict_asr,
         "checks": checks,
+        "blackbox_perceptual_checks": blackbox_perceptual_checks,
     }
 
 

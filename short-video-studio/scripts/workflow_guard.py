@@ -1191,6 +1191,108 @@ def _analyze_video_profile(video_path: Path, tmp_dir: Path, tag: str) -> Dict[st
     }
 
 
+def generate_blind_review_page(
+    ref_mp4: Optional[Any] = None,
+    out_mp4: Optional[Any] = None,
+    out_dir: Optional[Any] = None,
+    contrast_mp4: Optional[Any] = None,
+    *,
+    candidates: Optional[List[Dict[str, Any]]] = None,
+    title: str = "同素材双盲品质对战",
+    topic_hint: str = "",
+    reference_facts: Optional[List[str]] = None,
+    concrete_proof_keywords: Optional[List[str]] = None,
+    seed: Optional[int] = None,
+    media_mode: str = "auto",
+    write_legacy_aliases: bool = True,
+) -> Dict[str, Any]:
+    """
+    生成同素材匿名乱序 ABX 双盲品质对战页（默认委派至 blind_abx_elo.build_blind_abx_package）。
+    完全向后兼容旧式调用：
+    - generate_blind_review_page(ref_mp4, out_mp4, out_dir, contrast_mp4=...)
+    - generate_blind_review_page(candidates, out_dir, ...)
+    - generate_blind_review_page(out_dir=..., candidates=[...], ...)
+    """
+    from blind_abx_elo import build_blind_abx_package
+
+    eff_candidates = candidates
+    eff_out_dir = out_dir
+
+    # 兼容位置参数 (candidates, out_dir)
+    if isinstance(ref_mp4, (list, tuple)) and eff_candidates is None:
+        eff_candidates = list(ref_mp4)
+        if eff_out_dir is None and out_mp4 is not None:
+            eff_out_dir = out_mp4
+        ref_mp4 = None
+        out_mp4 = None
+
+    if eff_out_dir is None:
+        raise ValueError("generate_blind_review_page 缺少 out_dir 参数。")
+    target_dir = Path(eff_out_dir)
+
+    if eff_candidates is None:
+        if ref_mp4 is None or out_mp4 is None:
+            raise ValueError("必须提供 candidates 列表，或同时提供 ref_mp4 与 out_mp4。")
+        ref_p = Path(ref_mp4)
+        out_p = Path(out_mp4)
+        eff_candidates = [
+            {
+                "arm_id": "reference_style",
+                "role": "human_anchor",
+                "display_name": "参考风格原片 (Reference)",
+                "video_path": str(ref_p),
+            },
+            {
+                "arm_id": "candidate_ours",
+                "role": "candidate",
+                "display_name": "我方复刻成片 (Ours)",
+                "video_path": str(out_p),
+            },
+        ]
+        if contrast_mp4 is not None and Path(contrast_mp4).is_file():
+            eff_candidates.append({
+                "arm_id": "contrast_baseline",
+                "role": "baseline",
+                "display_name": "异风格对照组 (Contrast)",
+                "video_path": str(Path(contrast_mp4)),
+            })
+
+    pkg = build_blind_abx_package(
+        eff_candidates,
+        target_dir,
+        seed=seed,
+        title=title,
+        topic_hint=topic_hint,
+        reference_facts=reference_facts,
+        concrete_proof_keywords=concrete_proof_keywords,
+        media_mode=media_mode,
+    )
+
+    if write_legacy_aliases:
+        legacy_html_path = target_dir / "replication_blind_test.html"
+        legacy_html_path.write_text(
+            Path(pkg["html_path"]).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        answer_mapping: Dict[str, Dict[str, str]] = {}
+        for slot_char, info in (pkg["blind_key"].get("slots") or {}).items():
+            answer_mapping[slot_char] = {
+                "role": str(info.get("display_name") or info.get("role") or ""),
+                "arm_id": str(info.get("arm_id") or ""),
+                "filename": str(info.get("source_filename") or ""),
+            }
+        legacy_key_path = target_dir / "blind_test_answer_key.json"
+        write_json(legacy_key_path, {
+            "created_at": pkg["blind_key"].get("created_at") or _now_iso(),
+            "arena_id": pkg["arena_id"],
+            "mapping": answer_mapping,
+        })
+        pkg["legacy_html_path"] = str(legacy_html_path)
+        pkg["legacy_key_path"] = str(legacy_key_path)
+
+    return pkg
+
+
 def run_replication_diff(
     ref_mp4: Path,
     out_mp4: Path,
@@ -1272,65 +1374,22 @@ def run_replication_diff(
         md_lines.append(f"| {d['display_dim']} | {d['ref']} | {d['out']} | {d['tol']} | {'✅' if d['ok'] else '⚠️'} |")
     (out_dir / "replication_diff.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # 3. 乱序 A/B/C 风格盲测 HTML 页（使用真随机洗牌并将答案分离存至独立 answer_key JSON，绝不内嵌剧透）
-    samples = [("参考风格原片 (Reference)", ref_mp4), ("我方复刻成片 (Ours)", out_mp4)]
-    if contrast_mp4 and contrast_mp4.is_file():
-        samples.append(("异风格对照组 (Contrast)", contrast_mp4))
-    secrets.SystemRandom().shuffle(samples)
-
-    cards_html = []
-    answer_mapping: Dict[str, Dict[str, str]] = {}
-    for label_char, (role_name, vp) in zip(("A", "B", "C"), samples):
-        cards_html.append(
-            f'<div class="card"><h3>样片 {label_char}</h3>'
-            f'<video controls playsinline src="{html.escape(vp.resolve().as_uri())}"></video>'
-            f'<label>风格相似度 (1-5)：<input type="range" class="blind-score" data-label="{label_char}" min="1" max="5" value="4" '
-            f'oninput="this.nextElementSibling.textContent=this.value"><span>4</span></label></div>'
-        )
-        answer_mapping[label_char] = {"role": role_name, "filename": vp.name}
-
-    write_json(out_dir / "blind_test_answer_key.json", {
-        "created_at": _now_iso(),
-        "mapping": answer_mapping,
-    })
-
-    blind_html = f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<title>风格复刻乱序盲测页 (Blind A/B/C Test)</title>
-<style>
-  body {{ font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 24px; }}
-  .grid {{ display: flex; gap: 20px; flex-wrap: wrap; }}
-  .card {{ background: #1e293b; padding: 16px; border-radius: 14px; width: 300px; border: 1px solid #334155; }}
-  video {{ width: 100%; border-radius: 10px; background: #000; }}
-  button {{ margin-top: 16px; background: #38bdf8; color: #0f172a; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }}
-  .hint {{ margin-top: 16px; color: #94a3b8; font-size: 13px; }}
-</style>
-</head>
-<body>
-  <h2>风格复刻乱序盲测 (请凭直觉判断哪两条气质同源)</h2>
-  <div class="grid">{''.join(cards_html)}</div>
-  <button type="button" onclick="exportBlindJson()">导出盲测结果 JSON</button>
-  <p class="hint">注：为保证双盲客观性，本页不含任何标签剧透。完成打分并导出 JSON 后，可打开同目录 <code>blind_test_answer_key.json</code> 核对真相。</p>
-  <script>
-    function exportBlindJson() {{
-      const scores = Array.from(document.querySelectorAll('.blind-score')).map(el => ({{
-        sample: el.dataset.label,
-        similarity_score: Number(el.value)
-      }}));
-      const payload = {{ exported_at: new Date().toISOString(), scores }};
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'blind_test_results.json';
-      a.click();
-    }}
-  </script>
-</body>
-</html>
-"""
-    (out_dir / "replication_blind_test.html").write_text(blind_html, encoding="utf-8")
+    # 3. 同素材匿名乱序 ABX 双盲对战页（委派至 blind_abx_elo，并兼容写出 replication_blind_test.html / blind_test_answer_key.json）
+    blind_pkg = generate_blind_review_page(
+        ref_mp4,
+        out_mp4,
+        out_dir,
+        contrast_mp4=contrast_mp4,
+        title="风格复刻与同素材双盲品质对战",
+        write_legacy_aliases=True,
+    )
+    report["blind_abx"] = {
+        "arena_id": blind_pkg["arena_id"],
+        "html_filename": Path(blind_pkg["html_path"]).name,
+        "key_filename": Path(blind_pkg["key_path"]).name,
+        "legacy_html_filename": "replication_blind_test.html",
+        "legacy_key_filename": "blind_test_answer_key.json",
+    }
     return report
 
 
@@ -2112,6 +2171,29 @@ def main() -> None:
     p_rd.add_argument("--contrast")
     p_rd.add_argument("--out-dir", required=True)
 
+    p_abx_b = sub.add_parser("blind-abx-build", help="生成同素材匿名乱序 ABX 双盲品质对战包与独立 blind_key.json")
+    p_abx_b.add_argument("--out-dir", required=True, type=Path)
+    p_abx_b.add_argument("--arm", action="append", default=[], help="参赛视频项 arm_id:role:video_path（可重复）")
+    p_abx_b.add_argument("--candidates-json", default="", help="可选：候选视频清单 JSON 路径")
+    p_abx_b.add_argument("--seed", type=int, default=None)
+    p_abx_b.add_argument("--title", default="同素材双盲品质对战")
+    p_abx_b.add_argument("--topic-hint", default="")
+    p_abx_b.add_argument("--fact", action="append", default=[])
+    p_abx_b.add_argument("--proof-kw", action="append", default=[])
+    p_abx_b.add_argument("--media-mode", choices=("auto", "copy", "none"), default="auto")
+    p_abx_b.add_argument("--no-legacy-aliases", action="store_true")
+
+    p_abx_s = sub.add_parser("blind-abx-score", help="回收匿名盲测投票并执行 Bradley-Terry / Elo 统计裁判")
+    p_abx_s.add_argument("--blind-key", required=True, type=Path)
+    p_abx_s.add_argument("--votes", required=True, action="append")
+    p_abx_s.add_argument("--out-dir", type=Path, default=None)
+    p_abx_s.add_argument("--fact", action="append", default=None)
+    p_abx_s.add_argument("--proof-kw", action="append", default=None)
+    p_abx_s.add_argument("--candidate-arm", default=None)
+    p_abx_s.add_argument("--baseline-arm", default=None)
+    p_abx_s.add_argument("--human-anchor-arm", default=None)
+    p_abx_s.add_argument("--fail-on-gate", action="store_true")
+
     p_td = sub.add_parser("tidy")
     p_td.add_argument("--pipeline-dir", required=True)
     p_td.add_argument("--out-dir")
@@ -2195,6 +2277,47 @@ def main() -> None:
             f"匹配维度={rep['dimensions_matched']}/{rep['dimensions_total']}"
         )
         if rep["clean_room_block"]:
+            raise SystemExit(2)
+    elif args.cmd == "blind-abx-build":
+        from blind_abx_elo import load_candidates_for_cli
+        cands = load_candidates_for_cli(args.arm, args.candidates_json or None)
+        pkg = generate_blind_review_page(
+            out_dir=args.out_dir,
+            candidates=cands,
+            title=args.title,
+            topic_hint=args.topic_hint,
+            reference_facts=args.fact,
+            concrete_proof_keywords=args.proof_kw,
+            seed=args.seed,
+            media_mode=args.media_mode,
+            write_legacy_aliases=not args.no_legacy_aliases,
+        )
+        print(
+            f"[workflow] 双盲对战包已生成 arena={pkg['arena_id']} "
+            f"({pkg['clip_count']} 条样片 / {pkg['pair_count']} 场对决) -> {pkg['html_path']}"
+        )
+    elif args.cmd == "blind-abx-score":
+        from blind_abx_elo import _load_vote_objects, evaluate_blind_abx_votes
+        all_votes: List[Dict[str, Any]] = []
+        for vp in args.votes:
+            all_votes.extend(_load_vote_objects(vp))
+        target_out = args.out_dir if args.out_dir is not None else args.blind_key.parent
+        rep = evaluate_blind_abx_votes(
+            all_votes,
+            args.blind_key,
+            output_dir=target_out,
+            reference_facts=args.fact,
+            concrete_proof_keywords=args.proof_kw,
+            candidate_arm=args.candidate_arm,
+            baseline_arm=args.baseline_arm,
+            human_anchor_arm=args.human_anchor_arm,
+        )
+        g = rep["gates"]
+        print(
+            f"[workflow] 双盲裁判完成 votes={rep['vote_count']} "
+            f"gates={'PASS' if g['all_passed'] else 'FAIL'}"
+        )
+        if args.fail_on_gate and not g["all_passed"]:
             raise SystemExit(2)
     elif args.cmd == "tidy":
         tidy_workspace(

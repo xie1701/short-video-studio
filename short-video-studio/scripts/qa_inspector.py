@@ -111,6 +111,20 @@ _QA_PLAIN_REPLACEMENTS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bexact_copy_matched\b", re.IGNORECASE), "画面规定文案未全部对齐"),
     (re.compile(r"\bMAD\b"), "像素偏差"),
     (re.compile(r"\bstep\d+\b", re.IGNORECASE), "对应制作步骤"),
+    (re.compile(r"\bdnsmos_onnx\b", re.IGNORECASE), "语音听感模型评估"),
+    (re.compile(r"\bsignal_proxy\b", re.IGNORECASE), "声学信号物理评估"),
+    (re.compile(r"\bnumpy_foreground_mask\b", re.IGNORECASE), "像素高对比前景定位"),
+    (re.compile(r"\bapple_vision\b", re.IGNORECASE), "系统画面识读"),
+    (re.compile(r"\bmediapipe\b", re.IGNORECASE), "人脸关键点识别"),
+    (re.compile(r"\brapidocr\b", re.IGNORECASE), "离线画面识字"),
+    (re.compile(r"\bDNSMOS\b", re.IGNORECASE), "语音听感评分"),
+    (re.compile(r"\bONNX\b", re.IGNORECASE), "本地轻量模型"),
+    (re.compile(r"CIE\s*[Δ△]?E\s*2000", re.IGNORECASE), "国际标准色差"),
+    (re.compile(r"[Δ△]E\s*2000", re.IGNORECASE), "标准色差"),
+    (re.compile(r"\bfinal_bbox\b", re.IGNORECASE), "预设字幕坐标"),
+    (re.compile(r"\bblackbox_geometry_drift_detected\b", re.IGNORECASE), "字幕位置漂移检出"),
+    (re.compile(r"\blip_flap_violation\b", re.IGNORECASE), "画外音对嘴穿帮"),
+    (re.compile(r"\bmouth_open_ratio\b", re.IGNORECASE), "嘴部张合度"),
 )
 
 
@@ -729,9 +743,9 @@ def inspect_video(
         ))
 
         # 8. 镜头时长分布 + 零同源倒带 + A-Roll 占比
-        durs = [float(c["duration_sec"]) for c in edl["clips"]]
-        min_d, max_d = min(durs), max(durs)
-        med_d = statistics.median(durs)
+        durs = [float(c["duration_sec"]) for c in (edl.get("clips") or [])]
+        min_d, max_d = (min(durs), max(durs)) if durs else (0.0, 0.0)
+        med_d = statistics.median(durs) if durs else 0.0
         rewind_count = 0
         clips_list = edl.get("clips", [])
         last_src_out_by_mp: Dict[str, float] = {}
@@ -2569,6 +2583,27 @@ def inspect_video(
     warn_cnt = sum(1 for c in checks if c["status"] == "WARN")
     skip_cnt = sum(1 for c in checks if c["status"] == "SKIPPED_UNAVAILABLE")
 
+    bb_perceptual = (
+        bb_res.get("blackbox_perceptual_checks")
+        if isinstance(bb_res.get("blackbox_perceptual_checks"), dict)
+        else {}
+    )
+    _bb_perceptual_ids = (
+        "bb_subtitle_fullframe_drift",
+        "bb_speech_perceptual_quality",
+        "bb_cross_shot_color_continuity",
+        "bb_voiceover_lip_flap",
+    )
+    _bb_p_checks = [c for c in checks if c["id"] in _bb_perceptual_ids]
+    bb_perceptual_summary: Dict[str, Any] = {
+        "total": len(_bb_p_checks),
+        "pass_count": sum(1 for c in _bb_p_checks if c["status"] == "PASS"),
+        "fail_count": sum(1 for c in _bb_p_checks if c["status"] == "FAIL"),
+        "warn_count": sum(1 for c in _bb_p_checks if c["status"] == "WARN"),
+        "failed_checks": [c["id"] for c in _bb_p_checks if c["status"] == "FAIL"],
+        "all_passed": all(c["status"] != "FAIL" for c in _bb_p_checks),
+    }
+
     report: Dict[str, Any] = {
         "step": "10_qa_inspector",
         "video_path": str(video_path.resolve()),
@@ -2594,6 +2629,8 @@ def inspect_video(
         "skipped_count": skip_cnt,
         "total_checks": len(checks),
         "checks": checks,
+        "blackbox_perceptual_checks": bb_perceptual,
+        "blackbox_perceptual_summary": bb_perceptual_summary,
         "blackbox_details": bb_res,
     }
     if benchmark_path and benchmark_path.exists():
@@ -2680,6 +2717,10 @@ def inspect_video(
         "bb_sfx_in_window_lift": "提示音和画面动作严丝合缝",
         "bb_blind_asr_proxy": "脱离字幕盲听还原台词清晰准确",
         "bb_compliance_and_license": "台词文案合规、素材授权状态已核清",
+        "bb_subtitle_fullframe_drift": "脱离预设坐标独立核验字幕真实位置与防漂移",
+        "bb_speech_perceptual_quality": "人声清晰度、底噪洁净度与防混响听感体检",
+        "bb_cross_shot_color_continuity": "相邻同场切镜色彩衔接一致性与自然肤色体检",
+        "bb_voiceover_lip_flap": "画外配音穿插画面零正面张嘴穿帮核验",
         "bb_first_frame_cover": "成片开头第 0 帧已成功压入设定封面图",
         "interrupt_budget": "与你的交互确认控制在 3 次以内、没多打扰",
     }
@@ -2875,6 +2916,46 @@ def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
             f"- 核验结果：`{'通过' if ff_cov.get('passed') else '未通过'}`（覆盖开头 `{ff_cov.get('first_frame_cover_frames', 1)}` 帧）",
             f"- 画面相似度：`{ff_cov.get('correlation', '-')}`（要求 ≥ 0.85）；像素偏差均值：`{ff_cov.get('mad', '-')}`（要求 ≤ 28.0）；第 0 帧平均亮度：`{ff_cov.get('frame0_mean_luma', '-')}`",
         ])
+
+    bb_p = report.get("blackbox_perceptual_checks") if isinstance(report.get("blackbox_perceptual_checks"), dict) else {}
+    if bb_p:
+        lines.extend([
+            "",
+            "### 2.5 独立真黑盒感知与防漂移专项复核",
+        ])
+        sub_ff = bb_p.get("subtitle_independent_fullframe")
+        if isinstance(sub_ff, dict):
+            drift_flag = "发现明显偏移" if sub_ff.get("blackbox_geometry_drift_detected") else "未发现偏移"
+            lines.append(
+                f"- **脱离预设坐标独立核验字幕**：`{'通过' if sub_ff.get('passed') else '未通过'}` · {drift_flag}"
+                f"（实测与记录最大偏差 `{sub_ff.get('max_claimed_vs_measured_drift_px', 0.0)}px`，"
+                f"实测居中偏差 `{sub_ff.get('max_center_dev_px', 0.0)}px`）"
+            )
+        spq = bb_p.get("speech_perceptual_quality")
+        if isinstance(spq, dict):
+            method_cn = _plain_cn_qa_text(spq.get("backend") or "声学信号物理评估")
+            lines.append(
+                f"- **人声清晰度与底噪洁净听感**：`{'通过' if spq.get('passed') else '未通过'}`"
+                f"（综合 `{spq.get('ovrl', '-')}` / 人声 `{spq.get('sig', '-')}` / 背景洁净 `{spq.get('bak', '-')}`，评估方式：{method_cn}）"
+            )
+        col_c = bb_p.get("cross_shot_color_continuity")
+        if isinstance(col_c, dict):
+            lines.append(
+                f"- **相邻同场切镜色彩一致性**：`{'通过' if col_c.get('passed') else '未通过'}`"
+                f"（抽检切点 `{col_c.get('cuts_checked', 0)}` 处，最大色差 `{col_c.get('max_delta_e2000', 0.0)}`，"
+                f"肤色偏色违规 `{col_c.get('skin_sector_violations', 0)}` 处）"
+            )
+        lip_f = bb_p.get("voiceover_lip_flap")
+        if isinstance(lip_f, dict):
+            lip_state = (
+                "环境未就绪提醒人工复核"
+                if lip_f.get("status") == "SKIPPED_UNAVAILABLE"
+                else ("通过" if lip_f.get("passed") else "未通过")
+            )
+            lines.append(
+                f"- **画外配音画面零正面张嘴穿帮**：`{lip_state}`"
+                f"（抽检画外音片段 `{lip_f.get('segments_checked', 0)}` 段，穿帮 `{len(lip_f.get('violations') or [])}` 处）"
+            )
     return lines
 
 
