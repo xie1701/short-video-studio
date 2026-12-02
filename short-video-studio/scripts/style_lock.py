@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """
-风格锁：未经用户同意，管线必须 100% 套用所选风格的库参数。
+风格锁：按创作模式守护所选风格的视觉品牌基准（editorial 共创模式）或 1:1 像素复刻标准（replica 模式）。
+
+双模式分工：
+  - editorial（流水线默认共创模式，由 run_pipeline.py 写入 style_spectrum_applied.json）：
+    严锁视觉品牌 Design Tokens（字族、配色、阴影/无假描边、安全区、调色 LUT 与硬切规范），
+    放行镜长、B-roll 占比、花字数量、画中画与包装技法等叙事节奏项，让内容和创作者意图弹性发挥。
+  - replica（1:1 像素复刻模式，也是独立工具未持久化模式时的兼容默认）：
+    逐项 100% 硬锁风格库参数，任何偏离须先经用户同意并通过 --waive 留痕。
 
 背景（用户实测）：Agent 执行时会「顺手」改风格的标准——放大字号、换颜色、加转场、
 调 B-roll 比例、改花字条数——而且不说明。用户的原话是：
@@ -16,8 +23,8 @@
   3. 应用配置：pipeline/style_spectrum_applied.json vs 风格库条目
 
 用法：
-  python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline          # 只检查，PASS/FAIL（默认 replica）
-  python3 scripts/style_lock.py --pipeline-dir <p> --creative-mode editorial  # 仅硬锁视觉品牌 Design Tokens
+  python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline          # 自动读取持久化模式，缺省回退 replica
+  python3 scripts/style_lock.py --pipeline-dir <p> --creative-mode editorial  # 共创模式：仅硬锁视觉品牌 Design Tokens
   python3 scripts/style_lock.py --style-id style_01                     # 只查库与蓝图自洽
   python3 scripts/style_lock.py --style-id style_01 --check-dna         # 附加深层 DNA 自检
   python3 scripts/style_lock.py --pipeline-dir <p> --json               # 机读
@@ -25,7 +32,7 @@
       --waive subtitles.font_size --waive subtitles.keyword_color \
       --reason "用户说字太小，同意这两项放大"                            # 只在用户点头后运行
   python3 scripts/style_lock.py --pipeline-dir <p> --clear-waiver
-退出码：0 = 完全套用（或偏离项都有用户豁免）；3 = 存在未经同意的偏离。
+退出码：0 = 完全合规（或偏离项都有用户豁免）；3 = 存在未经同意的偏离。
 传 --check-dna 时，原风格锁与 DNA 深层体检都通过才返回 0。
 """
 
@@ -749,13 +756,21 @@ def render_report(rep: Dict[str, Any]) -> str:
     dna = rep.get("dna")
     if rep.get("ok"):
         if mode == "editorial":
-            lines.append(f"[风格锁] PASS{mode_tag}：{sid} {name} 视觉品牌 Design Tokens 完全合规")
+            lines.append(
+                f"[风格锁] PASS{mode_tag}：{sid} {name} 视觉品牌 Design Tokens 完全合规"
+                "（镜长/特写/花字等叙事节奏按共创意图弹性放行）"
+            )
         else:
             lines.append(f"[风格锁] PASS：{sid} {name} 完全按库里标准执行（未发现未经同意的改动）")
     elif isinstance(dna, dict) and not rep.get("deviations"):
         lines.append(f"[风格锁] FAIL{mode_tag}：{sid} {name} 的深层 DNA 自检没通过")
     else:
-        lines.append(f"[风格锁] FAIL{mode_tag}：{sid} {name} 有 {len(rep.get('deviations') or [])} 处偏离库标准，且没有用户同意")
+        if mode == "editorial":
+            lines.append(
+                f"[风格锁] FAIL{mode_tag}：{sid} {name} 有 {len(rep.get('deviations') or [])} 处视觉品牌基准项偏离库标准，且没有用户同意"
+            )
+        else:
+            lines.append(f"[风格锁] FAIL{mode_tag}：{sid} {name} 有 {len(rep.get('deviations') or [])} 处偏离库标准，且没有用户同意")
     for d in rep.get("deviations") or []:
         lines.append(f"  ✗ {d['cn']}（{d['field']}）：库里是 {_fmt(d['expected'])}，实际是 {_fmt(d['actual'])}")
     if rep.get("waived"):
@@ -782,7 +797,7 @@ def main() -> None:
         "--creative-mode",
         choices=list(CREATIVE_MODES),
         default=None,
-        help="校验模式：replica（100%% 硬锁库参数）| editorial（仅硬锁视觉品牌 Design Tokens，放行镜长/B-roll 占比/花字数量等叙事节奏项）；不传时优先读 style_spectrum_applied.json 的 creative_mode，缺省回退 replica",
+        help="校验模式：editorial（共创默认：硬锁字族/配色/阴影/安全区/LUT/硬切等视觉品牌 Design Tokens，镜长/特写/花字随内容与用户意图弹性放行）| replica（1:1 像素复刻：逐项 100%% 硬锁库参数）；不传时优先读 style_spectrum_applied.json 的 creative_mode，缺省回退 replica",
     )
     ap.add_argument("--waive", action="append", default=[], help="记录一个用户已同意的偏离字段（可多次）")
     ap.add_argument("--reason", default="", help="用户同意偏离的原话")

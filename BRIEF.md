@@ -1,4 +1,4 @@
-> **说明**：本文为 `short-video-studio` 初版立项设计简报（历史归档）。现行完整架构（5 类小白分流、多种执行模式、知识讲解动画、口播增强与独立质检）请以 [README.md](README.md) 与 [short-video-studio/SKILL.md](short-video-studio/SKILL.md) 为准。
+> **说明**：本文为 `short-video-studio` 初版立项设计简报（历史归档）。现行完整架构（三档协作模式、6 锚点创作沟通单、单集聚焦、2×2 看图选风格对比卡、图文分镜故事板、开头 6 秒真效果微试样、15+ 场景一句话最小重算改片、知识讲解动画、口播增强与 5 红线独立质检）请以 [README.md](README.md)、[short-video-studio/SKILL.md](short-video-studio/SKILL.md) 与 [short-video-studio/references/cli-and-engineering-notes.md](short-video-studio/references/cli-and-engineering-notes.md) 为准。
 
 构建一个名为 `short-video-studio` 的 Agent Skill，采用 Claude Code skills 格式：`SKILL.md` + `references/` + `scripts/` + `assets/`。任何装有 Claude Code 的电脑都可以用一条安装脚本复用它。
 
