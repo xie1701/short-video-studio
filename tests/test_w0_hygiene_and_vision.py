@@ -152,6 +152,13 @@ class TestW0TextUtils(unittest.TestCase):
         self.assertEqual(TU.strip_dangling_tail("做事认真"), "做事认真")
         # 孤立副词尾“真”应当剥离
         self.assertEqual(TU.strip_dangling_tail("效果真"), "效果")
+        # extra_chars 应在默认或指定 tail_chars 基础上追加剥离字符
+        self.assertEqual(TU.strip_dangling_tail("效果稳阵㗎"), "效果稳阵㗎")
+        self.assertEqual(TU.strip_dangling_tail("效果稳阵㗎", extra_chars="㗎"), "效果稳阵")
+        self.assertEqual(
+            TU.strip_dangling_tail("效果稳阵的咯", tail_chars={"的"}, extra_chars={"咯"}),
+            "效果稳阵",
+        )
 
     def test_cut_at_word_boundary_and_semantic_trim(self) -> None:
         # “核心3步提效”在 max_chars=3 处不能把 “3步” 劈成 “3”；在 max_chars=4 处应完整保留 “核心3步”

@@ -140,6 +140,7 @@ def strip_dangling_tail(
     *,
     min_len: int = 2,
     tail_chars: Optional[Collection[str]] = None,
+    extra_chars: Optional[Collection[str]] = None,
     tail_words: Optional[Sequence[str]] = None,
     check_dangling_numeral: bool = False,
     check_zhen: bool = True,
@@ -149,6 +150,8 @@ def strip_dangling_tail(
     """剥离行尾残余虚字、介词、粤语助词与悬空副词，同时保护合法整词与成词'真'。"""
     out = str(text or "").strip()
     chars_set = set(DANGLING_TAIL_CHARS) if tail_chars is None else set(tail_chars)
+    if extra_chars:
+        chars_set.update(extra_chars)
     words_seq = tuple(DANGLING_TAIL_WORDS) if tail_words is None else tuple(tail_words)
     floor = max(1, int(min_len))
 

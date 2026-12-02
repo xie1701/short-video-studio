@@ -3689,7 +3689,9 @@ def _apply_phrase_end_highlights(
         core_src = _tu_strip_dangling_tail(
             _tu_strip_trailing_punct(tok_src),
             min_len=2,
-            extra_chars=_TAIL_FILLER_CHARS,
+            tail_chars=_TAIL_FILLER_CHARS,
+            tail_words=(),
+            check_zhen=False,
         )
         if len(core_src) < 2:
             continue
