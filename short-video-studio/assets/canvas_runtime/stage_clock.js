@@ -365,5 +365,148 @@
     return boot;
   };
 
+  // ── 增量扩展：保单调样条、拍二节奏与连续摄影机（优先代理 window.OpuscarRuntime） ──
+  function _fallbackMonotone(keys) {
+    if (!Array.isArray(keys) || !keys.length) return () => 0;
+    const pts = keys
+      .map((k, idx) => [Number(k[0]) || 0, Number(k[1]) || 0, idx])
+      .sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[2] - b[2]));
+    const n = pts.length;
+    if (n === 1) return () => pts[0][1];
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const d = [];
+    const m = new Array(n).fill(0);
+    for (let i = 0; i < n - 1; i++) {
+      const dx = xs[i + 1] - xs[i];
+      d.push(dx > 1e-12 ? (ys[i + 1] - ys[i]) / dx : 0);
+    }
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) * 0.5;
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(d[i]) <= 1e-12) {
+        m[i] = m[i + 1] = 0;
+        continue;
+      }
+      const a = m[i] / d[i];
+      const b = m[i + 1] / d[i];
+      const s = a * a + b * b;
+      if (s > 9) {
+        const k = 3 / Math.sqrt(s);
+        m[i] = k * a * d[i];
+        m[i + 1] = k * b * d[i];
+      }
+    }
+    return (t) => {
+      if (t <= xs[0]) return ys[0];
+      if (t >= xs[n - 1]) return ys[n - 1];
+      let i = 0;
+      while (i < n - 2 && t > xs[i + 1]) i++;
+      const h = xs[i + 1] - xs[i];
+      const u = h > 1e-12 ? (t - xs[i]) / h : 0;
+      const u2 = u * u;
+      const u3 = u2 * u;
+      return (2 * u3 - 3 * u2 + 1) * ys[i] + (u3 - 2 * u2 + u) * h * m[i] + (-2 * u3 + 3 * u2) * ys[i + 1] + (u3 - u2) * h * m[i + 1];
+    };
+  }
+
+  function _fallbackTrack(keys) {
+    if (!Array.isArray(keys) || !keys.length) return () => [];
+    const dim = Array.isArray(keys[0][1]) ? keys[0][1].length : 1;
+    const fs = [];
+    for (let j = 0; j < dim; j++) {
+      fs.push(_fallbackMonotone(keys.map((k) => [k[0], Array.isArray(k[1]) ? k[1][j] : k[1]])));
+    }
+    return (t) => fs.map((f) => f(t));
+  }
+
+  function _fallbackCreateCameraRig(opts = {}) {
+    const width = Math.max(1, Number(opts.width) || 1080);
+    const height = Math.max(1, Number(opts.height) || 1920);
+    const breatheAmp = opts.breatheAmp === undefined ? 0.004 : Math.max(0, Number(opts.breatheAmp) || 0);
+    const breatheFreq = opts.breatheFreq === undefined ? 0.35 : Math.max(0, Number(opts.breatheFreq) || 0);
+    const paperFactor = opts.paperFactor === undefined ? 0.5 : Number(opts.paperFactor);
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    const normKeys = (Array.isArray(opts.keys) && opts.keys.length ? opts.keys : [[0, [0, 0, 1, 0]]]).map((k) => {
+      const v = Array.isArray(k[1]) ? k[1] : [0, 0, 1, 0];
+      return [Number(k[0]) || 0, [Number(v[0]) || 0, Number(v[1]) || 0, Math.log(Math.max(1e-4, Number(v[2] === undefined ? 1 : v[2]))), Number(v[3]) || 0]];
+    });
+    const sp = _fallbackTrack(normKeys);
+    const stateAt = (t) => {
+      const tt = Number(t) || 0;
+      const r = sp(tt);
+      let x = r[0];
+      let y = r[1];
+      let zoom = Math.exp(r[2]);
+      let rot = r[3];
+      if (breatheAmp > 0 && breatheFreq > 0) {
+        const w = S.TAU * breatheFreq * tt;
+        zoom *= 1 + breatheAmp * Math.sin(w);
+        x += breatheAmp * width * 0.25 * Math.sin(w * 0.73 + 0.6);
+        y += breatheAmp * height * 0.18 * Math.cos(w * 0.59 + 1.4);
+        rot += breatheAmp * 0.35 * Math.sin(w * 0.47 + 2.1);
+      }
+      return { x, y, zoom: Math.max(0.05, zoom), rot, paperX: x * paperFactor, paperY: y * paperFactor };
+    };
+    const dp = (t, depth = 1.0) => {
+      const st = stateAt(t);
+      const d = Number(depth);
+      return { effX: st.x * d, effY: st.y * d, effZoom: Math.max(0.05, 1 + (st.zoom - 1) * d), effRot: st.rot * d, st };
+    };
+    return {
+      width,
+      height,
+      stateAt,
+      w2s: (wx, wy, t, depth = 1.0) => {
+        const p = dp(t, depth);
+        const dx = wx - p.effX;
+        const dy = wy - p.effY;
+        const cs = Math.cos(-p.effRot);
+        const sn = Math.sin(-p.effRot);
+        return { sx: cx + (dx * cs - dy * sn) * p.effZoom, sy: cy + (dx * sn + dy * cs) * p.effZoom, scale: p.effZoom };
+      },
+      applyCanvas: (ctx, t, depth = 1.0) => {
+        if (!ctx) return;
+        const p = dp(t, depth);
+        ctx.translate(cx, cy);
+        ctx.scale(p.effZoom, p.effZoom);
+        if (Math.abs(p.effRot) > 1e-9) ctx.rotate(-p.effRot);
+        ctx.translate(-p.effX, -p.effY);
+      },
+      cssTransform: (t, depth = 1.0) => {
+        const p = dp(t, depth);
+        return `translate(${cx.toFixed(4)}px, ${cy.toFixed(4)}px) scale(${p.effZoom.toFixed(6)}) rotate(${(-p.effRot).toFixed(6)}rad) translate(${(-p.effX).toFixed(4)}px, ${(-p.effY).toFixed(4)}px)`;
+      },
+      paperCoords: (t, factor = paperFactor) => {
+        const st = stateAt(t);
+        return [st.x * factor, st.y * factor, Math.max(0.15, 1 + (st.zoom - 1) * factor)];
+      },
+    };
+  }
+
+  S.monotone = (keys) =>
+    window.OpuscarRuntime && typeof window.OpuscarRuntime.monotone === "function"
+      ? window.OpuscarRuntime.monotone(keys)
+      : _fallbackMonotone(keys);
+
+  S.track = (keys) =>
+    window.OpuscarRuntime && typeof window.OpuscarRuntime.track === "function"
+      ? window.OpuscarRuntime.track(keys)
+      : _fallbackTrack(keys);
+
+  S.stepOnTwos = (t, fps = 12) =>
+    window.OpuscarRuntime && window.OpuscarRuntime.Cadence && typeof window.OpuscarRuntime.Cadence.stepOnTwos === "function"
+      ? window.OpuscarRuntime.Cadence.stepOnTwos(t, fps)
+      : Math.floor(Math.max(0, Number(t) || 0) * fps + 1e-6) / fps;
+
+  S.createCameraRig = (opts) =>
+    window.OpuscarRuntime && typeof window.OpuscarRuntime.createCameraRig === "function"
+      ? window.OpuscarRuntime.createCameraRig(opts)
+      : _fallbackCreateCameraRig(opts);
+
   window.SVSStage = S;
 })();
