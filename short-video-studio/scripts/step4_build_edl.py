@@ -176,6 +176,78 @@ def load_creative_mode(pipeline_dir: Path, explicit: Optional[str] = None) -> st
     return "replica"
 
 
+_BRIEF_CALM_TABOO_KWS = (
+    "别快切", "不要快切", "不快切", "禁止快切", "不要乱切", "别乱切",
+    "别乱闪", "不要乱闪", "别闪来闪去", "慢一点", "稳一点", "舒缓一点",
+    "不要太快", "别太快", "节奏放慢", "不要太急", "克制切换", "少切镜", "别太花哨",
+)
+_BRIEF_BROLL_BOOST_TABOO_KWS = (
+    "不露脸", "不想露脸", "少露脸", "别总拍脸", "少拍脸",
+    "多拍实物", "多给特写", "多放特写", "多切空镜", "多看细节",
+    "以实物为主", "多展示产品",
+)
+
+
+def _load_creative_brief(pipeline_dir: Path) -> Optional[Dict[str, Any]]:
+    """容错读取可选的 00_creative_brief.json；文件不存在时返回 None，保证老流程 100% 零改动。"""
+    brief_p = Path(pipeline_dir) / "00_creative_brief.json"
+    if not brief_p.is_file():
+        return None
+    try:
+        doc = read_json(brief_p)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    tone = str(doc.get("tone") or "").strip().lower()
+    dur_face = doc.get("duration_and_face") if isinstance(doc.get("duration_and_face"), dict) else {}
+    face_mode = str(dur_face.get("face_mode") or doc.get("face_mode") or "").strip().lower()
+    target_band = str(dur_face.get("target_duration_band") or "").strip()
+    dc = doc.get("derived_constraints") if isinstance(doc.get("derived_constraints"), dict) else {}
+    raw_taboos = doc.get("taboos")
+    taboos = [str(x).strip() for x in (raw_taboos if isinstance(raw_taboos, list) else []) if str(x).strip()]
+
+    calm_pacing = bool(dc.get("calm_pacing")) or (tone == "warm_story") or any(
+        kw in tb for tb in taboos for kw in _BRIEF_CALM_TABOO_KWS
+    )
+    prefer_broll_boost = (
+        bool(dc.get("prefer_broll_boost"))
+        or (face_mode == "faceless")
+        or any(kw in tb for tb in taboos for kw in _BRIEF_BROLL_BOOST_TABOO_KWS)
+    )
+
+    max_duration_sec: Optional[float] = None
+    raw_max_dur = dc.get("max_duration_sec")
+    if raw_max_dur is not None:
+        try:
+            v = float(raw_max_dur)
+            if v > 0:
+                max_duration_sec = v
+        except (TypeError, ValueError):
+            max_duration_sec = None
+    if max_duration_sec is None and target_band:
+        nums = re.findall(r"\d+(?:\.\d+)?", target_band)
+        if nums:
+            try:
+                v = float(nums[-1])
+                if v > 0:
+                    max_duration_sec = v
+            except ValueError:
+                pass
+
+    return {
+        "source_file": brief_p.name,
+        "tone": tone,
+        "face_mode": face_mode,
+        "target_duration_band": target_band,
+        "calm_pacing": calm_pacing,
+        "prefer_broll_boost": prefer_broll_boost,
+        "max_duration_sec": max_duration_sec,
+        "taboos": taboos,
+    }
+
+
 def _sample_clip_rgb_frames(
     video_path: Path,
     timestamps_sec: List[float],
@@ -2493,6 +2565,31 @@ def run_step4(
     target_aroll_ratio = max(0.0, min(0.85, float(eff_prof.get("target_aroll_ratio", default_aroll_r))))
     broll_only_mode = bool(prefer_broll_only or (broll_target_ratio >= 0.995) or (target_aroll_ratio <= 0.005))
 
+    # 可选消费 00_creative_brief.json（缺文件时 100% 跳过零改动）
+    brief_info = _load_creative_brief(pipeline_dir)
+    creative_brief_applied: Optional[Dict[str, Any]] = None
+    _brief_broll_before = round(broll_target_ratio, 3)
+    _brief_actions: List[str] = []
+    if brief_info is not None:
+        _bf_face = str(brief_info.get("face_mode") or "")
+        _bf_boost = bool(brief_info.get("prefer_broll_boost"))
+        if _bf_face == "faceless" and broll_pool:
+            broll_target_ratio = max(broll_target_ratio, 0.90 if broll_capacity >= 0.85 else 0.85)
+            broll_band = (broll_band[0], max(broll_band[1], broll_target_ratio))
+            target_aroll_ratio = min(target_aroll_ratio, max(0.0, 1.0 - broll_target_ratio))
+            if not usable_arolls or broll_capacity >= 0.90:
+                broll_only_mode = True
+            broll_policy_note = f"按创作沟通单不露脸倾向，B-roll 目标占比提升至 {broll_target_ratio*100:.0f}%"
+            _brief_actions.append("faceless_boost_broll")
+        elif _bf_boost and broll_pool and not (kinetic_stage_mode and not has_broll_source):
+            boosted = min(0.92, max(broll_target_ratio, broll_target_ratio + 0.12))
+            if boosted > broll_target_ratio + 1e-3:
+                broll_target_ratio = boosted
+                broll_band = (broll_band[0], max(broll_band[1], broll_target_ratio))
+                target_aroll_ratio = min(target_aroll_ratio, max(0.15, 1.0 - broll_target_ratio))
+                broll_policy_note = f"按创作沟通单特写/空镜偏好，B-roll 目标占比温和上调至 {broll_target_ratio*100:.0f}%"
+                _brief_actions.append("prefer_broll_boost")
+
     # 风格专属「A/B-roll 切换语法」：切镜频率 / 关键帧推拉密度 / 开场切数 / 切换样式，均来自白盒草稿实测值
     ab_spec = dict((style_entry or {}).get("ab_switch_spec") or {})
     ab_pattern = str(ab_spec.get("pattern") or "")
@@ -2556,6 +2653,51 @@ def run_step4(
     if contract:
         # 契约计镜头切片，选刀时减去从第 0 帧起的首镜。
         pacing["opening_cuts"] = max(int(pacing["opening_cuts"]), int(contract["opening_cuts_3s"]) - 1)
+
+    if brief_info is not None:
+        _bf_min_shot_before = round(float(min_shot_gap), 3)
+        if brief_info.get("calm_pacing"):
+            min_shot_gap = max(float(min_shot_gap), 2.0)
+            pacing["sentence_cut_gap"] = max(float(pacing.get("sentence_cut_gap") or 0.85), 1.8)
+            pacing["opening_cuts"] = min(int(pacing.get("opening_cuts") or 0), 1)
+            if shot_budget is not None:
+                shot_budget = dict(shot_budget)
+                shot_budget["shot_min_sec"] = max(float(shot_budget.get("shot_min_sec") or 0.5), 2.0)
+                shot_budget["fast_quota"] = 0
+                shot_budget["opening_cuts"] = min(int(shot_budget.get("opening_cuts") or 0), 1)
+                calm_max_shots = max(1, int(math.floor(max(1.0, total_dur) / 2.2)))
+                shot_budget["target_shots"] = min(int(shot_budget.get("target_shots") or calm_max_shots), calm_max_shots)
+            _brief_actions.append("calm_pacing_relax_min_shot")
+            grammar_notes.append("按创作沟通单舒缓节奏要求，放宽最小镜长至 ≥2.0s 避免频繁快切")
+
+        _bf_max_dur = brief_info.get("max_duration_sec")
+        _bf_dur_over = False
+        _bf_dur_warn = ""
+        if _bf_max_dur is not None and total_dur > float(_bf_max_dur) + 0.5:
+            _bf_dur_over = True
+            _over_sec = round(total_dur - float(_bf_max_dur), 2)
+            _bf_dur_warn = (
+                f"当前配音总长 {total_dur:.1f} 秒，超过沟通单建议上限 {float(_bf_max_dur):.0f} 秒"
+                f"（超出 {_over_sec:.1f} 秒），建议删减 1~2 句口播"
+            )
+            _brief_actions.append("max_duration_warning")
+            print(f"[step4] [BRIEF] {_bf_dur_warn}")
+
+        creative_brief_applied = {
+            "source_file": brief_info["source_file"],
+            "tone": brief_info.get("tone") or "",
+            "face_mode": brief_info.get("face_mode") or "",
+            "calm_pacing": bool(brief_info.get("calm_pacing")),
+            "prefer_broll_boost": bool(brief_info.get("prefer_broll_boost")),
+            "max_duration_sec": _bf_max_dur,
+            "broll_target_before": _brief_broll_before,
+            "broll_target_after": round(broll_target_ratio, 3),
+            "min_shot_gap_before": _bf_min_shot_before,
+            "min_shot_gap_after": round(float(min_shot_gap), 3),
+            "duration_over_limit": _bf_dur_over,
+            "duration_warning": _bf_dur_warn,
+            "applied_actions": list(dict.fromkeys(_brief_actions)),
+        }
 
     sent_by_id = {s["id"]: s for s in sentences}
     prop_sent_ids = {s["id"] for s in sentences if any(cue in s.get("text", "") for cue in PROP_SHOW_CUES)}
@@ -7718,6 +7860,8 @@ def run_step4(
         "treatment_policy": treatment_plan,
         "clips": clips,
     }
+    if creative_brief_applied is not None:
+        edl["creative_brief_applied"] = creative_brief_applied
     # 把「实际用的预算 vs 最终跑出来的指标」写进 EDL，下游与门禁都能直接读
     if gram is not None:
         gate = check_edl(edl, gram, creative_mode=eff_creative_mode)

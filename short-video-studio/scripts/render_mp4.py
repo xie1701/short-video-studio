@@ -1043,8 +1043,9 @@ def resolve_packaging_source(
     style_id: str = "style_01",
     color_plan: Optional[Dict[str, Any]] = None,
     font_candidates: Optional[List[str]] = None,
+    work_dir: Optional[Path] = None,
 ) -> Path:
-    out_png = pipeline_dir / "_render_final" / f"pkg_{idx:03d}.png"
+    out_png = (Path(work_dir) if work_dir is not None else (pipeline_dir / "_render_final")) / f"pkg_{idx:03d}.png"
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img: Optional[Image.Image] = None
     try:
@@ -2768,21 +2769,36 @@ def build_base_video_track(
     master_wav: Path,
     manifest: Optional[Dict[str, Any]] = None,
     preview: bool = False,
+    max_duration_sec: Optional[float] = None,
+    work_dir_override: Optional[Path] = None,
+    shared_seg_dir: Optional[Path] = None,
+    truncated_clip_indices: Optional[set] = None,
+    write_profile_to: Optional[Path] = None,
 ) -> Path:
     """按 EDL 分镜精确裁切、单次高质量 Ken Burns / 锁眼推拉 + AI 真抠像 + 调色 + 镜头间 xfade 真实转场拼接底轨。"""
     started = perf_counter()
     ffmpeg_bin = find_bin("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("未找到 ffmpeg，无法渲染底轨视频。")
-    work_dir = pipeline_dir / "_render_final"
+    work_dir = Path(work_dir_override) if work_dir_override is not None else (pipeline_dir / "_render_final")
     work_dir.mkdir(parents=True, exist_ok=True)
+    shared_dir = Path(shared_seg_dir) if shared_seg_dir is not None else work_dir
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    is_isolated_window = (shared_dir.resolve() != work_dir.resolve())
+    trunc_set = set(truncated_clip_indices or ())
+    profile_path = Path(write_profile_to) if write_profile_to is not None else (pipeline_dir / "render_profile.json")
     # 人脸锚点缓存落盘：同一条素材只检测一次，重渲不重复抽帧
     face_framing.set_cache_path(pipeline_dir / "state" / "face_anchors.json")
-    base_mp4 = work_dir / ("base_preview.mp4" if preview else "base_video.mp4")
-    cache_flag = work_dir / ("base_preview.hash" if preview else "base_video.hash")
+    if is_isolated_window:
+        base_mp4 = work_dir / ("base_sample_preview.mp4" if preview else "base_sample.mp4")
+        cache_flag = work_dir / ("base_sample_preview.hash" if preview else "base_sample.hash")
+    else:
+        base_mp4 = work_dir / ("base_preview.mp4" if preview else "base_video.mp4")
+        cache_flag = work_dir / ("base_preview.hash" if preview else "base_video.hash")
 
     fps = int(edl.get("fps") or DEFAULT_FPS)
-    master_dur = get_wav_duration_sec(master_wav)
+    full_master_dur = get_wav_duration_sec(master_wav)
+    master_dur = min(full_master_dur, float(max_duration_sec)) if max_duration_sec is not None else full_master_dur
     target_frames = max(1, round(master_dur * fps))
     clips = edl.get("clips") or []
     _, eye_by_mp4 = _manifest_lookups(manifest or {"items": []})
@@ -2836,6 +2852,7 @@ def build_base_video_track(
         xf_edges = [False] * max(0, len(clips) - 1)
     # 逐镜取整的零头必须摊回最后一镜：每镜向下取整丢 0.x 帧，51 镜能短 1~2 帧，
     # 短掉的部分没人补，成片视频流就比音频流短（实测 60.83s vs 60.89s = 1.75 帧）。
+    orig_nom_frames = list(clip_nom_frames)
     if clip_nom_frames:
         _n_xf_edge = sum(1 for e in xf_edges if e)
         _want = target_frames + _n_xf_edge * xf_frames
@@ -2850,6 +2867,10 @@ def build_base_video_track(
                 clip_nom_frames[_i] -= _take
                 _resid += _take
                 _i -= 1
+    if is_isolated_window:
+        for _ri, (_o_f, _n_f) in enumerate(zip(orig_nom_frames, clip_nom_frames)):
+            if _o_f != _n_f:
+                trunc_set.add(_ri)
     use_xfade = any(xf_edges)
 
     def _pip_summary() -> Dict[str, Any]:
@@ -2873,7 +2894,7 @@ def build_base_video_track(
                 "note_cn": "windows_unrealized>0 表示该镜没拿到第二路素材，只落了主轨几何（窗口不下假图）"}
 
     def profile(base_hit: bool, reused: int) -> None:
-        write_json(pipeline_dir / "render_profile.json", {
+        write_json(profile_path, {
             "face_framing": {
                 "windows_face_centered": sum(
                     1 for c in clips
@@ -2895,7 +2916,7 @@ def build_base_video_track(
 
     if (base_mp4.is_file() and cache_flag.is_file()
             and cache_flag.read_text(encoding="utf-8").strip() == cache_key
-            and all(seg.is_file() for seg in expected_segments)):
+            and (is_isolated_window or all(seg.is_file() for seg in expected_segments))):
         profile(True, len(clips))
         return base_mp4
 
@@ -2943,7 +2964,7 @@ def build_base_video_track(
                 if spec_m is not None:
                     panel_jobs[jkey_m] = spec_m
             if panel_jobs:
-                raw_motion_map = batch_render_motion_jobs(panel_jobs, work_dir, fps=fps)
+                raw_motion_map = batch_render_motion_jobs(panel_jobs, shared_dir, fps=fps)
                 for idx_m, jkey_m in clip_to_job_key.items():
                     if jkey_m in raw_motion_map:
                         v11_panel_motion_map[f"clip_{idx_m:03d}"] = raw_motion_map[jkey_m]
@@ -2956,7 +2977,13 @@ def build_base_video_track(
         if not media_path or not Path(media_path).exists():
             raise FileNotFoundError(f"EDL 镜头素材不存在: {media_path}")
         cf = _build_color_filter_for_clip(clip, color_plan)
-        staged_seg = seg_out.with_suffix(".part.mp4")
+        is_trunc = idx in trunc_set
+        shared_seg = shared_dir / f"seg_{idx:03d}_{suffix}.mp4"
+        shared_flag = shared_seg.with_suffix(".sha256")
+        if is_isolated_window and not is_trunc:
+            staged_seg = shared_seg.with_suffix(".part.mp4")
+        else:
+            staged_seg = seg_out.with_suffix(".part.mp4")
 
         # 若本镜尾部参与 xfade，提前多裁 xf_frames 帧用于过渡重叠，确保拼接后总时长 0 帧漂移
         extra_xf = xf_frames if (idx < len(xf_edges) and xf_edges[idx]) else 0
@@ -3017,11 +3044,29 @@ def build_base_video_track(
             "fps": fps,
             "preview": preview,
         })
-        seg_flag = seg_out.with_suffix(".sha256")
-        if seg_out.is_file() and seg_flag.is_file() and seg_flag.read_text(encoding="utf-8") == seg_key:
-            reused += 1
+        if is_isolated_window:
+            local_seg = seg_out
+            local_flag = local_seg.with_suffix(".sha256")
+            if (not is_trunc) and shared_seg.is_file() and shared_flag.is_file() and shared_flag.read_text(encoding="utf-8") == seg_key:
+                seg_out = shared_seg
+                reused += 1
+            elif local_seg.is_file() and local_flag.is_file() and local_flag.read_text(encoding="utf-8") == seg_key:
+                seg_out = local_seg
+                reused += 1
+            elif (not is_trunc) and (not shared_seg.is_file()):
+                seg_out = shared_seg
+                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, shared_seg, shared_flag, seg_key))
+            else:
+                local_staged = local_seg.with_suffix(".part.mp4")
+                local_cmd = [*cmd[:-1], str(local_staged)]
+                seg_out = local_seg
+                render_jobs.append((clip_eff, cf, seg_frames, local_cmd, local_staged, local_seg, local_flag, seg_key))
         else:
-            render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, seg_out, seg_flag, seg_key))
+            seg_flag = seg_out.with_suffix(".sha256")
+            if seg_out.is_file() and seg_flag.is_file() and seg_flag.read_text(encoding="utf-8") == seg_key:
+                reused += 1
+            else:
+                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, seg_out, seg_flag, seg_key))
         seg_files.append(seg_out)
 
     if render_jobs:
@@ -3213,7 +3258,226 @@ def _record_first_frame_cover_status(pipeline_dir: Path, applied: bool) -> None:
     write_json(cover_json, meta)
 
 
-def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
+HOOK_SAMPLE_MIN_SEC = 3.0
+HOOK_SAMPLE_MAX_SEC = 12.0
+HOOK_SAMPLE_SNAP_WINDOW_SEC = 0.8
+HOOK_SAMPLE_AUDIO_FADEOUT_MS = 120
+_SENTENCE_END_PUNCT = tuple("。！？.!?…")
+
+
+def _build_delivery_audio_vf(dur_sec: float, fadeout_ms: int = 0) -> str:
+    """构造交付混音滤镜链：需要短窗截取时先截音频、走同一套 192kHz 真峰守门，再在尾部加平滑淡出防尾爆音。"""
+    if int(fadeout_ms) <= 0 or float(dur_sec) <= 0.05:
+        return DELIVERY_AUDIO_VF
+    d_eff = max(0.05, float(dur_sec))
+    fade_sec = min(float(fadeout_ms) / 1000.0, max(0.02, d_eff * 0.25))
+    fade_st = max(0.0, d_eff - fade_sec)
+    return (
+        f"atrim=start=0:duration={d_eff + 0.15:.4f},asetpts=PTS-STARTPTS,"
+        f"{DELIVERY_AUDIO_VF},"
+        f"atrim=start=0:duration={d_eff:.4f},asetpts=PTS-STARTPTS,"
+        f"afade=t=out:st={fade_st:.4f}:d={fade_sec:.4f}:curve=qsin"
+    )
+
+
+def _resolve_hook_sample_duration(
+    requested_sec: float,
+    total_dur_sec: float,
+    subs_entries: Optional[List[Dict[str, Any]]] = None,
+    audio_sentences: Optional[List[Dict[str, Any]]] = None,
+    *,
+    min_sec: float = HOOK_SAMPLE_MIN_SEC,
+    max_sec: float = HOOK_SAMPLE_MAX_SEC,
+    snap_window_sec: float = HOOK_SAMPLE_SNAP_WINDOW_SEC,
+    snap_to_sentence_end: bool = True,
+) -> Tuple[float, bool]:
+    """夹紧微试样目标时长至 [3.0, 12.0] 且不超过片长，并优先吸附至 ±0.8s 内最近字幕句尾避免拦腰切断。"""
+    total = float(total_dur_sec)
+    if total <= 0.0:
+        raise ValueError("母带音频时长无效，无法计算微试样窗口。")
+    lo_bound = max(0.5, float(min_sec))
+    hi_bound = max(lo_bound, float(max_sec))
+    clamped = max(lo_bound, min(hi_bound, float(requested_sec)))
+    if total <= clamped + 1e-4:
+        return round(total, 4), False
+
+    base_target = clamped
+    if not snap_to_sentence_end or float(snap_window_sec) <= 0.0:
+        return round(base_target, 4), False
+
+    win_lo = max(lo_bound, base_target - float(snap_window_sec))
+    win_hi = min(hi_bound, total, base_target + float(snap_window_sec))
+
+    def _collect_candidates(items: Optional[List[Dict[str, Any]]]) -> List[Tuple[float, bool]]:
+        out: List[Tuple[float, bool]] = []
+        for item in (items or []):
+            if not isinstance(item, dict) or item.get("suppressed"):
+                continue
+            try:
+                end_t = float(item.get("end_sec", -1.0))
+            except (TypeError, ValueError):
+                continue
+            if win_lo - 1e-6 <= end_t <= win_hi + 1e-6:
+                txt = str(item.get("text") or "").strip()
+                has_punct = bool(txt) and txt.endswith(_SENTENCE_END_PUNCT)
+                out.append((end_t, has_punct))
+        return out
+
+    cands = _collect_candidates(subs_entries)
+    if not cands:
+        cands = _collect_candidates(audio_sentences)
+    if not cands:
+        return round(base_target, 4), False
+
+    punct_cands = [c for c in cands if c[1]]
+    pool = punct_cands if punct_cands else cands
+    best_end, _ = min(pool, key=lambda c: (abs(c[0] - base_target), -c[0]))
+    best_end = max(lo_bound, min(min(hi_bound, total), best_end))
+    return round(best_end, 4), True
+
+
+def _clip_edl_to_duration(
+    edl: Dict[str, Any],
+    max_dur_sec: float,
+    fps: int,
+) -> Tuple[Dict[str, Any], set]:
+    """仅保留落在 [0, max_dur_sec] 内的 EDL 分镜，并将跨边界的末段分镜精确裁短至 target_frames。"""
+    target_frames = max(1, round(float(max_dur_sec) * fps))
+    eff_dur = frames_to_sec(target_frames, fps)
+    clipped_clips: List[Dict[str, Any]] = []
+    truncated_indices: set = set()
+    cur_sec = 0.0
+    cur_frame = 0
+
+    for clip in (edl.get("clips") or []):
+        if clip.get("timeline_in_frame") is not None and clip.get("timeline_out_frame") is not None:
+            in_f = int(clip["timeline_in_frame"])
+            out_f = int(clip["timeline_out_frame"])
+            in_s = float(clip["timeline_in_sec"]) if clip.get("timeline_in_sec") is not None else frames_to_sec(in_f, fps)
+            out_s = float(clip["timeline_out_sec"]) if clip.get("timeline_out_sec") is not None else frames_to_sec(out_f, fps)
+        elif clip.get("timeline_in_sec") is not None and clip.get("timeline_out_sec") is not None:
+            in_s = float(clip["timeline_in_sec"])
+            out_s = float(clip["timeline_out_sec"])
+            in_f = sec_to_frames(in_s, fps)
+            out_f = max(in_f + 1, sec_to_frames(out_s, fps))
+        else:
+            dur_c = max(1.0 / float(fps), float(clip.get("duration_sec", 1.0)))
+            in_s = cur_sec
+            out_s = cur_sec + dur_c
+            in_f = cur_frame
+            out_f = cur_frame + max(1, sec_to_frames(dur_c, fps))
+        cur_sec = out_s
+        cur_frame = out_f
+
+        if in_f >= target_frames or in_s >= eff_dur - 1e-4:
+            continue
+
+        if out_f <= target_frames and out_s <= eff_dur + 1e-4:
+            clipped_clips.append(dict(clip))
+            continue
+
+        new_out_f = target_frames
+        new_frames = max(1, new_out_f - in_f)
+        new_dur = frames_to_sec(new_frames, fps)
+        src_in = max(0.0, float(clip.get("source_in_sec", 0.0)))
+        speed = clamp_speed(clip.get("speed"))
+        new_src_span = source_span_for(new_dur, speed) if abs(speed - 1.0) > 5e-4 else new_dur
+        orig_src_out = float(clip.get("source_out_sec", src_in + new_src_span))
+        new_src_out = round(min(orig_src_out, src_in + new_src_span), 4)
+
+        c_new = dict(clip)
+        c_new["timeline_in_sec"] = round(in_s, 4)
+        c_new["timeline_out_sec"] = round(eff_dur, 4)
+        c_new["timeline_in_frame"] = in_f
+        c_new["timeline_out_frame"] = new_out_f
+        c_new["duration_sec"] = round(new_dur, 4)
+        c_new["source_out_sec"] = new_src_out
+        if isinstance(c_new.get("pip_layout"), dict):
+            pl_c = dict(c_new["pip_layout"])
+            if pl_c.get("v11_panel_group_dur") is not None:
+                try:
+                    pl_c["v11_panel_group_dur"] = round(min(float(pl_c["v11_panel_group_dur"]), eff_dur), 4)
+                except (TypeError, ValueError):
+                    pass
+            c_new["pip_layout"] = pl_c
+        truncated_indices.add(len(clipped_clips))
+        clipped_clips.append(c_new)
+
+    clipped_edl = dict(edl)
+    clipped_edl["clips"] = clipped_clips
+    clipped_edl["total_duration_sec"] = round(eff_dur, 4)
+    clipped_edl["total_frames"] = target_frames
+    clipped_edl["clip_count"] = len(clipped_clips)
+    return clipped_edl, truncated_indices
+
+
+def _clip_subtitles_to_duration(subs_data: Dict[str, Any], max_dur_sec: float) -> Dict[str, Any]:
+    """仅保留与 [0, max_dur_sec] 有效相交的非屏蔽字幕条目，避免边界处残留 1 帧闪现。"""
+    kept: List[Dict[str, Any]] = []
+    for entry in (subs_data.get("entries") or []):
+        if not isinstance(entry, dict) or entry.get("suppressed"):
+            continue
+        s_t = max(0.0, float(entry.get("start_sec", 0.0)))
+        e_t = min(float(max_dur_sec), float(entry.get("end_sec", s_t + 0.5)))
+        if s_t >= float(max_dur_sec) - 0.04 or (e_t - s_t) < 0.04:
+            continue
+        e_new = dict(entry)
+        e_new["start_sec"] = round(s_t, 4)
+        e_new["end_sec"] = round(e_t, 4)
+        kept.append(e_new)
+    return {**subs_data, "entries": kept}
+
+
+def _clip_packaging_to_duration(
+    pkg_data: Dict[str, Any],
+    max_dur_sec: float,
+    fps: int,
+) -> Dict[str, Any]:
+    """仅保留与 [0, max_dur_sec] 有效相交的视觉包装花字与动态舞台条目。"""
+    max_frame = max(1, round(float(max_dur_sec) * fps))
+    kept_elems: List[Dict[str, Any]] = []
+    for elem in (pkg_data.get("visual_elements") or []):
+        if not isinstance(elem, dict):
+            continue
+        sf = max(0, int(elem.get("start_frame", 0)))
+        ef = min(max_frame, int(elem.get("end_frame", max_frame)))
+        s_t = frames_to_sec(sf, fps)
+        e_t = min(float(max_dur_sec), frames_to_sec(ef, fps))
+        if sf >= max_frame or ef <= sf or (e_t - s_t) < 0.04:
+            continue
+        el_new = dict(elem)
+        el_new["start_frame"] = sf
+        el_new["end_frame"] = ef
+        kept_elems.append(el_new)
+
+    clipped_pkg = {**pkg_data, "visual_elements": kept_elems}
+    ks = pkg_data.get("kinetic_stage")
+    if isinstance(ks, dict) and ks.get("enabled"):
+        kept_ks: List[Dict[str, Any]] = []
+        for k_item in (ks.get("items") or []):
+            if not isinstance(k_item, dict):
+                continue
+            ks_s = max(0.0, float(k_item.get("start_sec") or 0.0))
+            ks_e = min(float(max_dur_sec), float(k_item.get("end_sec") or (ks_s + 0.5)))
+            if ks_s >= float(max_dur_sec) - 0.04 or (ks_e - ks_s) < 0.04:
+                continue
+            k_new = dict(k_item)
+            k_new["start_sec"] = round(ks_s, 4)
+            k_new["end_sec"] = round(ks_e, 4)
+            kept_ks.append(k_new)
+        clipped_pkg["kinetic_stage"] = {**ks, "items": kept_ks}
+    return clipped_pkg
+
+
+def render_mp4(
+    pipeline_dir: Path,
+    preview: bool = False,
+    max_duration_sec: Optional[float] = None,
+    output_path: Optional[Path] = None,
+    audio_fadeout_ms: Optional[int] = None,
+    _render_stats: Optional[Dict[str, Any]] = None,
+) -> Path:
+    pipeline_dir = Path(pipeline_dir)
     ffmpeg_bin = find_bin("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("未找到 ffmpeg，无法合成成片 MP4。")
@@ -3224,10 +3488,43 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
     manifest = read_json(pipeline_dir / "01_manifest.json")
 
     master_wav, _ = _resolve_master_wav(pipeline_dir)
-    out_mp4 = pipeline_dir / ("output_preview.mp4" if preview else "output_final.mp4")
+    fps = int(edl.get("fps") or DEFAULT_FPS)
+    master_dur = get_wav_duration_sec(master_wav)
 
-    work_dir = pipeline_dir / "_render_final"
-    work_dir.mkdir(parents=True, exist_ok=True)
+    shared_work_dir = pipeline_dir / "_render_final"
+    shared_work_dir.mkdir(parents=True, exist_ok=True)
+    is_windowed = (max_duration_sec is not None)
+    truncated_clip_indices: set = set()
+    if is_windowed:
+        req_max = float(max_duration_sec)
+        if req_max <= 0.0:
+            raise ValueError("max_duration_sec 必须大于 0。")
+        eff_dur_raw = min(master_dur, req_max)
+        target_frames = max(1, round(eff_dur_raw * fps))
+        exact_dur = frames_to_sec(target_frames, fps)
+        edl, truncated_clip_indices = _clip_edl_to_duration(edl, exact_dur, fps)
+        subs_data = _clip_subtitles_to_duration(subs_data, exact_dur)
+        pkg_data = _clip_packaging_to_duration(pkg_data, exact_dur, fps)
+        work_dir = shared_work_dir / ("_hook_sample_preview" if preview else "_hook_sample")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = Path(output_path) if output_path is not None else (
+            pipeline_dir / ("09_hook_sample_preview.mp4" if preview else "09_hook_sample.mp4")
+        )
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        if audio_fadeout_ms is not None:
+            eff_fadeout_ms = max(0, int(audio_fadeout_ms))
+        else:
+            eff_fadeout_ms = HOOK_SAMPLE_AUDIO_FADEOUT_MS if (eff_dur_raw < master_dur - 0.05) else 0
+    else:
+        work_dir = shared_work_dir
+        out_mp4 = Path(output_path) if output_path is not None else (
+            pipeline_dir / ("output_preview.mp4" if preview else "output_final.mp4")
+        )
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        target_frames = max(1, round(master_dur * fps))
+        exact_dur = frames_to_sec(target_frames, fps)
+        eff_fadeout_ms = max(0, int(audio_fadeout_ms or 0))
+
     for stale in (
         list(work_dir.glob("pkg_*.png"))
         + list(work_dir.glob("pkg_*.mov"))
@@ -3239,11 +3536,6 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         + list(work_dir.glob("sub_*.meta.json"))
     ):
         stale.unlink(missing_ok=True)
-
-    fps = int(edl.get("fps") or DEFAULT_FPS)
-    master_dur = get_wav_duration_sec(master_wav)
-    target_frames = max(1, round(master_dur * fps))
-    exact_dur = frames_to_sec(target_frames, fps)
 
     scale_k = 0.5 if preview else 1.0
     faces_by_mp4, _ = _manifest_lookups(manifest)
@@ -3318,7 +3610,7 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
                 if spec_co is not None:
                     co_jobs[f"co_{idx_co:03d}"] = spec_co
             if co_jobs:
-                rendered_cos = batch_render_motion_jobs(co_jobs, work_dir, fps=fps)
+                rendered_cos = batch_render_motion_jobs(co_jobs, shared_work_dir, fps=fps)
                 for ck, cp in rendered_cos.items():
                     v11_callout_mov_map[int(ck.split("_")[1])] = cp
         except Exception as _v11_co_exc:
@@ -3424,6 +3716,7 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             png_path = resolve_packaging_source(
                 elem, pipeline_dir, idx,
                 style_id=style_id, color_plan=color_plan, font_candidates=tpl.get("font_candidates"),
+                work_dir=work_dir,
             )
             with Image.open(png_path) as im:
                 pw, ph = im.size
@@ -3463,6 +3756,7 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
                             src_png_01 = resolve_packaging_source(
                                 elem, pipeline_dir, idx,
                                 style_id=style_id, color_plan=color_plan, font_candidates=tpl.get("font_candidates"),
+                                work_dir=work_dir,
                             )
                             is_video_ov = False
                         with Image.open(src_png_01) as im_fit:
@@ -3686,7 +3980,18 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             elif is_behind_person:
                 fallback_lower_idxs.add(p_idx)
     edl_for_base["clips"] = clips_base
-    base_mp4 = build_base_video_track(pipeline_dir, edl_for_base, color_plan, master_wav, manifest=manifest, preview=preview)
+    if is_windowed:
+        base_mp4 = build_base_video_track(
+            pipeline_dir, edl_for_base, color_plan, master_wav,
+            manifest=manifest, preview=preview,
+            max_duration_sec=exact_dur,
+            work_dir_override=work_dir,
+            shared_seg_dir=shared_work_dir,
+            truncated_clip_indices=truncated_clip_indices,
+            write_profile_to=work_dir / "render_profile.json",
+        )
+    else:
+        base_mp4 = build_base_video_track(pipeline_dir, edl_for_base, color_plan, master_wav, manifest=manifest, preview=preview)
 
     # (path, px, py, s_t, e_t, blur_rect, fade_in, is_video_ov)
     overlays: List[Tuple[Path, int, int, float, float, Optional[Tuple[int, int, int, int]], bool, bool]] = []
@@ -3723,6 +4028,7 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
         else []
     )
     subtitle_render_log: List[Dict[str, Any]] = []
+    rendered_sub_count = 0
     for idx, sub in enumerate(subs_data.get("entries") or []):
         if sub.get("suppressed"):
             continue
@@ -3774,10 +4080,12 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             int(round(py * scale_k)),
             s_t, e_t, None, False, False,
         ))
+        rendered_sub_count += 1
 
     if subtitle_render_log:
         boosted = [r for r in subtitle_render_log if float(r.get("shadow_boost") or 1.0) > 1.0]
-        write_json(work_dir.parent / "05_subtitle_render_log.json", {
+        sub_log_path = (work_dir / "05_subtitle_render_log.json") if is_windowed else (work_dir.parent / "05_subtitle_render_log.json")
+        write_json(sub_log_path, {
             "step": "render_mp4.subtitle_shadow_calibration",
             "metric": "common.glyph_contrast_ratio（字形 vs 紧邻环带背景，同一把尺供渲染闭环与黑盒质检共用）",
             "target_ratio": SUBTITLE_CONTRAST_TARGET,
@@ -3786,10 +4094,25 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             "min_contrast_after": min((r["contrast_after"] for r in subtitle_render_log if r.get("contrast_after")), default=None),
         })
 
+    if _render_stats is not None:
+        _render_stats.update({
+            "clips_rendered": len(edl_for_base.get("clips") or []),
+            "subtitle_count": rendered_sub_count,
+            "overlay_count": len(overlays),
+            "exact_dur": exact_dur,
+            "full_duration_sec": round(master_dur, 4),
+            "style_id": style_id,
+            "audio_fadeout_ms": eff_fadeout_ms,
+        })
+
     if probe_src != base_mp4:
         final_src, final_overlays = probe_src, overlays[ov_non_sub:]
     else:
         final_src, final_overlays = base_mp4, overlays
+
+    audio_dur_ref = min(exact_dur, master_dur) if master_dur > 0 else exact_dur
+    delivery_af = _build_delivery_audio_vf(audio_dur_ref, eff_fadeout_ms) if eff_fadeout_ms > 0 else DELIVERY_AUDIO_VF
+    loudness_log = (work_dir / "08_delivery_loudness.json") if is_windowed else None
 
     first_frame_cover = _resolve_first_frame_cover(pipeline_dir, preview=preview)
     if not final_overlays and first_frame_cover is None:
@@ -3799,27 +4122,121 @@ def render_mp4(pipeline_dir: Path, preview: bool = False) -> Path:
             "-i", str(master_wav),
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy",
-            "-af", DELIVERY_AUDIO_VF,
+            "-af", delivery_af,
             "-c:a", "aac", "-b:a", "128k" if preview else "192k", "-ar", "48000",
             "-t", f"{exact_dur:.4f}",
             "-movflags", "+faststart",
             str(out_mp4),
         ])
-        if not preview:
+        if (not preview) and (not is_windowed):
             _record_first_frame_cover_status(pipeline_dir, False)
+        if loudness_log is not None:
+            return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview, loudness_log_path=loudness_log)
         return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview)
 
-    _composite_layers(
-        ffmpeg_bin, final_src, final_overlays, out_mp4, work_dir,
-        fps=fps, preview=preview, audio_in=master_wav, dur=exact_dur, tag="f",
-        first_frame_cover=first_frame_cover,
-    )
-    if not preview:
+    comp_kwargs: Dict[str, Any] = {
+        "fps": fps,
+        "preview": preview,
+        "audio_in": master_wav,
+        "dur": exact_dur,
+        "tag": "f",
+        "first_frame_cover": first_frame_cover,
+    }
+    if eff_fadeout_ms > 0:
+        comp_kwargs["audio_vf"] = delivery_af
+    _composite_layers(ffmpeg_bin, final_src, final_overlays, out_mp4, work_dir, **comp_kwargs)
+    if (not preview) and (not is_windowed):
         _record_first_frame_cover_status(pipeline_dir, first_frame_cover is not None)
+    if loudness_log is not None:
+        return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview, loudness_log_path=loudness_log)
     return _enforce_delivery_true_peak(ffmpeg_bin, out_mp4, preview=preview)
 
 
-def _enforce_delivery_true_peak(ffmpeg_bin: str, mp4_path: Path, preview: bool = False) -> Path:
+render_video = render_mp4
+
+
+def render_hook_sample(
+    pipeline_dir: Path,
+    output_path: Optional[Path] = None,
+    duration_sec: float = 6.0,
+    *,
+    snap_to_sentence_end: bool = True,
+    fadeout_ms: int = HOOK_SAMPLE_AUDIO_FADEOUT_MS,
+) -> Dict[str, Any]:
+    """所见即所得「开头 5~8 秒 100% 真效果微试样」快捷入口。
+
+    强制走 `preview=False` 正式高清全效果管线（完整保留 3D LUT 调色、PIP 小窗、AI 抠像、微推拉、
+    居中字幕与动态花字、正式混音），仅按时间轴裁剪至 [0, eff_dur] 并在末 120ms 加平滑淡出。
+    返回结构化元数据并同步写入 `pipeline_dir / "09_hook_sample.json"`。
+    """
+    started = perf_counter()
+    pipeline_dir = Path(pipeline_dir)
+    out_mp4 = Path(output_path) if output_path is not None else (pipeline_dir / "09_hook_sample.mp4")
+
+    master_wav, _ = _resolve_master_wav(pipeline_dir)
+    full_dur = get_wav_duration_sec(master_wav)
+    subs_p = pipeline_dir / "05_subtitles.json"
+    subs_entries = (read_json(subs_p).get("entries") or []) if subs_p.is_file() else []
+    audio_ev_p = pipeline_dir / "03_audio_events.json"
+    audio_sents = (read_json(audio_ev_p).get("sentences") or []) if audio_ev_p.is_file() else []
+
+    eff_dur, snapped = _resolve_hook_sample_duration(
+        requested_sec=duration_sec,
+        total_dur_sec=full_dur,
+        subs_entries=subs_entries,
+        audio_sentences=audio_sents,
+        snap_to_sentence_end=snap_to_sentence_end,
+    )
+
+    stats: Dict[str, Any] = {}
+    rendered_path = render_mp4(
+        pipeline_dir,
+        preview=False,
+        max_duration_sec=eff_dur,
+        output_path=out_mp4,
+        audio_fadeout_ms=max(0, int(fadeout_ms)),
+        _render_stats=stats,
+    )
+
+    actual_dur = float(stats.get("exact_dur") or eff_dur)
+    try:
+        pr = ffprobe_media(rendered_path)
+        probed_dur = media_duration_sec(pr)
+        if probed_dur > 0:
+            actual_dur = probed_dur
+    except Exception:
+        pass
+
+    meta_json_path = pipeline_dir / "09_hook_sample.json"
+    result: Dict[str, Any] = {
+        "ok": bool(rendered_path.is_file() and rendered_path.stat().st_size > 0),
+        "output_mp4": str(rendered_path),
+        "duration_sec": round(actual_dur, 3),
+        "requested_duration_sec": round(float(duration_sec), 3),
+        "effective_target_sec": round(float(eff_dur), 3),
+        "full_duration_sec": round(float(full_dur), 3),
+        "full_effects_enabled": True,
+        "stripped_effects": [],
+        "clips_rendered": int(stats.get("clips_rendered", 0)),
+        "subtitle_count": int(stats.get("subtitle_count", 0)),
+        "overlay_count": int(stats.get("overlay_count", 0)),
+        "snapped_to_sentence_end": bool(snapped),
+        "audio_fadeout_ms": int(stats.get("audio_fadeout_ms", max(0, int(fadeout_ms)))),
+        "resolution": f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}",
+        "style_id": str(stats.get("style_id") or ""),
+        "elapsed_sec": round(perf_counter() - started, 3),
+        "metadata_json": str(meta_json_path),
+    }
+    write_json(meta_json_path, result)
+    return result
+
+
+def _enforce_delivery_true_peak(
+    ffmpeg_bin: str,
+    mp4_path: Path,
+    preview: bool = False,
+    loudness_log_path: Optional[Path] = None,
+) -> Path:
     """量「交付文件自己的」真峰：AAC 编码会把 wav 的 -1.6dBTP 抬到 -0.6dBTP。
 
     step8 限的是 wav，质检量的是 mp4 里的 AAC 流——两者差 1dB 时质检必挂。
@@ -3834,7 +4251,8 @@ def _enforce_delivery_true_peak(ffmpeg_bin: str, mp4_path: Path, preview: bool =
     # （原片 -0.6 → 重编 +0.5 → 带 -0.6dB 增益重编 +5.1），越压越糟。
     # 真正的修法在 step8 的母带目标里扣掉 AAC 余量；这里只把交付文件的实测值写进日志，供质检对账。
     if m.get("valid", True):
-        write_json(mp4_path.parent / "08_delivery_loudness.json", {
+        log_dst = Path(loudness_log_path) if loudness_log_path is not None else (mp4_path.parent / "08_delivery_loudness.json")
+        write_json(log_dst, {
             "file": mp4_path.name,
             "integrated_lufs": round(float(m.get("integrated_lufs") or -99.0), 2),
             "true_peak_dbtp": round(tp, 2),
@@ -3858,6 +4276,7 @@ def _composite_layers(
     dur: float,
     tag: str = "f",
     first_frame_cover: Optional[Path] = None,
+    audio_vf: Optional[str] = None,
 ) -> Path:
     """把一组图层按时间窗叠到 video_in 上；audio_in 为 None 时只出画面（供字幕闭环取真底片）。"""
     out_path = Path(out_path)
@@ -3876,6 +4295,7 @@ def _composite_layers(
                 audio_in=(audio_in if is_last_b else None),
                 dur=dur, tag=f"{tag}b{bi}",
                 first_frame_cover=(first_frame_cover if is_last_b else None),
+                audio_vf=(audio_vf if is_last_b else None),
             )
             cur_vid = dst_b
         return out_path
@@ -3969,13 +4389,14 @@ def _composite_layers(
     is_intermediate = (audio_in is None)
     v_preset = "ultrafast" if (preview or is_intermediate) else "fast"
     v_crf = "26" if preview else ("14" if is_intermediate else "17")
+    eff_audio_vf = audio_vf or DELIVERY_AUDIO_VF
     cmd.extend([
         *fc_args,
         "-map", "[vout]",
         *(["-map", "1:a:0"] if audio_in else ["-an"]),
         "-c:v", "libx264", "-preset", v_preset, "-crf", v_crf,
         *([] if preview else BT709_FFMPEG_ARGS),
-        *(["-af", DELIVERY_AUDIO_VF, "-c:a", "aac", "-b:a", "128k" if preview else "192k", "-ar", "48000"] if audio_in else []),
+        *(["-af", eff_audio_vf, "-c:a", "aac", "-b:a", "128k" if preview else "192k", "-ar", "48000"] if audio_in else []),
         "-t", f"{dur:.4f}",
         *(["-movflags", "+faststart"] if audio_in else []),
         str(out_path),
@@ -3986,11 +4407,30 @@ def _composite_layers(
 
 def main() -> None:
     maybe_reexec_in_venv()
-    parser = argparse.ArgumentParser(description="成片渲染器（支持粗剪预览与终稿 BT.709 导出）")
+    parser = argparse.ArgumentParser(description="成片渲染器（支持粗剪预览、真效果开头微试样与终稿 BT.709 导出）")
     parser.add_argument("--pipeline-dir", required=True)
     parser.add_argument("--preview", action="store_true", help="输出低清快速粗剪预览 (540x960)")
+    parser.add_argument("--max-duration-sec", type=float, default=None, help="可选：只渲染开头前 N 秒（保留完整画质与效果）")
+    parser.add_argument("--output", type=str, default=None, help="可选：自定义输出 MP4 路径")
+    parser.add_argument("--hook-sample", action="store_true", help="快捷模式：走正式全效果管线渲染开头 5~8 秒真效果微试样")
+    parser.add_argument("--duration-sec", type=float, default=6.0, help="配合 --hook-sample 指定目标试样时长（默认 6.0 秒）")
     args = parser.parse_args()
-    out = render_mp4(Path(args.pipeline_dir), preview=args.preview)
+    out_p = Path(args.output) if args.output else None
+    if args.hook_sample:
+        dur_req = float(args.max_duration_sec) if args.max_duration_sec is not None else float(args.duration_sec)
+        meta = render_hook_sample(Path(args.pipeline_dir), output_path=out_p, duration_sec=dur_req)
+        print(
+            f"[render_mp4] 真效果微试样完成: {meta['output_mp4']} "
+            f"({meta['duration_sec']}s, clips={meta['clips_rendered']}, subs={meta['subtitle_count']}, "
+            f"snapped={meta['snapped_to_sentence_end']})"
+        )
+        return
+    out = render_mp4(
+        Path(args.pipeline_dir),
+        preview=args.preview,
+        max_duration_sec=args.max_duration_sec,
+        output_path=out_p,
+    )
     print(f"[render_mp4] 渲染完成: {out}")
 
 

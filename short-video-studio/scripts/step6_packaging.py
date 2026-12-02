@@ -1726,6 +1726,77 @@ def _select_legacy_sfx_cues(
     return sfx_cues, sfx_res, sfx_disabled_reason
 
 
+_BRIEF_NO_FLOWER_KWS = (
+    "不要花字",
+    "别加花字",
+    "不用花字",
+    "别用花字",
+    "无花字",
+    "禁止花字",
+    "禁用花字",
+    "禁花字",
+    "不加花字",
+    "关闭花字",
+    "去掉花字",
+    "别放花字",
+    "不要弹花字",
+    "不要大字",
+    "别加醒目大字",
+    "不要贴纸",
+)
+_BRIEF_RESTRAINT_KWS = (
+    "克制花字",
+    "少花字",
+    "少加花字",
+    "花字少一点",
+    "别太花哨",
+    "别快切",
+    "不要快切",
+    "不快切",
+    "禁止快切",
+    "别乱切",
+    "不要乱切",
+    "别乱闪",
+    "不要乱闪",
+    "别闪来闪去",
+    "慢一点",
+    "稳一点",
+    "舒缓一点",
+    "节奏放慢",
+    "不要太急",
+)
+
+
+def _load_creative_brief_for_packaging(pipeline_dir: Path) -> Optional[Dict[str, Any]]:
+    """容错读取可选的 00_creative_brief.json；文件不存在时返回 None，保证老流程 100% 零改动。"""
+    brief_p = Path(pipeline_dir) / "00_creative_brief.json"
+    if not brief_p.is_file():
+        return None
+    try:
+        doc = read_json(brief_p)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    tone = str(doc.get("tone") or "").strip().lower()
+    dc = doc.get("derived_constraints") if isinstance(doc.get("derived_constraints"), dict) else {}
+    raw_taboos = doc.get("taboos")
+    taboos = [str(x).strip() for x in (raw_taboos if isinstance(raw_taboos, list) else []) if str(x).strip()]
+
+    matched_no_flower = [tb for tb in taboos if any(k in tb for k in _BRIEF_NO_FLOWER_KWS)]
+    matched_restraint = [tb for tb in taboos if any(k in tb for k in _BRIEF_RESTRAINT_KWS)]
+    no_flower = bool(dc.get("no_flower_text")) or bool(matched_no_flower)
+    calm_pacing = bool(dc.get("calm_pacing")) or (tone == "warm_story") or bool(matched_restraint)
+    return {
+        "source_file": brief_p.name,
+        "tone": tone,
+        "no_flower_text": no_flower,
+        "calm_pacing": calm_pacing,
+        "taboos_matched": list(dict.fromkeys(matched_no_flower + matched_restraint)),
+    }
+
+
 def run_step6(
     pipeline_dir: Path,
     fps: int = DEFAULT_FPS,
@@ -1796,6 +1867,35 @@ def run_step6(
     # 上限从 48 提到 72：源里 style_15 实测 64.8 次/分，旧的 48 上限会把它削平
     dyn_sfx_budget = max(5, int(math.ceil(total_dur * max(15.0, min(72.0, sfx_per_min_tgt)) / 60.0)))
     max_sfx_budget = max(8, dyn_sfx_budget) if style_id == "style_06" else dyn_sfx_budget
+
+    # 可选消费 00_creative_brief.json（缺文件时 100% 跳过零改动）
+    brief_pkg = _load_creative_brief_for_packaging(pipeline_dir)
+    creative_brief_applied: Optional[Dict[str, Any]] = None
+    _brief_calm_visual_cap: Optional[int] = None
+    if brief_pkg is not None:
+        _vb_before = int(max_visual_budget)
+        _sb_before = int(max_sfx_budget)
+        _bf_actions: List[str] = []
+        if brief_pkg["no_flower_text"]:
+            no_flower_text = True
+            _bf_actions.append("suppress_flower_text")
+        elif brief_pkg["calm_pacing"]:
+            _brief_calm_visual_cap = max(1, int(math.floor(max_visual_budget * 0.55)))
+            max_visual_budget = min(max_visual_budget, _brief_calm_visual_cap)
+            max_sfx_budget = max(3, int(round(max_sfx_budget * 0.70)))
+            _bf_actions.append("calm_pacing_reduce_visual_density")
+        creative_brief_applied = {
+            "source_file": brief_pkg["source_file"],
+            "tone": brief_pkg.get("tone") or "",
+            "no_flower_text_enforced": bool(brief_pkg["no_flower_text"]),
+            "calm_pacing_enforced": bool(brief_pkg["calm_pacing"] and not brief_pkg["no_flower_text"]),
+            "visual_budget_before": _vb_before,
+            "visual_budget_after": 0 if brief_pkg["no_flower_text"] else int(max_visual_budget),
+            "sfx_budget_before": _sb_before,
+            "sfx_budget_after": int(max_sfx_budget),
+            "taboos_matched": list(brief_pkg.get("taboos_matched") or []),
+            "applied_actions": _bf_actions,
+        }
 
     sentences_map = {s["id"]: s for s in audio_events["sentences"]}
     events = audio_events["events"]
@@ -2285,6 +2385,10 @@ def run_step6(
     use_multi_tag = bool(pkg_tech.get("multi_tag_burst") or flower_spec.get("multi_tag_burst"))
     if is_pure_giant_style:
         max_visual_budget = max(max_visual_budget, min(12, giant_count_target + (1 if _allow_end_card else 0) + (1 if use_top_bar else 0)))
+    if _brief_calm_visual_cap is not None:
+        max_visual_budget = min(max_visual_budget, _brief_calm_visual_cap)
+        if creative_brief_applied is not None:
+            creative_brief_applied["visual_budget_after"] = int(max_visual_budget)
 
     first_sent = audio_events["sentences"][0] if audio_events["sentences"] else {"text": "核心亮点", "keywords": []}
     hook_badge_text = _extract_clean_flower_phrase(first_sent, raw_pain_kws=raw_pain_kws, max_len=8)
@@ -3337,6 +3441,8 @@ def run_step6(
     }
     if eff_sfx_mode == "editorial" or audio_palette:
         packaging["audio_palette"] = eff_palette
+    if creative_brief_applied is not None:
+        packaging["creative_brief_applied"] = creative_brief_applied
     if director_stage:
         packaging["director_plan_applied"] = {
             "source": kinetic_stage_plan["director_source"],

@@ -2492,22 +2492,61 @@ def inspect_video(
                     "开篇主视觉高度占比达标且规定文案全部核验通过",
                 ))
 
-    from workflow_guard import audit_stops
+    from workflow_guard import STOP_TYPE_LABELS_CN, audit_stops
     stop_audit = audit_stops(pipeline_dir, require_all=False)
-    stop_notes = []
-    if stop_audit["over_budget"]:
-        stop_notes.append("超预算")
-    if stop_audit["duplicate_stops"]:
-        stop_notes.append("重复停点")
-    checks.append(_mk_check(
-        "interrupt_budget",
-        "最多 3 次打断上限审计",
-        "PASS" if stop_audit["passed"] else "FAIL",
-        f"已用 {stop_audit['count']}/{stop_audit['budget']} 次"
-        + (f" ({', '.join(stop_audit['types'])})" if stop_audit["types"] else "")
-        + (f" [{'、'.join(stop_notes)}]" if stop_notes else ""),
-        f"<= {stop_audit['budget']} 次且同停点不重复",
-    ))
+    stop_mode = str(stop_audit.get("interaction_mode") or "balanced")
+    if stop_mode == "guided":
+        sig_labels = {
+            "creative_brief": "创作目标沟通单",
+            "plan_confirmed": "文案方向确认",
+            "alignment_stop": "关键里程碑对齐",
+            "discussion_trace": "多轮讨论记录",
+        }
+        sig_cn = "、".join(sig_labels.get(s, s) for s in (stop_audit.get("alignment_signals") or []))
+        disc_cnt = int(stop_audit.get("discussion_count") or 0)
+        measured_ib = (
+            f"引导共创模式：已完成预期对齐（{sig_cn}；自由探讨 {disc_cnt} 轮，里程碑确认 {stop_audit['count']} 次，不限打磨轮次）"
+            if stop_audit["passed"]
+            else "引导共创模式：尚未完成创作沟通或方向确认，请先对齐创作目标单或确认文案方向"
+        )
+        checks.append(_mk_check(
+            "interrupt_budget",
+            "引导共创预期对齐审计",
+            "PASS" if stop_audit["passed"] else "FAIL",
+            measured_ib,
+            "不限讨论打磨轮次，需有创作沟通单或方向确认留痕",
+        ))
+    elif stop_mode == "autopilot":
+        stop_notes = []
+        if stop_audit["over_budget"]:
+            stop_notes.append("超极简预算")
+        if stop_audit["duplicate_stops"]:
+            stop_notes.append("重复停点")
+        types_cn = ", ".join(STOP_TYPE_LABELS_CN.get(str(t), str(t)) for t in (stop_audit.get("types") or []))
+        checks.append(_mk_check(
+            "interrupt_budget",
+            "全自动直出极简打断审计",
+            "PASS" if stop_audit["passed"] else "FAIL",
+            f"全自动直出模式：已打断 {stop_audit['count']}/{stop_audit['budget']} 次"
+            + (f" ({types_cn})" if types_cn else "")
+            + (f" [{'、'.join(stop_notes)}]" if stop_notes else ""),
+            f"<= {stop_audit['budget']} 次且不重复",
+        ))
+    else:
+        stop_notes = []
+        if stop_audit["over_budget"]:
+            stop_notes.append("超预算")
+        if stop_audit["duplicate_stops"]:
+            stop_notes.append("重复停点")
+        checks.append(_mk_check(
+            "interrupt_budget",
+            "最多 3 次打断上限审计",
+            "PASS" if stop_audit["passed"] else "FAIL",
+            f"已用 {stop_audit['count']}/{stop_audit['budget']} 次"
+            + (f" ({', '.join(stop_audit['types'])})" if stop_audit["types"] else "")
+            + (f" [{'、'.join(stop_notes)}]" if stop_notes else ""),
+            f"<= {stop_audit['budget']} 次且同停点不重复",
+        ))
 
     provenance_path = pipeline_dir / "04_source_review.json"
     provenance = source_review_status(read_json(provenance_path)) if provenance_path.is_file() else "NOT_REQUESTED"
@@ -2722,7 +2761,15 @@ def inspect_video(
         "bb_cross_shot_color_continuity": "相邻同场切镜色彩衔接一致性与自然肤色体检",
         "bb_voiceover_lip_flap": "画外配音穿插画面零正面张嘴穿帮核验",
         "bb_first_frame_cover": "成片开头第 0 帧已成功压入设定封面图",
-        "interrupt_budget": "与你的交互确认控制在 3 次以内、没多打扰",
+        "interrupt_budget": (
+            "引导共创预期已充分对齐（同阶段可自由细磨）"
+            if stop_mode == "guided"
+            else (
+                "全自动直出打扰控制在 1 次以内"
+                if stop_mode == "autopilot"
+                else "与你的交互确认控制在 3 次以内、没多打扰"
+            )
+        ),
     }
     def _build_qa_md() -> str:
         lines = [
@@ -2825,8 +2872,8 @@ def _per_frame_detail_section(report: Dict[str, Any]) -> List[str]:
             "",
             "### 2.1 字幕层（只计我们自己生成的正片字幕）",
             f"- 判据范围：{scope_text}",
-            f"- 字幕条数：`{sub.get('entries_total')}` 条，实测样本 `{sub.get('entries_sampled')}` 条，局部识字核对 `{sub.get('crop_ocr_calls')}` 次",
-            f"- 最大居中偏差：`{sub.get('max_subtitle_center_dev_px')}`px；说话帧字幕覆盖：`{round(float(sub.get('speech_sub_ocr_ratio') or 0)*100, 1)}%`；内容匹配：`{round(float(sub.get('sub_ocr_content_recall') or 0)*100, 1)}%`",
+            f"- 字幕条数：`{sub.get('entries_total') if sub.get('entries_total') is not None else 0}` 条，实测样本 `{sub.get('entries_sampled') if sub.get('entries_sampled') is not None else 0}` 条，局部识字核对 `{sub.get('crop_ocr_calls') if sub.get('crop_ocr_calls') is not None else 0}` 次",
+            f"- 最大居中偏差：`{sub.get('max_subtitle_center_dev_px') if sub.get('max_subtitle_center_dev_px') is not None else '未测得'}`px；说话帧字幕覆盖：`{round(float(sub.get('speech_sub_ocr_ratio') or 0)*100, 1)}%`；内容匹配：`{round(float(sub.get('sub_ocr_content_recall') or 0)*100, 1)}%`",
             f"- 画面自带文字（招牌/美术字）与其他非字幕层文字：`{sub.get('excluded_texts_count', 0)}` 处，**不计入本项判定**",
         ])
         rows = sub.get("frames") or []

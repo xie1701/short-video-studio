@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -20,7 +21,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
@@ -33,6 +34,7 @@ from common import (
     NODE_TOOLS_DIR,
     NPM_CHINA_MIRROR,
     PYPI_CHINA_MIRRORS,
+    SVS_HOME_DIR,
     VENDOR_DIR,
     VENV_DIR,
     detect_active_agent,
@@ -261,6 +263,276 @@ def ensure_sensevoice_ready(active_py: str, download: bool = False, offline: boo
     return False
 
 
+# 外置轻量级音频 ONNX 模型清单（零 PyTorch 依赖；无网/下载失败安全降级不阻塞安装）
+AUDIO_ONNX_MODELS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "dpdfnet2_48khz_hr",
+        "engine": "speech_enhance",
+        "subdir": "speech_enhance",
+        "filename": "dpdfnet2_48khz_hr.onnx",
+        "min_bytes": 5_000_000,
+        "label_cn": "48kHz 原生人声去噪去混响模型 (DPDFNet2)",
+        "hf_repo": "csukuangfj/sherpa-onnx-speech-enhancement-models",
+        "hf_path": "dpdfnet2_48khz_hr.onnx",
+        "direct_urls": (
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet2_48khz_hr.onnx",
+        ),
+    },
+    {
+        "id": "gtcrn_simple",
+        "engine": "speech_enhance",
+        "subdir": "speech_enhance",
+        "filename": "gtcrn_simple.onnx",
+        "min_bytes": 200_000,
+        "label_cn": "轻量流式人声降噪模型 (GTCRN)",
+        "hf_repo": "csukuangfj/sherpa-onnx-speech-enhancement-models",
+        "hf_path": "gtcrn_simple.onnx",
+        "direct_urls": (
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+        ),
+    },
+    {
+        "id": "sig_bak_ovr",
+        "engine": "dnsmos",
+        "subdir": "dnsmos",
+        "filename": "sig_bak_ovr.onnx",
+        "min_bytes": 500_000,
+        "label_cn": "人声听感客观评分模型 (DNSMOS P.835)",
+        "hf_repo": "microsoft/DNS-Challenge",
+        "hf_path": "DNSMOS/DNSMOS/sig_bak_ovr.onnx",
+        "direct_urls": (
+            "https://raw.githubusercontent.com/microsoft/DNS-Challenge/master/DNSMOS/DNSMOS/sig_bak_ovr.onnx",
+        ),
+    },
+)
+
+
+def _audio_model_candidate_urls(spec: Dict[str, Any]) -> List[str]:
+    hf_base = os.environ.get("HF_ENDPOINT", HF_CHINA_MIRROR).rstrip("/")
+    urls: List[str] = []
+    if spec.get("hf_repo") and spec.get("hf_path"):
+        urls.append(f"{hf_base}/{spec['hf_repo']}/resolve/main/{spec['hf_path']}")
+    for u in spec.get("direct_urls") or ():
+        if u and u not in urls:
+            urls.append(str(u))
+    return urls
+
+
+def _list_onnx_names(directories: List[Path], env_key: str = "") -> List[Path]:
+    found: List[Path] = []
+    seen: set[str] = set()
+    if env_key:
+        ev = str(os.environ.get(env_key, "") or "").strip()
+        if ev:
+            ep = Path(ev).expanduser()
+            if ep.is_file() and ep.suffix.lower() == ".onnx":
+                rp = str(ep.resolve())
+                seen.add(rp)
+                found.append(ep.resolve())
+            elif ep.is_dir():
+                for fp in sorted(ep.glob("*.onnx")):
+                    if fp.is_file():
+                        rp = str(fp.resolve())
+                        if rp not in seen:
+                            seen.add(rp)
+                            found.append(fp.resolve())
+    for d in directories:
+        if not d.is_dir():
+            continue
+        for fp in sorted(d.glob("*.onnx")):
+            if fp.is_file():
+                rp = str(fp.resolve())
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(fp.resolve())
+    return found
+
+
+def inspect_audio_onnx_status(
+    models_root: Optional[Path] = None,
+    *,
+    pkg_status: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
+    """探测双音频 ONNX 引擎（人声增强 + DNSMOS P.835 质检）的模型就绪态与发现的模型名。"""
+    use_custom_root = models_root is not None
+    base_models = Path(models_root).expanduser() if use_custom_root else (SVS_HOME_DIR / "models")
+
+    se_dirs = [base_models / "speech_enhance"]
+    dn_dirs = [base_models / "dnsmos"]
+    if not use_custom_root:
+        se_dirs.append(VENDOR_DIR / "models" / "speech_enhance")
+        dn_dirs.append(VENDOR_DIR / "models" / "dnsmos")
+
+    se_files = _list_onnx_names(se_dirs, env_key="" if use_custom_root else "SVS_SPEECH_ENHANCE_ONNX")
+    dn_files = _list_onnx_names(dn_dirs, env_key="" if use_custom_root else "SVS_DNSMOS_ONNX")
+
+    se_active_path: Optional[Path] = None
+    se_family: Optional[str] = None
+    dn_active_path: Optional[Path] = None
+
+    if use_custom_root:
+        for kw in ("deepfilter", "df3", "dfn3", "dpdfnet", "gtcrn"):
+            hit = next((p for p in se_files if kw in p.name.lower()), None)
+            if hit is not None:
+                se_active_path = hit
+                break
+        if se_active_path is None and se_files:
+            se_active_path = se_files[0]
+        if se_active_path is not None:
+            low = se_active_path.name.lower()
+            se_family = (
+                "dpdfnet" if "dpdfnet" in low
+                else ("gtcrn" if "gtcrn" in low else ("deepfilternet3" if "deepfilter" in low else "onnx_generic"))
+            )
+        for kw in ("sig_bak_ovr", "dnsmos"):
+            hit_d = next((p for p in dn_files if kw in p.name.lower()), None)
+            if hit_d is not None:
+                dn_active_path = hit_d
+                break
+        if dn_active_path is None and dn_files:
+            dn_active_path = dn_files[0]
+    else:
+        try:
+            import neural_speech_enhance as _nse
+            info = _nse.discover_speech_enhance_model()
+            if isinstance(info, dict) and info.get("path"):
+                se_active_path = Path(info["path"])
+                se_family = str(info.get("family") or "") or None
+        except Exception:
+            if se_files:
+                se_active_path = se_files[0]
+        try:
+            import independent_verifier as _iv
+            dn_found = _iv.discover_dnsmos_model()
+            if dn_found is not None:
+                dn_active_path = Path(dn_found)
+        except Exception:
+            if dn_files:
+                dn_active_path = dn_files[0]
+
+    if se_active_path is not None and se_active_path.name not in [p.name for p in se_files]:
+        se_files.insert(0, se_active_path)
+    if dn_active_path is not None and dn_active_path.name not in [p.name for p in dn_files]:
+        dn_files.insert(0, dn_active_path)
+
+    ort_ok = (
+        bool(pkg_status.get("onnxruntime"))
+        if isinstance(pkg_status, dict) and "onnxruntime" in pkg_status
+        else (importlib.util.find_spec("onnxruntime") is not None)
+    )
+    sherpa_ok = (
+        bool(pkg_status.get("sherpa_onnx"))
+        if isinstance(pkg_status, dict) and "sherpa_onnx" in pkg_status
+        else (importlib.util.find_spec("sherpa_onnx") is not None)
+    )
+
+    return {
+        "speech_enhance": {
+            "ready": se_active_path is not None,
+            "active_model": se_active_path.name if se_active_path else None,
+            "active_path": str(se_active_path) if se_active_path else None,
+            "family": se_family,
+            "discovered_models": [p.name for p in se_files],
+            "runtime_ready": bool(ort_ok or sherpa_ok),
+            "fallback": "STFT 维纳去噪去混响",
+        },
+        "dnsmos": {
+            "ready": dn_active_path is not None,
+            "active_model": dn_active_path.name if dn_active_path else None,
+            "active_path": str(dn_active_path) if dn_active_path else None,
+            "discovered_models": [p.name for p in dn_files],
+            "runtime_ready": bool(ort_ok),
+            "fallback": "声学物理信号代理",
+        },
+    }
+
+
+def _download_audio_onnx_file(
+    urls: List[str],
+    dst: Path,
+    *,
+    min_bytes: int,
+    label: str,
+    timeout: int = 30,
+) -> Tuple[bool, str]:
+    """按需下载单个轻量音频 ONNX 模型（已存在且达体积下限跳过；网络失败温和降级不阻塞）。"""
+    import tempfile
+    import urllib.request
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst.stat().st_size >= int(min_bytes):
+        print(f"[setup] 已存在跳过：{label} -> {dst.name} ({dst.stat().st_size / 1024:.0f} KB)")
+        return True, "already_exists"
+
+    ua = {"User-Agent": "short-video-studio-setup/1.0"}
+    last_err = "no_candidate_urls"
+    for url in urls:
+        try:
+            print(f"[setup] 正在按需拉取 {label} ({dst.name}) ...")
+            with tempfile.TemporaryDirectory(prefix="svs_onnx_dl_", dir=dst.parent) as td:
+                tmp_p = Path(td) / dst.name
+                req = urllib.request.Request(url, headers=ua)
+                with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_p.open("wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                sz = tmp_p.stat().st_size if tmp_p.is_file() else 0
+                if sz < int(min_bytes):
+                    last_err = f"file_too_small ({sz} < {min_bytes} bytes)"
+                    print(f"[setup] [WARN] {dst.name} 体积校验未通过（{sz} 字节 < {min_bytes} 字节），尝试下一源...")
+                    continue
+                shutil.move(str(tmp_p), str(dst))
+                print(f"[setup] 下载完成：{dst.name} ({sz / 1024:.0f} KB)")
+                return True, "downloaded"
+        except Exception as exc:
+            last_err = str(exc)
+            print(f"[setup] [WARN] 拉取 {dst.name} 失败（不阻塞安装，继续回退下一源或默认算法）：{exc}")
+    print(f"[setup] [WARN] {label} 未能拉取（{last_err}），将安全回退至内置算法，不影响使用。")
+    return False, last_err
+
+
+def ensure_audio_onnx_models_ready(
+    *,
+    download: bool = False,
+    offline: bool = False,
+    models_root: Optional[Path] = None,
+    pkg_status: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
+    """检查并可选按需拉取 3 套轻量音频 ONNX 模型（DPDFNet2 + GTCRN + DNSMOS P.835）。"""
+    base_models = Path(models_root).expanduser() if models_root is not None else (SVS_HOME_DIR / "models")
+    dl_results: Dict[str, Dict[str, Any]] = {}
+    if download:
+        if offline:
+            print("[setup] 当前处于 --offline 离线模式，跳过联网拉取音频增强/质检 ONNX 模型。")
+        else:
+            for spec in AUDIO_ONNX_MODELS:
+                dst = base_models / spec["subdir"] / spec["filename"]
+                ok, status = _download_audio_onnx_file(
+                    _audio_model_candidate_urls(spec),
+                    dst,
+                    min_bytes=int(spec["min_bytes"]),
+                    label=str(spec["label_cn"]),
+                )
+                dl_results[str(spec["filename"])] = {"ok": ok, "status": status, "path": str(dst)}
+
+    status_map = inspect_audio_onnx_status(models_root=models_root, pkg_status=pkg_status)
+    status_map["downloads"] = dl_results
+
+    se = status_map["speech_enhance"]
+    dn = status_map["dnsmos"]
+    if se["ready"]:
+        se_list = ", ".join(se["discovered_models"]) if se["discovered_models"] else str(se["active_model"])
+        print(f"人声增强ONNX: 就绪 (优先={se['active_model']}; 已发现: {se_list})")
+    else:
+        print(f"人声增强ONNX: 未就绪（自动回退 {se['fallback']}；可用 --download-audio-models 拉取）")
+
+    if dn["ready"]:
+        dn_list = ", ".join(dn["discovered_models"]) if dn["discovered_models"] else str(dn["active_model"])
+        print(f"DNSMOS质检  : 就绪 (当前={dn['active_model']}; 已发现: {dn_list})")
+    else:
+        print(f"DNSMOS质检  : 未就绪（自动回退 {dn['fallback']}；可用 --download-audio-models 拉取）")
+
+    return status_map
+
+
 def ensure_whisper_model_ready(active_py: str, model_size: str = "small", offline: bool = False) -> bool:
     """确保至少有一份本地 Whisper 语音模型就绪（离线包内置 > 本机缓存 > hf-mirror 国内高速预拉取）。"""
     bundled = resolve_bundled_whisper_model(model_size)
@@ -317,6 +589,7 @@ def main() -> None:
     parser.add_argument("--install-deps", action="store_true", help="创建 venv 并优先离线/国内镜像安装核心 Python 依赖")
     parser.add_argument("--install-ml", action="store_true", help="额外安装 faster-whisper 与 librosa")
     parser.add_argument("--download-sensevoice", action="store_true", help="可选：按需拉取 SenseVoice 主转写模型（无网失败不阻塞安装）")
+    parser.add_argument("--download-audio-models", action="store_true", help="可选：按需拉取 3 套轻量音频 ONNX 模型（DPDFNet2/GTCRN 人声增强 + DNSMOS P.835 质检）")
     parser.add_argument("--download-whisper-model", default="", help="可选：通过 hf-mirror 预下载指定 Whisper 模型（如 small）")
     parser.add_argument("--offline", action="store_true", help="纯离线模式：跳过所有联网模型拉取")
     parser.add_argument("--install-node-tools", action="store_true", help="通过淘宝 npmmirror 检查并安装全局 HyperFrames CLI")
@@ -378,7 +651,7 @@ def main() -> None:
 
     check_code = (
         "import importlib.util, json; "
-        "pkgs=['PIL','numpy','scipy','edge_tts','fontTools','pypinyin','faster_whisper','librosa']; "
+        "pkgs=['PIL','numpy','scipy','edge_tts','fontTools','pypinyin','faster_whisper','librosa','onnxruntime','sherpa_onnx']; "
         "res={p: bool(importlib.util.find_spec(p)) for p in pkgs}; "
         "print(json.dumps(res))"
     )
@@ -410,6 +683,18 @@ def main() -> None:
         )
     cached_wm = find_cached_whisper_model()
     print(f"Whisper模型 : {cached_wm or '未预置（首次转写将走 hf-mirror 国内镜像自动拉取；可用 --download-whisper-model small 预装）'}")
+
+    audio_onnx_status = ensure_audio_onnx_models_ready(
+        download=(not args.check_only and args.download_audio_models),
+        offline=args.offline,
+        pkg_status=pkg_status,
+    )
+    if not (audio_onnx_status["speech_enhance"]["ready"] and audio_onnx_status["dnsmos"]["ready"]):
+        print(
+            "[setup] 音频增强/质检轻量 ONNX 按需拉取方式（约 12 MB 总计，含 dpdfnet2_48khz_hr + gtcrn_simple + sig_bak_ovr）：\n"
+            f"        - 一键按需拉取：{venv_py} short-video-studio/scripts/check_and_setup.py --download-audio-models\n"
+            "        - 离线手动放置：~/.short-video-studio/models/speech_enhance/ 与 ~/.short-video-studio/models/dnsmos/"
+        )
 
     core_missing = [p for p in ("PIL", "numpy", "scipy", "edge_tts") if not pkg_status.get(p)]
 

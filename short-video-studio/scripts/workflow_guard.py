@@ -35,11 +35,13 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from common import (
+    ASSETS_DIR,
     DEFAULT_FPS,
     LEAK_REGEX_PATTERNS,
     SCENE_CUT_THRESHOLD,
     SUBTITLE_DEFAULT_Y_CENTER,
     compute_bt709_luma,
+    default_style_id,
     estimate_task_eta,
     ffprobe_media,
     find_bin,
@@ -64,7 +66,62 @@ from step2_transcribe import _clean_zh_text
 from step3_lock_audio import detect_bgm_beats
 from vision_inspector import inspect_images
 
-STOP_TYPES = ("stop1_script", "stop2_blind_audio", "stop3_final")
+INTERACTION_MODES: Tuple[str, ...] = ("guided", "balanced", "autopilot")
+DEFAULT_INTERACTION_MODE = "balanced"
+INTERACTION_MODE_LABELS_CN: Dict[str, str] = {
+    "guided": "引导共创（随时多轮细磨，关键预期逐项对齐）",
+    "balanced": "均衡省心（关键里程碑确认，最多 3 次打扰）",
+    "autopilot": "全自动直出（极简打扰，最多 1 次确认直接出片）",
+}
+
+DIALOGUE_STAGES: Tuple[str, ...] = (
+    "briefing",
+    "topic_pick",
+    "scripting",
+    "audio_check",
+    "styling",
+    "storyboard",
+    "hook_sample",
+    "final_review",
+    "approved",
+)
+DIALOGUE_STAGE_LABELS_CN: Dict[str, str] = {
+    "briefing": "对齐创作目标单",
+    "topic_pick": "三选一敲定本集选题",
+    "scripting": "打磨口播文案与拍法",
+    "audio_check": "试听声音与节奏",
+    "styling": "挑选顺眼的画面风格",
+    "storyboard": "核对分镜故事板",
+    "hook_sample": "先看开头 6 秒真效果试样",
+    "final_review": "核对高清成片与封面",
+    "approved": "全部确认收工可发布",
+}
+
+LEGACY_STOP_TYPES: Tuple[str, ...] = ("stop1_script", "stop2_blind_audio", "stop3_final")
+STOP_TYPES: Tuple[str, ...] = (
+    "stop0_brief",
+    "stop1_script",
+    "stop1b_storyboard",
+    "stop2_blind_audio",
+    "stop2_audio_or_shot",
+    "stop2b_hook_sample",
+    "stop3_final",
+)
+GUIDED_ALIGNMENT_STOP_TYPES: Tuple[str, ...] = (
+    "stop0_brief",
+    "stop1_script",
+    "stop1b_storyboard",
+    "stop2b_hook_sample",
+)
+STOP_TYPE_LABELS_CN: Dict[str, str] = {
+    "stop0_brief": "创作目标沟通",
+    "stop1_script": "文案与方向确认",
+    "stop1b_storyboard": "分镜故事板确认",
+    "stop2_blind_audio": "声音与节奏试听",
+    "stop2_audio_or_shot": "声音与镜头确认",
+    "stop2b_hook_sample": "开头真效果试样确认",
+    "stop3_final": "成片与封面终审",
+}
 USER_TYPES = (
     "store_from_zero",
     "creator_talking",
@@ -73,6 +130,7 @@ USER_TYPES = (
     "post_review",
 )
 BUDGET = 3
+AUTOPILOT_BUDGET = 1
 LOCK_FILENAME = "approval_lock.json"
 MULTIMODAL_AUDIT_FILENAME = "10_multimodal_audit.json"
 MULTIMODAL_AUDIT_PREVIEW_FILENAME = "10_audit_preview.mp4"
@@ -103,6 +161,7 @@ TEMP_SUBDIRS = (
 TEMP_PROCESS_FILES = (
     "02_tts_voice.wav",
     "08_voice_denoised.wav",
+    "08_voice_enhanced.wav",
     "08_premix_raw.wav",
     "08_premix_nosfx_raw.wav",
     "08_mixed_master_adj.wav",
@@ -135,6 +194,8 @@ DELIVERABLE_SYNC_FILES = (
     "09_hook_v1.mp4",
     "09_hook_v2.mp4",
     "09_hook_v3.mp4",
+    "09_hook_sample.mp4",
+    "09_hook_sample.json",
     "09_host_face_ref.png",
     "09_gbro_cover_prompt.md",
     "09_gbro_cover_handoff.json",
@@ -147,6 +208,10 @@ DELIVERABLE_SYNC_FILES = (
     "05_subtitles.srt",
     "05_subtitle_check.txt",
     "03_blind_audio.m4a",
+    "00_creative_brief.json",
+    "00_创作沟通单.md",
+    "00_episode_options.json",
+    "00_选题三选一.md",
     "00_inventory.md",
     "00_contact_sheet.jpg",
     "00_confirm_plan.md",
@@ -163,6 +228,8 @@ DELIVERABLE_SYNC_FILES = (
     "00_compliance_report.json",
     "asset_license_manifest.json",
     "04_edl.json",
+    "04_storyboard_sheet.jpg",
+    "04_storyboard.md",
     "04_source_review.json",
     "08_locked_audio_receipt.json",
     "render_profile.json",
@@ -191,16 +258,29 @@ def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _resolve_interaction_mode(raw_mode: Any) -> str:
+    mode = str(raw_mode or DEFAULT_INTERACTION_MODE).strip().lower()
+    return mode if mode in INTERACTION_MODES else DEFAULT_INTERACTION_MODE
+
+
 def _load_lock_state(pipeline_dir: Path) -> Dict[str, Any]:
     p = pipeline_dir / LOCK_FILENAME
     if p.is_file():
         try:
-            return read_json(p)
+            loaded = read_json(p)
+            if isinstance(loaded, dict):
+                loaded.setdefault("interaction_mode", DEFAULT_INTERACTION_MODE)
+                loaded.setdefault("dialogue_stage", None)
+                loaded.setdefault("discussions", [])
+                return loaded
         except Exception:
             pass
     return {
-        "version": 1,
+        "version": 2,
         "created_at": _now_iso(),
+        "interaction_mode": DEFAULT_INTERACTION_MODE,
+        "dialogue_stage": None,
+        "discussions": [],
         "interruptions": [],
         "plan_confirmed": False,
         "plan_confirmed_at": None,
@@ -213,6 +293,61 @@ def _load_lock_state(pipeline_dir: Path) -> Dict[str, Any]:
     }
 
 
+def set_interaction_mode(pipeline_dir: Path, mode: str) -> Dict[str, Any]:
+    """设置项目协作节奏模式（guided / balanced / autopilot）并落盘 approval_lock.json。"""
+    clean = str(mode or "").strip().lower()
+    if clean not in INTERACTION_MODES:
+        raise ValueError(f"interaction_mode 必须为 {INTERACTION_MODES} 之一，收到：{mode!r}")
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    st = _load_lock_state(pipeline_dir)
+    st["interaction_mode"] = clean
+    st["interaction_mode_updated_at"] = _now_iso()
+    write_json(pipeline_dir / LOCK_FILENAME, st)
+    return st
+
+
+def set_dialogue_stage(pipeline_dir: Path, stage: str, note: str = "") -> Dict[str, Any]:
+    """推进或设置 9 级细粒度共创阶段，并落盘 approval_lock.json。"""
+    clean = str(stage or "").strip().lower()
+    if clean not in DIALOGUE_STAGES:
+        raise ValueError(f"dialogue_stage 必须为 {DIALOGUE_STAGES} 之一，收到：{stage!r}")
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    st = _load_lock_state(pipeline_dir)
+    st["dialogue_stage"] = clean
+    st["dialogue_stage_updated_at"] = _now_iso()
+    if note and str(note).strip():
+        st["dialogue_stage_note"] = str(note).strip()
+    write_json(pipeline_dir / LOCK_FILENAME, st)
+    return st
+
+
+def record_discussion(
+    pipeline_dir: Path,
+    stage: str,
+    summary: str = "",
+    *,
+    speaker: str = "user",
+    decision: str = "",
+) -> Dict[str, Any]:
+    """记录同阶段自由多轮探讨轨迹（只记入 discussions，不消耗 interruptions 打断预算，零惩罚）。"""
+    clean_stage = str(stage or "").strip().lower()
+    if clean_stage not in DIALOGUE_STAGES:
+        raise ValueError(f"stage 必须为 {DIALOGUE_STAGES} 之一，收到：{stage!r}")
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    st = _load_lock_state(pipeline_dir)
+    st.setdefault("discussions", []).append({
+        "stage": clean_stage,
+        "speaker": str(speaker or "user").strip() or "user",
+        "summary": str(summary or "").strip(),
+        "decision": str(decision or "").strip(),
+        "at": _now_iso(),
+    })
+    st["dialogue_stage"] = clean_stage
+    st["dialogue_stage_updated_at"] = _now_iso()
+    write_json(pipeline_dir / LOCK_FILENAME, st)
+    return st
+
+
 def confirm_plan(pipeline_dir: Path, note: str = "用户已确认文案与剪辑方案") -> Dict[str, Any]:
     """正式记录用户对文案、风格与剪辑方案的确认（严格先确认方案再开剪的硬门禁凭证）。"""
     pipeline_dir.mkdir(parents=True, exist_ok=True)
@@ -220,6 +355,8 @@ def confirm_plan(pipeline_dir: Path, note: str = "用户已确认文案与剪辑
     st["plan_confirmed"] = True
     st["plan_confirmed_at"] = _now_iso()
     st["plan_confirm_note"] = str(note or "用户已确认文案与剪辑方案").strip()
+    if st.get("dialogue_stage") in (None, "briefing", "topic_pick"):
+        st["dialogue_stage"] = "scripting"
     write_json(pipeline_dir / LOCK_FILENAME, st)
     return st
 
@@ -322,7 +459,7 @@ def exclude_shot_window(
 
 
 def _vision_coverage(pipeline_dir: Path) -> tuple:
-    """确认单里那句「画面依据」的真话：配镜用的是大模型看过的画面，还是只按文件名猜的。"""
+    """确认单里那句「画面依据」的真话：配镜用的是看过内容的画面，还是暂按文件名归类的。"""
     for sub in (pipeline_dir / "vision", pipeline_dir):
         if (sub / "00_vision_labels.json").is_file():
             try:
@@ -333,8 +470,8 @@ def _vision_coverage(pipeline_dir: Path) -> tuple:
             return "agent", f"✅ 已由大模型逐帧看过 {n_lab} 段素材，画面是照内容选的"
         if (sub / "00_vision_tasks.json").is_file():
             return "pending_agent", (
-                "⚠️ 帧已经抽好、判定拼版图也拼好了（vision/grids/），但**大模型还没判**："
-                "现在选画面只能靠文件名与素材说明，可能配错。先让 Agent 看拼版图、写 00_vision_labels.json"
+                "⚠️ 画面样图已拆好，但**大模型还没判**（画面还没人工逐帧看一遍）："
+                "目前暂按文件名与素材说明归类，可能配错，建议先看清画面内容后再正式开剪"
             )
     return "none", "⚠️ 没做过画面识别：镜头是按时长/顺序排的，不保证和台词对得上"
 
@@ -389,7 +526,7 @@ def write_confirm_plan_doc(
         f"- **已拦截/标记作废镜头**：{len(ng_items)} 段（不会进入成片）",
         f"- **本次默认采用画面风格**：{style_label}（可随时要求更换其他款式）",
         f"- **预计开剪后耗时**：**{eta_summary.get('eta_cn', '约 1～2 分钟')}**（{eta_summary.get('note', '含声音修顺、配画面、字幕与导出')}）",
-        (f"- **文案口径**：Agent 已按「去口癖、合并半句、不改事实」整理过，共 **{len(polished_lines)} 句**"
+        (f"- **文案口径**：已按「去口癖、合并半句、不改事实」帮你整理过，共 **{len(polished_lines)} 句**"
          f"（原始逐字稿 {len(tr.get('segments') or [])} 句），说满 **{final_doc.get('total_dur', 0):.0f} 秒**"
          if polished_lines else ""),
         "",
@@ -590,22 +727,89 @@ def record_milestone(pipeline_dir: Path, step: str, summary: str) -> None:
 
 
 def audit_stops(pipeline_dir: Path, require_all: bool = False) -> Dict[str, Any]:
-    st = _load_lock_state(pipeline_dir)
+    """模式感知协作审计：
+    - balanced（默认，100% 护航既有 1,003+ 测试）：<= 3 次且同停点不重复；
+    - guided（引导共创）：不限讨论轮次与总互动次数，改为审计关键预期对齐门禁是否完成；
+    - autopilot（全自动直出）：允许 0~1 次精简停点且不重复。
+    """
+    pdir = Path(pipeline_dir)
+    st = _load_lock_state(pdir)
+    mode = _resolve_interaction_mode(st.get("interaction_mode"))
     items = [item for item in st.get("interruptions", [])
              if item.get("source") == "human_interaction" and not item.get("rehearsal")]
     types = [i.get("type") for i in items]
-    over = len(items) > BUDGET
-    dup = len(types) != len(set(types))
-    missing = [t for t in STOP_TYPES if t not in types] if require_all else []
-    passed = (not over) and (not dup) and (not missing)
+    discussions = list(st.get("discussions") or [])
+    dialogue_stage = st.get("dialogue_stage")
+
+    has_brief = (pdir / "00_creative_brief.json").is_file()
+    plan_confirmed = bool(st.get("plan_confirmed"))
+    has_alignment_stop = any(t in GUIDED_ALIGNMENT_STOP_TYPES for t in types)
+    has_discussion = len(discussions) > 0
+    alignment_signals: List[str] = []
+    if has_brief:
+        alignment_signals.append("creative_brief")
+    if plan_confirmed:
+        alignment_signals.append("plan_confirmed")
+    if has_alignment_stop:
+        alignment_signals.append("alignment_stop")
+    if has_discussion:
+        alignment_signals.append("discussion_trace")
+    alignment_passed = len(alignment_signals) > 0
+
+    if mode == "guided":
+        over = False
+        dup = False
+        missing = [] if alignment_passed else ["stop0_brief"]
+        passed = alignment_passed
+        budget_out: Optional[int] = None
+        summary_cn = (
+            f"引导共创模式已完成预期对齐（自由探讨 {len(discussions)} 轮，里程碑确认 {len(items)} 次，不限打磨次数）"
+            if passed
+            else "引导共创模式尚未完成创作目标沟通或方向确认，请先对齐创作沟通单或确认文案方向"
+        )
+    elif mode == "autopilot":
+        budget_out = AUTOPILOT_BUDGET
+        over = len(items) > AUTOPILOT_BUDGET
+        dup = len(types) != len(set(types))
+        missing = []
+        passed = (not over) and (not dup)
+        summary_cn = (
+            f"全自动直出模式打扰控制在 {len(items)}/{AUTOPILOT_BUDGET} 次"
+            if passed
+            else f"全自动直出模式超出极简打扰上限（{len(items)}/{AUTOPILOT_BUDGET} 次）"
+        )
+    else:
+        budget_out = BUDGET
+        over = len(items) > BUDGET
+        dup = len(types) != len(set(types))
+        if require_all:
+            norm_types = set(types)
+            if "stop2_audio_or_shot" in norm_types:
+                norm_types.add("stop2_blind_audio")
+            missing = [t for t in LEGACY_STOP_TYPES if t not in norm_types]
+        else:
+            missing = []
+        passed = (not over) and (not dup) and (not missing)
+        summary_cn = (
+            f"均衡模式已用 {len(items)}/{BUDGET} 次确认"
+            if passed
+            else f"均衡模式打扰审计未通过（已用 {len(items)}/{BUDGET} 次）"
+        )
+
     return {
         "passed": passed,
+        "interaction_mode": mode,
+        "dialogue_stage": dialogue_stage,
         "count": len(items),
-        "budget": BUDGET,
+        "budget": budget_out,
         "types": types,
         "over_budget": over,
         "duplicate_stops": dup,
         "missing_stops": missing,
+        "discussion_count": len(discussions),
+        "alignment_passed": alignment_passed,
+        "alignment_signals": alignment_signals,
+        "summary_cn": summary_cn,
     }
 
 
@@ -935,6 +1139,7 @@ def approve_final(
     st["human_approved"] = True
     st["approved_at"] = _now_iso()
     st["approval_note"] = note
+    st["dialogue_stage"] = "approved"
     st["reviewed_checks"] = sorted(set(reviewed_checks))
     st["export_mode"] = qa.get("export_mode", "auto")
     st["required_package_hashes"] = qa.get("required_package_hashes", {})
@@ -1768,6 +1973,71 @@ def _safe_style_label(style_id: str, track: str) -> str:
     return "门店实在实景款" if track == "store" else "个人清亮口播款"
 
 
+_PROGRESS_JARGON_RE = re.compile(
+    r"水桶流|漏斗流|痛点|人设|钩子|完播率|A-?roll|B-?roll|LUFS|LUT|OCR|Micro-Hook|EDL|FCPXML|WCAG|ASR|VAD|口述稿|提词器|风格谱|流派模板",
+    re.IGNORECASE,
+)
+
+
+def _dynamic_style_examples(track: str, face_mode: str = "mixed_broll", limit: int = 3) -> List[str]:
+    """按当前轨道与出镜方式动态从样式库抽取干净的大白话候选样式名（杜绝硬编码固定三款）。"""
+    out: List[str] = []
+    lib_p = ASSETS_DIR / "style_spectrum" / "style_spectrum_library.json"
+    default_sid = default_style_id(track)
+    if lib_p.is_file():
+        try:
+            lib = read_json(lib_p)
+            styles = list(lib.get("styles") or [])
+            # 优先匹配轨道、排除默认款以便做备选示例；不露脸时排除强制出镜与圆窗头像款
+            for s in styles:
+                sid = str(s.get("style_id") or "")
+                if not sid or sid == default_sid:
+                    continue
+                if str(s.get("recommended_track") or "") != track:
+                    continue
+                if face_mode == "faceless":
+                    if str(s.get("requires_aroll") or "optional") == "required":
+                        continue
+                    pip_mode = str((s.get("pip_composition_spec") or {}).get("mode") or "")
+                    if "circle" in pip_mode or "avatar" in pip_mode or "spotlight" in pip_mode:
+                        continue
+                name = str(s.get("style_name_cn") or "").strip()
+                if not name:
+                    continue
+                if any(re.search(p, name, re.IGNORECASE) for p in LEAK_REGEX_PATTERNS):
+                    continue
+                if _PROGRESS_JARGON_RE.search(name):
+                    continue
+                if name not in out:
+                    out.append(name)
+                if len(out) >= limit:
+                    break
+        except Exception:
+            pass
+    if out:
+        return out
+    if face_mode == "faceless":
+        return ["全屏特写快切款", "居中图解卡款", "清爽字幕讲解款"][:limit]
+    if track == "creator":
+        return ["清爽口播讲解款", "重点大字干货款", "安静叙事分享款"][:limit]
+    return ["门店实拍讲解款", "明亮大字吸睛款", "质感探店分享款"][:limit]
+
+
+def _load_optional_creative_brief(pipeline_dir: Path) -> Optional[Dict[str, Any]]:
+    bp = pipeline_dir / "00_creative_brief.json"
+    if not bp.is_file():
+        return None
+    try:
+        from creative_brief import load_creative_brief
+        return load_creative_brief(pipeline_dir)
+    except Exception:
+        try:
+            raw = read_json(bp)
+            return raw if isinstance(raw, dict) else None
+        except Exception:
+            return None
+
+
 def _audit_style_lock_with_applied_mode(
     audit_fn: Callable[..., Dict[str, Any]],
     pipeline_dir: Path,
@@ -1804,7 +2074,7 @@ def render_progress_card(
     track: Optional[str] = None,
     write_files: bool = True,
 ) -> Dict[str, Any]:
-    """根据当前项目目录真实落盘进度，生成面向零基础用户的【四要素掌控感进度卡】（100% 大白话、零专业黑话）。"""
+    """根据当前项目目录真实落盘进度、创作沟通单与 9 级共创阶段，生成面向零基础用户的【四要素掌控感进度卡】（100% 大白话、零专业黑话）。"""
     pipeline_dir.mkdir(parents=True, exist_ok=True)
     prev_card_p = pipeline_dir / "00_progress_card.json"
     prev_card = read_json(prev_card_p) if prev_card_p.is_file() else {}
@@ -1822,13 +2092,43 @@ def render_progress_card(
     anim_aud_p = pipeline_dir / "10_animation_audit.json"
     anim_aud = read_json(anim_aud_p) if anim_aud_p.is_file() else {}
     lock_st = _load_lock_state(pipeline_dir)
+    brief_doc = _load_optional_creative_brief(pipeline_dir)
 
-    eff_track = str(track or prev_card.get("track") or ("store" if edl.get("style_id") in ("style_01", "style_04", "style_05", "style_07", "style_13", "style_17", "style_18", "style_20", "style_21", "style_23") else "creator"))
+    interaction_mode = _resolve_interaction_mode(lock_st.get("interaction_mode"))
+    raw_stage = str(lock_st.get("dialogue_stage") or "").strip().lower()
+    explicit_stage = raw_stage if raw_stage in DIALOGUE_STAGES else None
+    discussions = list(lock_st.get("discussions") or [])
+
+    brief_track = str((brief_doc or {}).get("track") or "").strip().lower()
+    brief_face_mode = str(((brief_doc or {}).get("duration_and_face") or {}).get("face_mode") or "mixed_broll").strip().lower()
+    edl_style_entry = load_style_spectrum_entry(str(edl.get("style_id") or "")) if edl.get("style_id") else None
+    edl_track = str((edl_style_entry or {}).get("recommended_track") or "").strip().lower()
+
+    eff_track = str(
+        track
+        or (brief_track if brief_track in ("store", "creator") else "")
+        or (edl_track if edl_track in ("store", "creator") else "")
+        or prev_card.get("track")
+        or "creator"
+    )
+    if eff_track not in ("store", "creator"):
+        eff_track = "store"
+
+    default_sid = default_style_id(eff_track)
+    default_style_name = _safe_style_label(default_sid, eff_track)
+    style_examples = _dynamic_style_examples(eff_track, face_mode=brief_face_mode, limit=3)
+    style_examples_cn = " / ".join(style_examples)
+
     if user_type and user_type in USER_TYPES:
         u_type = user_type
     elif prev_card.get("user_type") in USER_TYPES:
         u_type = str(prev_card["user_type"])
-    elif anim_aud_p.is_file() or (pipeline_dir / "00_code_spec.json").is_file() or float(edl.get("broll_ratio_target") or 0.0) >= 0.85:
+    elif (
+        anim_aud_p.is_file()
+        or (pipeline_dir / "00_code_spec.json").is_file()
+        or float(edl.get("broll_ratio_target") or 0.0) >= 0.85
+        or brief_face_mode == "faceless"
+    ):
         u_type = "faceless_visual"
     elif inv_p.is_file() and not (pipeline_dir / "shot_card.md").is_file() and not (pipeline_dir.parent / "shot_card.md").is_file():
         u_type = "footage_organizer"
@@ -1875,13 +2175,46 @@ def render_progress_card(
     steps_list = routes[u_type]
     total_steps = len(steps_list)
 
+    has_brief = brief_doc is not None
+    has_episode_options = (pipeline_dir / "00_episode_options.json").is_file()
     has_script = any((pipeline_dir / fn).is_file() for fn in ("00_raw_intel.json", "00_script_lint.md", "00_code_spec.json"))
     has_shot_card = (pipeline_dir / "shot_card.md").is_file() or (pipeline_dir.parent / "shot_card.md").is_file()
     has_media = mf_p.is_file() or inv_p.is_file()
     has_audio = ae_p.is_file() or (pipeline_dir / "03_blind_audio.m4a").is_file()
-    has_preview = edl_p.is_file()
+    has_storyboard = (pipeline_dir / "04_storyboard_sheet.jpg").is_file()
+    has_preview_mp4 = (pipeline_dir / "output_preview.mp4").is_file()
+    has_hook_sample = (pipeline_dir / "09_hook_sample.mp4").is_file()
+    has_preview = edl_p.is_file() or has_preview_mp4 or has_hook_sample
     has_final = (pipeline_dir / "output_final.mp4").is_file() or (pipeline_dir.parent / "out" / "output_final.mp4").is_file()
     is_approved = bool(lock_st.get("human_approved"))
+
+    # 推断当前 9 级细粒度共创阶段（显式 dialogue_stage 优先，但已被更靠后物理产物推进时自动同步）
+    inferred_stage = "briefing"
+    if has_final and is_approved:
+        inferred_stage = "approved"
+    elif has_final:
+        inferred_stage = "final_review"
+    elif has_hook_sample:
+        inferred_stage = "hook_sample"
+    elif has_storyboard or has_preview:
+        inferred_stage = "storyboard"
+    elif has_audio:
+        inferred_stage = "audio_check"
+    elif has_shot_card or has_script or has_media:
+        inferred_stage = "scripting"
+    elif has_episode_options:
+        inferred_stage = "topic_pick"
+    elif has_brief:
+        inferred_stage = "topic_pick"
+
+    if explicit_stage is not None:
+        eff_dialogue_stage = (
+            inferred_stage
+            if DIALOGUE_STAGES.index(inferred_stage) > DIALOGUE_STAGES.index(explicit_stage)
+            else explicit_stage
+        )
+    else:
+        eff_dialogue_stage = inferred_stage
 
     media_items = mf.get("items") or inv.get("clips") or inv.get("items") or []
     usable_cnt = sum(
@@ -1983,24 +2316,44 @@ def render_progress_card(
         remaining = "只差你最后点头确认一眼，确认后立即归档收工。"
     elif has_preview:
         cur_step = max(2, total_steps - 1)
-        ai_status = f"已经按你的说话节奏排好了 {clip_cnt} 个画面段落（全长 {dur_sec:.1f} 秒），配好了居中字幕、醒目大字与小窗口粗剪预览。"
-        user_action = "先看一眼粗剪画面的切换节奏和样式，回个字母告诉我怎么往下走："
-        choices = [
-            "回 A：粗剪节奏和画面样式满意，直接出正式高清成片和封面",
-            "回 B：声音不动，帮我换另一款画面样式（比如虚化小窗款 / 黑底双格证据款 / 不露脸快切款）",
-            "回 C：把开头前 3 秒换个更抓人的画面或把重点大字再放大",
-        ]
-        remaining = "确认粗剪后 → 正式导出高清成品视频、主页封面与剪映草稿包。"
+        if has_hook_sample:
+            ai_status = (
+                f"已经按你的说话节奏排好了 {clip_cnt} 个画面段落（全长 {dur_sec:.1f} 秒），"
+                "并产出了开头 6 秒真效果微试样（含真实调色、小窗特效与正式字幕，所见即所得）。"
+            )
+            user_action = "先看一眼开头 6 秒真效果微试样，满意再跑全片高清成片："
+            choices = [
+                "回 A：这版 6 秒真效果很对味，直接按同效果导出全片高清成片和封面",
+                f"回 B：声音不动，换另一款画面样式试试（例如：{style_examples_cn}）",
+                "回 C：微调开头画面或改一两句台词，再看一次微试样",
+            ]
+        else:
+            preview_transparency = (
+                "当前预览为快速看节奏版（暂未叠调色和小窗特效），"
+                "想看最终真实画面可先出一版 6 秒真效果微试样。"
+            )
+            sb_note = "已附图文分镜故事板方便逐格核对，" if has_storyboard else ""
+            ai_status = (
+                f"已经按你的说话节奏排好了 {clip_cnt} 个画面段落（全长 {dur_sec:.1f} 秒），"
+                f"{sb_note}配好了居中字幕与画面节奏预览。{preview_transparency}"
+            )
+            user_action = "先看一眼画面切换节奏，回个字母告诉我怎么往下走："
+            choices = [
+                "回 A：节奏满意，先出一版 6 秒真效果微试样验真（或直接出正式高清成片和封面）",
+                f"回 B：声音不动，帮我换另一款画面样式（例如：{style_examples_cn}）",
+                "回 C：把开头前 3 秒换个更抓人的画面，或先按故事板调换某一格镜头",
+            ]
+        remaining = "确认画面与真实效果微试样后 → 正式导出高清成品视频、主页封面与剪映草稿包。"
     elif has_audio:
         cur_step = 3 if u_type == "store_from_zero" else 2
         ai_status = f"已经把你说话里的停顿、冷场修顺，并配好了背景音乐（声音全长 {dur_sec:.1f} 秒，原视频完好未动）。"
         user_action = "先花几十秒听一下这份修好的声音小样，回个字母就行："
         choices = [
-            "回 A：声音和语速听着很顺，继续往下配画面和醒目大字",
+            f"回 A：声音和语速听着很顺，继续按「{default_style_name}」配画面与字幕",
             "回 B：有句话想删掉或改一下说法（告诉我哪一句）",
-            "回 C：背景音乐换一首更轻松或更有节奏感的",
+            "回 C：背景音乐换一首更轻松或更有节奏感的，或先看图挑一款画面风格",
         ]
-        remaining = "确认声音后 → 挑选顺眼的画面样式看粗剪 → 导出成品视频与封面。"
+        remaining = "确认声音后 → 看图挑顺眼的画面样式与分镜 → 先看 6 秒真效果微试样 → 导出成品视频与封面。"
     elif has_media:
         cur_step = 1 if u_type == "footage_organizer" else 2
         if has_confirm_plan and not plan_confirmed:
@@ -2012,7 +2365,7 @@ def render_progress_card(
             choices = [
                 "回 A：文案和方案没问题，立刻按这个开剪出片",
                 "回 B：想删改某句文案，或把某段废镜头/某几秒排除掉",
-                "回 C：想先换一款画面风格，或再补拍几段特写素材",
+                f"回 C：想先换一款画面风格（当前默认「{default_style_name}」），或再补拍几段特写素材",
             ]
             remaining = f"等你确认方案 → 修顺声音并排好画面（预计 {next_stage_eta['eta_cn']}）→ 导出成品视频与封面。"
         else:
@@ -2020,10 +2373,10 @@ def render_progress_card(
             user_action = f"素材已经挑好，接下来怎么推进最合你心意（后续成片预计耗时 {next_stage_eta['eta_cn']}）："
             choices = [
                 "回 A：先给我看文案和剪辑方案确认单，我点头再开剪",
-                "回 B：我先选一款喜欢的画面样式（默认 01 号门店爆款款，也可换其他款式）",
+                f"回 B：我先选一款喜欢的画面样式（当前默认「{default_style_name}」，也可换其他款式）",
                 "回 C：我还想再往文件夹里补几段刚拍的特写",
             ]
-            remaining = f"确认文案与方案 → 修顺声音并排好粗剪画面（预计 {next_stage_eta['eta_cn']}）→ 导出高清成品视频与封面。"
+            remaining = f"确认文案与方案 → 修顺声音并排好画面（预计 {next_stage_eta['eta_cn']}）→ 导出高清成品视频与封面。"
     elif has_shot_card or has_script:
         cur_step = 2 if (u_type == "store_from_zero" and has_shot_card) else 1
         ai_status = "已经为你整理好接地气的说话台词" + ("与手机拍摄清单（标明了每段拍几秒、怎么拿手机）。" if has_shot_card else "，并避开了容易被平台限流的夸大词。")
@@ -2033,14 +2386,28 @@ def render_progress_card(
             "回 B：有几句不太像我平时说话的口气，帮我改得更口语一点",
             "回 C：我不想自己出镜拍了，直接帮我做成全程不露脸的图解/特写短片",
         ]
-        remaining = "收到素材或配音后 → 修顺声音 → 排好粗剪画面 → 导出成品视频与封面。"
+        remaining = "收到素材或配音后 → 修顺声音 → 排好画面与微试样 → 导出成品视频与封面。"
         missing_items.append("等待放入拍好的视频文件夹，或确认改走不露脸图解路线")
+    elif has_episode_options or (has_brief and eff_dialogue_stage == "topic_pick"):
+        cur_step = 1
+        ai_status = (
+            "已经根据你的创作沟通单整理好 3 个不同角度的具体选题，先挑中 1 条再专心写这一集的口播词与拍摄清单。"
+            if has_episode_options
+            else "已经记录好你的创作目标沟通单，马上按你的受众与语气给你挑 3 个差异化选题。"
+        )
+        user_action = "选一个最顺手、最想先拍的选题方向，回个字母就行："
+        choices = [
+            "回 A：先拍第 A 个具体事件选题，帮我出这一集的自然口播稿和拍摄卡",
+            "回 B：选第 B 或第 C 个选题（直接告诉我字母）",
+            "回 C：这三个都还不够贴近我店里/手头的真实情况，我补充一件事再换 3 个",
+        ]
+        remaining = "敲定本集选题 → 出单集自然口播与拍摄卡 → 拍好素材或配音开剪 → 拿成品与封面。"
     else:
         cur_step = 1
         ai_status = f"已为你开启「{user_type_names[u_type]}」专属工作区，正在等你告诉我这次想拍的话题或素材位置。"
         user_action = "只需要随口告诉我下面任意一样，咱们就能立刻开干："
         choices = [
-            "回 A：告诉我你是做什么行业的、这次想聊什么话题（我先帮你写说话词）",
+            "回 A：先花 30 秒对齐创作目标（拍给谁看、什么语气、有没有雷区），再出 3 个具体选题",
             "回 B：直接把拍好的视频文件夹路径发给我（我先帮你挑好镜头）",
             "回 C：我不想露脸，把几句文字或数据发给我（我直接帮你画动态图表短片）",
         ]
@@ -2053,7 +2420,25 @@ def render_progress_card(
     empty = "□" * max(0, total_steps - cur_step)
     prog_bar = f"[{filled}{empty}]"
 
-    # 画面样式必须 100% 按用户选的那套执行：把状态放进每轮必读的进度卡里，Agent 绕不过去
+    # 若已填写创作沟通单，在进度卡展示一行大白话目标摘要，确保全程围绕预期执行
+    brief_line = ""
+    if brief_doc:
+        try:
+            from creative_brief import (
+                FACE_MODE_LABELS_CN,
+                GOAL_LABELS_CN,
+                TONE_LABELS_CN,
+            )
+            g_cn = GOAL_LABELS_CN.get(str(brief_doc.get("goal") or ""), "")
+            t_cn = TONE_LABELS_CN.get(str(brief_doc.get("tone") or ""), "").split("（")[0]
+            f_cn = FACE_MODE_LABELS_CN.get(brief_face_mode, "").split("（")[0]
+            bits = [x for x in (g_cn, t_cn, f_cn) if x]
+            if bits:
+                brief_line = f"🎯 **本次创作方向**：{' · '.join(bits)}"
+        except Exception:
+            brief_line = ""
+
+    # 画面样式必须 100% 按用户选的那套执行：把状态放进每轮必读的进度卡里，不能绕过去
     style_line = ""
     try:
         _sid_applied = load_style_applied(pipeline_dir)
@@ -2078,9 +2463,11 @@ def render_progress_card(
 
     choices_md = "\n".join(f"   - **{c.split('：')[0]}**：{c.split('：', 1)[1]}" if "：" in c else f"   - {c}" for c in choices)
     missing_suffix = f"（温馨提示：{missing_items[0]}）" if missing_items else ""
+    stage_cn = DIALOGUE_STAGE_LABELS_CN.get(eff_dialogue_stage, step_name)
     md_card = "\n".join([
         "---",
         f"📍 **当前进度**：第 {cur_step} 步 / 共 {total_steps} 步（{step_name}）  `{prog_bar}`",
+        *([brief_line] if brief_line else []),
         f"🤖 **我刚做了 / 正在做**：{ai_status}",
         f"👉 **现在轮到你**：{user_action}",
         choices_md,
@@ -2094,6 +2481,14 @@ def render_progress_card(
         "user_type": u_type,
         "user_type_cn": user_type_names[u_type],
         "track": eff_track,
+        "interaction_mode": interaction_mode,
+        "interaction_mode_cn": INTERACTION_MODE_LABELS_CN.get(interaction_mode, interaction_mode),
+        "dialogue_stage": eff_dialogue_stage,
+        "dialogue_stage_cn": stage_cn,
+        "discussion_count": len(discussions),
+        "has_creative_brief": has_brief,
+        "has_hook_sample": has_hook_sample,
+        "default_style_label_cn": default_style_name,
         "current_step": cur_step,
         "total_steps": total_steps,
         "step_name_cn": step_name,
@@ -2105,6 +2500,7 @@ def render_progress_card(
         "remaining_cn": remaining,
         "missing_items_cn": missing_items,
         "plan_confirmed": plan_confirmed,
+        "brief_line_cn": brief_line,
         "style_line_cn": style_line,
         "estimated_next_eta_cn": next_stage_eta["eta_cn"],
         "human_approved": is_approved,
@@ -2129,6 +2525,22 @@ def main() -> None:
     p_rs.add_argument("--summary", default="")
     p_rs.add_argument("--rehearsal", action="store_true")
     p_rs.add_argument("--once", action="store_true", help="幂等写入：同停点存在时仅更新摘要而不重复入列")
+
+    p_sm = sub.add_parser("set-mode", help="设置协作节奏模式（guided / balanced / autopilot）")
+    p_sm.add_argument("--pipeline-dir", required=True, type=Path)
+    p_sm.add_argument("--mode", required=True, choices=INTERACTION_MODES)
+
+    p_ss = sub.add_parser("set-stage", help="更新 9 级细粒度共创阶段")
+    p_ss.add_argument("--pipeline-dir", required=True, type=Path)
+    p_ss.add_argument("--stage", required=True, choices=DIALOGUE_STAGES)
+    p_ss.add_argument("--note", default="")
+
+    p_disc = sub.add_parser("record-discussion", help="记录同阶段多轮讨论轨迹（零打断惩罚）")
+    p_disc.add_argument("--pipeline-dir", required=True, type=Path)
+    p_disc.add_argument("--stage", required=True, choices=DIALOGUE_STAGES)
+    p_disc.add_argument("--summary", default="")
+    p_disc.add_argument("--speaker", default="user")
+    p_disc.add_argument("--decision", default="")
 
     p_as = sub.add_parser("audit-stops")
     p_as.add_argument("--pipeline-dir", required=True)
@@ -2222,10 +2634,31 @@ def main() -> None:
     if args.cmd == "record-stop":
         fn = record_stop_once if args.once else record_stop
         st = fn(Path(args.pipeline_dir), args.type, args.summary, args.rehearsal)
-        print(f"[workflow] 已记录停点 {args.type} ({len(st['interruptions'])}/{BUDGET})")
+        mode_cur = _resolve_interaction_mode(st.get("interaction_mode"))
+        bud_lbl = "不限" if mode_cur == "guided" else str(AUTOPILOT_BUDGET if mode_cur == "autopilot" else BUDGET)
+        print(f"[workflow] 已记录停点 {args.type} (mode={mode_cur}, {len(st['interruptions'])}/{bud_lbl})")
+    elif args.cmd == "set-mode":
+        st = set_interaction_mode(args.pipeline_dir, args.mode)
+        print(f"[workflow] 已切换协作模式 -> {st['interaction_mode']} ({INTERACTION_MODE_LABELS_CN[st['interaction_mode']]})")
+    elif args.cmd == "set-stage":
+        st = set_dialogue_stage(args.pipeline_dir, args.stage, note=args.note)
+        print(f"[workflow] 当前阶段 -> {st['dialogue_stage']} ({DIALOGUE_STAGE_LABELS_CN[st['dialogue_stage']]})")
+    elif args.cmd == "record-discussion":
+        st = record_discussion(
+            args.pipeline_dir,
+            args.stage,
+            summary=args.summary,
+            speaker=args.speaker,
+            decision=args.decision,
+        )
+        print(f"[workflow] 已记录阶段讨论 stage={args.stage} (累计 {len(st['discussions'])} 轮，零打断惩罚)")
     elif args.cmd == "audit-stops":
         res = audit_stops(Path(args.pipeline_dir), require_all=args.require_all)
-        print(f"[workflow] 打扰审计: {res['count']}/{res['budget']} {res['types']} passed={res['passed']}")
+        bud_txt = "不限" if res["budget"] is None else str(res["budget"])
+        print(
+            f"[workflow] 协作审计(mode={res['interaction_mode']}): "
+            f"{res['count']}/{bud_txt} {res['types']} discussions={res['discussion_count']} passed={res['passed']}"
+        )
         if not res["passed"]:
             raise SystemExit(1)
     elif args.cmd == "lock":
