@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
@@ -1437,13 +1438,17 @@ def _pad_short_segments(
     return padded
 
 
+GRADED_SEGMENT_CACHE_VERSION = 8
+
+
 def _v12_code_fingerprint() -> str:
-    """将 stage.html、opus_styles.js、motion_html_renderer.py、person_matting.py 与 video_stabilizer.py 源码摘要注入渲染缓存键。"""
+    """将 stage.html、opus_styles.js、opuscar_cards.html、motion_html_renderer.py、person_matting.py 与 video_stabilizer.py 源码摘要注入渲染缓存键。"""
     h = hashlib.sha256()
     scripts_dir = Path(__file__).resolve().parent
     for p in (
         scripts_dir.parent / "assets" / "motion_templates" / "stage.html",
         scripts_dir.parent / "assets" / "motion_templates" / "opus_styles.js",
+        scripts_dir.parent / "assets" / "motion_templates" / "opuscar_cards.html",
         scripts_dir / "motion_html_renderer.py",
         scripts_dir / "person_matting.py",
         scripts_dir / "video_stabilizer.py",
@@ -1451,6 +1456,309 @@ def _v12_code_fingerprint() -> str:
         if p.is_file():
             h.update(p.read_bytes())
     return h.hexdigest()[:12]
+
+
+def build_graded_segment_cache_payload(
+    *,
+    cmd: List[str],
+    style_id: str,
+    pip_layout: Optional[Dict[str, Any]],
+    pip_mode: str,
+    html_motion: str,
+    seg_frames: int,
+    source_hash: str,
+    stab_hash: str,
+    sec_hash: str,
+    lut_hash: Optional[str],
+    fps: int,
+    preview: bool = False,
+    ver: int = GRADED_SEGMENT_CACHE_VERSION,
+    v12_fp: Optional[str] = None,
+) -> Dict[str, Any]:
+    """全仓唯一权威单分镜缓存键 14 字段载荷（供 render_mp4 与 export_hyperframes 100% 同源共享）。"""
+    return {
+        "ver": int(ver),
+        "v12_fp": str(v12_fp if v12_fp is not None else _v12_code_fingerprint()),
+        "style_id": str(style_id or ""),
+        "cmd": list(cmd[:-1]),
+        "pip_layout": pip_layout,
+        "pip_mode": str(pip_mode or ""),
+        "html_motion": str(html_motion or ""),
+        "seg_frames": int(seg_frames),
+        "source_hash": str(source_hash or ""),
+        "stab_hash": str(stab_hash or ""),
+        "sec_hash": str(sec_hash or ""),
+        "lut_hash": lut_hash,
+        "fps": int(fps),
+        "preview": bool(preview),
+    }
+
+
+def compute_graded_segment_cache_key(**kwargs: Any) -> str:
+    """基于全仓唯一 14 字段载荷计算分镜段缓存 SHA-256。"""
+    return compute_segment_cache_key(build_graded_segment_cache_payload(**kwargs))
+
+
+def _resolve_clip_nominal_frames(shot: Dict[str, Any], fps: int) -> int:
+    if shot.get("timeline_out_frame") is not None and shot.get("timeline_in_frame") is not None:
+        return max(1, int(shot["timeline_out_frame"]) - int(shot["timeline_in_frame"]))
+    if shot.get("duration_sec") is not None:
+        return max(1, sec_to_frames(float(shot["duration_sec"]), fps))
+    tl_in = float(shot.get("timeline_in_sec") or 0.0)
+    tl_out = float(shot.get("timeline_out_sec") or (tl_in + 1.0))
+    return max(1, sec_to_frames(max(0.04, tl_out - tl_in), fps))
+
+
+def verify_graded_segment_cache(
+    *,
+    prepared_mp4: Path,
+    ffmpeg_bin: str,
+    shot: Dict[str, Any],
+    color_vf: Optional[str],
+    eye_by_mp4: Dict[str, Dict[str, Any]],
+    fps: int,
+    style_id: str,
+    lut_path: Optional[str] = None,
+    pipeline_dir: Optional[Path] = None,
+    preview: bool = False,
+) -> Tuple[bool, str]:
+    """用与 `render_mp4.py` 100% 同源的 14 字段契约校验 `_render_final/seg_XXX_f.mp4` 缓存是否有效。
+
+    绝不盲信侧车缓存 Key：每次均现场重算 source_hash / lut_hash / sec_hash / stab_hash 与 FFmpeg 命令，
+    再通过 `compute_graded_segment_cache_key` 严格比对 `.sha256`。
+    """
+    prepared_mp4 = Path(prepared_mp4)
+    seg_flag = prepared_mp4.with_suffix(".sha256")
+    if not prepared_mp4.is_file() or not seg_flag.is_file():
+        return False, ""
+    actual_key = seg_flag.read_text(encoding="utf-8").strip()
+    if not actual_key:
+        return False, ""
+
+    media_path = str(shot.get("media_path") or "")
+    source_p = Path(media_path)
+    if not media_path or not source_p.is_file():
+        return False, ""
+
+    meta: Dict[str, Any] = {}
+    meta_p = prepared_mp4.with_suffix(".meta.json")
+    if meta_p.is_file():
+        try:
+            loaded = read_json(meta_p)
+            if isinstance(loaded, dict):
+                meta = loaded
+        except Exception:
+            meta = {}
+
+    eff_style = str(meta.get("style_id") or style_id or "")
+    clip_eff = dict(shot)
+    raw_pip = shot.get("pip_layout")
+    pip_mode_k = str((raw_pip or {}).get("mode") or "") if isinstance(raw_pip, dict) else ""
+    if isinstance(raw_pip, dict):
+        pl_eff = dict(raw_pip)
+        if meta:
+            if meta.get("pip_style_id"):
+                pl_eff["_style_id"] = str(meta["pip_style_id"])
+            if meta.get("top_safe_y") is not None and not pl_eff.get("top_safe_y"):
+                pl_eff["top_safe_y"] = int(meta["top_safe_y"])
+            if meta.get("html_motion_path"):
+                pl_eff["_v11_html_motion_path"] = str(meta["html_motion_path"])
+            if meta.get("html_motion_is_overlay"):
+                pl_eff["_v11_html_motion_is_overlay"] = True
+            for fk in ("face_anchor", "secondary_face_anchor", "face_framing", "_face_checked"):
+                if fk in meta and fk not in pl_eff:
+                    pl_eff[fk] = meta[fk]
+        elif pipeline_dir is not None:
+            pl_eff["_style_id"] = eff_style
+            top_sy = _resolve_panel_top_safe_y(Path(pipeline_dir), eff_style)
+            if top_sy > 160 and not pl_eff.get("top_safe_y"):
+                pl_eff["top_safe_y"] = top_sy
+        clip_eff["pip_layout"] = pl_eff
+
+    extra_xf = int(meta.get("extra_xf") or 0)
+    nom_frames = _resolve_clip_nominal_frames(shot, fps)
+    seg_frames = int(meta.get("seg_frames") or (nom_frames + extra_xf))
+    if extra_xf > 0:
+        clip_eff["timeline_in_frame"] = 0
+        clip_eff["timeline_out_frame"] = seg_frames
+        clip_eff["source_out_sec"] = float(shot.get("source_out_sec", 0.0)) + frames_to_sec(extra_xf, fps)
+
+    stab_media = str(meta.get("stab_media_path") or "").strip()
+    stab_hash = ""
+    if stab_media and Path(stab_media).is_file():
+        clip_eff["media_path"] = stab_media
+        stab_hash = sha256_file(Path(stab_media))
+
+    expected_cmd = build_graded_segment_cmd(
+        ffmpeg_bin, clip_eff, color_vf, eye_by_mp4, prepared_mp4, fps, preview=preview,
+    )
+    sec_p = str((raw_pip or {}).get("secondary_media_path") or "") if isinstance(raw_pip, dict) else ""
+    sec_hash = sha256_file(Path(sec_p)) if sec_p and Path(sec_p).is_file() else ""
+    lut_str = str(lut_path or "")
+    lut_hash = sha256_file(Path(lut_str)) if lut_str and Path(lut_str).is_file() else None
+    html_motion_name = str(meta.get("html_motion") or "")
+    if not html_motion_name and isinstance(clip_eff.get("pip_layout"), dict):
+        hp = str(clip_eff["pip_layout"].get("_v11_html_motion_path") or "").strip()
+        if hp:
+            html_motion_name = Path(hp).name
+
+    expected_key = compute_graded_segment_cache_key(
+        cmd=expected_cmd,
+        style_id=eff_style,
+        pip_layout=clip_eff.get("pip_layout"),
+        pip_mode=pip_mode_k,
+        html_motion=html_motion_name,
+        seg_frames=seg_frames,
+        source_hash=sha256_file(source_p),
+        stab_hash=stab_hash,
+        sec_hash=sec_hash,
+        lut_hash=lut_hash,
+        fps=fps,
+        preview=preview,
+    )
+    return actual_key == expected_key, expected_key
+
+
+def _resolve_creative_mode_for_render(pipeline_dir: Path, edl: Dict[str, Any]) -> str:
+    mode = str(edl.get("creative_mode") or "").strip().lower()
+    if mode in ("replica", "editorial"):
+        return mode
+    brief_p = Path(pipeline_dir) / "00_creative_brief.json"
+    if brief_p.is_file():
+        try:
+            brief = read_json(brief_p)
+            bm = str((brief or {}).get("creative_mode") or "").strip().lower()
+            if bm in ("replica", "editorial"):
+                return bm
+        except Exception:
+            pass
+    return "replica"
+
+
+def _persist_rendered_motion_assets(
+    pipeline_dir: Path,
+    records: List[Dict[str, Any]],
+    *,
+    edl: Optional[Dict[str, Any]] = None,
+    pkg_data: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """将 V11 动效面板、无框材质 `.mov` 卡片与 30fps 动态花字持久复制到 `pipeline/motion_assets/` 并登记索引。
+
+    仅在存在真实落盘资产时才回写 `motion_assets/manifest.json`、`06_packaging.json["rendered_motion_assets"]`
+    与 `04_edl.json` 对应 shot 的 `motion_overlay_asset`，零资产时不触碰任何现有 JSON。
+    """
+    if not records:
+        return []
+    pipeline_dir = Path(pipeline_dir).resolve()
+    assets_dir = pipeline_dir / "motion_assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    persisted: List[Dict[str, Any]] = []
+    by_clip_id: Dict[str, Dict[str, Any]] = {}
+    seen_ids: set = set()
+
+    for idx, rec in enumerate(records, start=1):
+        src_p = Path(str(rec.get("src_path") or rec.get("path") or ""))
+        if not src_p.is_file() or src_p.stat().st_size <= 0:
+            continue
+        rid = str(rec.get("id") or f"motion_{idx:03d}")
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", rid).strip("_") or f"motion_{idx:03d}"
+        dst_name = f"{safe_id}_{src_p.name}" if not src_p.name.startswith(safe_id) else src_p.name
+        dst_p = assets_dir / dst_name
+        if src_p.resolve() != dst_p.resolve():
+            shutil.copy2(src_p, dst_p)
+        rel_media = dst_p.relative_to(pipeline_dir).as_posix()
+
+        ev_rel: Optional[str] = None
+        ev_cand = Path(str(rec.get("events_json") or "")) if rec.get("events_json") else src_p.with_suffix(".events.json")
+        if ev_cand.is_file():
+            dst_ev = dst_p.with_suffix(".events.json")
+            if ev_cand.resolve() != dst_ev.resolve():
+                shutil.copy2(ev_cand, dst_ev)
+            ev_rel = dst_ev.relative_to(pipeline_dir).as_posix()
+
+        entry: Dict[str, Any] = {
+            "id": rid,
+            "asset_kind": str(rec.get("asset_kind") or "motion_overlay"),
+            "renderer": str(rec.get("renderer") or "v11_html"),
+            "path": rel_media,
+            "abs_path": str(dst_p.resolve()),
+            "start_sec": round(float(rec.get("start_sec") or 0.0), 4),
+            "end_sec": round(float(rec.get("end_sec") or 0.0), 4),
+            "duration_sec": round(max(0.04, float(rec.get("duration_sec") or (float(rec.get("end_sec") or 0.0) - float(rec.get("start_sec") or 0.0)))), 4),
+            "alpha": bool(rec.get("alpha", dst_p.suffix.lower() == ".mov")),
+            "fps": int(rec.get("fps") or DEFAULT_FPS),
+            "z_layer": str(rec.get("z_layer") or "foreground"),
+            "x": int(rec.get("x") or 0),
+            "y": int(rec.get("y") or 0),
+            "width": int(rec.get("width") or CANVAS_WIDTH),
+            "height": int(rec.get("height") or CANVAS_HEIGHT),
+        }
+        if ev_rel:
+            entry["events_json"] = ev_rel
+        for opt_k in ("material", "card_type", "clip_id", "element_id", "label", "variant", "stamp_text"):
+            if rec.get(opt_k):
+                entry[opt_k] = rec[opt_k]
+        persisted.append(entry)
+        if entry.get("clip_id"):
+            by_clip_id[str(entry["clip_id"])] = entry
+
+    if not persisted:
+        return []
+
+    manifest_p = assets_dir / "manifest.json"
+    existing_assets: List[Dict[str, Any]] = []
+    if manifest_p.is_file():
+        try:
+            old_m = read_json(manifest_p)
+            if isinstance(old_m, dict) and isinstance(old_m.get("assets"), list):
+                existing_assets = list(old_m["assets"])
+        except Exception:
+            existing_assets = []
+
+    merged_by_id: Dict[str, Dict[str, Any]] = {}
+    for old_item in existing_assets:
+        if isinstance(old_item, dict) and old_item.get("id"):
+            p_check = pipeline_dir / str(old_item.get("path") or "")
+            if p_check.is_file():
+                merged_by_id[str(old_item["id"])] = old_item
+    for item in persisted:
+        merged_by_id[str(item["id"])] = item
+    final_assets = sorted(merged_by_id.values(), key=lambda x: (float(x.get("start_sec") or 0.0), str(x.get("id") or "")))
+    write_json(manifest_p, {"version": 1, "assets": final_assets})
+
+    pkg_p = pipeline_dir / "06_packaging.json"
+    if pkg_p.is_file():
+        try:
+            cur_pkg = dict(pkg_data) if isinstance(pkg_data, dict) else read_json(pkg_p)
+            if cur_pkg.get("rendered_motion_assets") != final_assets:
+                cur_pkg["rendered_motion_assets"] = final_assets
+                write_json(pkg_p, cur_pkg)
+                if isinstance(pkg_data, dict):
+                    pkg_data["rendered_motion_assets"] = final_assets
+        except Exception:
+            pass
+
+    if by_clip_id:
+        edl_p = pipeline_dir / "04_edl.json"
+        if edl_p.is_file():
+            try:
+                cur_edl = read_json(edl_p)
+                edl_changed = False
+                for c_item in cur_edl.get("clips") or []:
+                    cid = str(c_item.get("clip_id") or "")
+                    if cid in by_clip_id and c_item.get("motion_overlay_asset") != by_clip_id[cid]:
+                        c_item["motion_overlay_asset"] = by_clip_id[cid]
+                        edl_changed = True
+                if edl_changed:
+                    write_json(edl_p, cur_edl)
+            except Exception:
+                pass
+
+    return final_assets
 
 
 def _compute_base_cache_key(
@@ -2925,7 +3233,6 @@ def build_base_video_track(
     seg_files: List[Path] = []
     geom_cache: Dict[str, Tuple[int, int]] = {}
     reused = 0
-    render_jobs: List[Tuple[Dict[str, Any], Optional[str], int, List[str], Path, Path, Path, str]] = []
 
     # 预注入风格安全顶线 top_safe_y 与 _style_id，确保批渲染与单分镜参数完全同步
     base_top_safe_y = _resolve_panel_top_safe_y(pipeline_dir, style_id)
@@ -2940,8 +3247,10 @@ def build_base_video_track(
             pl_eff["top_safe_y"] = base_top_safe_y
         prepared_pip_layouts[idx_pl] = pl_eff
 
-    # V11.0 单浏览器 30fps HTML 真动效面板批渲染（将整条视频全部动态面板合并为 1 次 --batch-json 调用）
+    # V11.0 / Opuscar 单浏览器 30fps HTML 真动效面板与无框物理材质透明卡片批渲染
+    creative_mode = _resolve_creative_mode_for_render(pipeline_dir, edl)
     v11_panel_motion_map: Dict[str, Path] = {}
+    v11_panel_spec_map: Dict[str, Dict[str, Any]] = {}
     if not preview:
         try:
             from motion_html_renderer import batch_render_motion_jobs, build_panel_job_spec
@@ -2960,17 +3269,49 @@ def build_base_video_track(
                 dur_m = float(pl_m.get("v11_panel_group_dur") or 0.0) if gid_m else frames_to_sec(clip_nom_frames[idx_m] + extra_m, fps)
                 if dur_m <= 0.2:
                     dur_m = frames_to_sec(clip_nom_frames[idx_m] + extra_m, fps)
-                spec_m = build_panel_job_spec(pl_m, dur_m + 0.35, style_id=style_id)
+                spec_m = build_panel_job_spec(pl_m, dur_m + 0.35, style_id=style_id, creative_mode=creative_mode)
                 if spec_m is not None:
                     panel_jobs[jkey_m] = spec_m
             if panel_jobs:
                 raw_motion_map = batch_render_motion_jobs(panel_jobs, shared_dir, fps=fps)
+                panel_persist_records: List[Dict[str, Any]] = []
                 for idx_m, jkey_m in clip_to_job_key.items():
                     if jkey_m in raw_motion_map:
-                        v11_panel_motion_map[f"clip_{idx_m:03d}"] = raw_motion_map[jkey_m]
+                        rendered_p = raw_motion_map[jkey_m]
+                        spec_used = panel_jobs.get(jkey_m) or {}
+                        v11_panel_motion_map[f"clip_{idx_m:03d}"] = rendered_p
+                        v11_panel_spec_map[f"clip_{idx_m:03d}"] = spec_used
+                        if not is_isolated_window:
+                            c_ref = clips[idx_m]
+                            cid_m = str(c_ref.get("clip_id") or f"clip_{idx_m + 1:03d}")
+                            tl_in_m = float(c_ref.get("timeline_in_sec") or frames_to_sec(int(c_ref.get("timeline_in_frame") or 0), fps))
+                            tl_out_m = float(c_ref.get("timeline_out_sec") or (tl_in_m + frames_to_sec(clip_nom_frames[idx_m], fps)))
+                            is_opus_card = str(spec_used.get("renderer") or "") == "opuscar"
+                            panel_persist_records.append({
+                                "id": f"panel_{cid_m}",
+                                "clip_id": cid_m,
+                                "asset_kind": "opuscar_card" if is_opus_card else "v11_panel",
+                                "renderer": str(spec_used.get("renderer") or "v11_html"),
+                                "src_path": str(rendered_p),
+                                "events_json": str(rendered_p.with_suffix(".events.json")) if rendered_p.with_suffix(".events.json").is_file() else None,
+                                "start_sec": tl_in_m,
+                                "end_sec": tl_out_m,
+                                "duration_sec": max(0.04, tl_out_m - tl_in_m),
+                                "alpha": bool(spec_used.get("alpha") or rendered_p.suffix.lower() == ".mov"),
+                                "material": spec_used.get("material"),
+                                "card_type": spec_used.get("card_type"),
+                                "stamp_text": spec_used.get("stamp_text"),
+                                "label": str(spec_used.get("title") or cid_m),
+                                "variant": spec_used.get("variant"),
+                                "z_layer": "foreground",
+                                "fps": fps,
+                            })
+                if panel_persist_records and not is_isolated_window:
+                    _persist_rendered_motion_assets(pipeline_dir, panel_persist_records, edl=edl)
         except Exception as _v11_p_exc:
             print(f"[render] [WARN] V11 HTML 动效面板批渲染降级为 PIL: {_v11_p_exc}")
 
+    render_jobs: List[Tuple[Dict[str, Any], Optional[str], int, List[str], Path, Path, Path, str, Dict[str, Any]]] = []
     for idx, clip in enumerate(clips):
         seg_out = expected_segments[idx]
         media_path = str(clip.get("media_path") or "")
@@ -2992,8 +3333,14 @@ def build_base_video_track(
         if idx in prepared_pip_layouts:
             clip_eff["pip_layout"] = dict(prepared_pip_layouts[idx])
         _m_path = v11_panel_motion_map.get(f"clip_{idx:03d}")
+        _m_spec = v11_panel_spec_map.get(f"clip_{idx:03d}") or {}
+        _is_opus_ov = bool(str(_m_spec.get("renderer") or "") == "opuscar" and _m_path and _m_path.suffix.lower() == ".mov")
         if _m_path and isinstance(clip_eff.get("pip_layout"), dict):
-            clip_eff["pip_layout"] = {**clip_eff["pip_layout"], "_v11_html_motion_path": str(_m_path)}
+            clip_eff["pip_layout"] = {
+                **clip_eff["pip_layout"],
+                "_v11_html_motion_path": str(_m_path),
+                **({"_v11_html_motion_is_overlay": True} if _is_opus_ov else {}),
+            }
         if extra_xf > 0:
             clip_eff["timeline_in_frame"] = 0
             clip_eff["timeline_out_frame"] = seg_frames
@@ -3028,22 +3375,36 @@ def build_base_video_track(
             if stab_res.get("stabilized") and eff_media_path and Path(eff_media_path).is_file()
             else ""
         )
-        seg_key = compute_segment_cache_key({
-            "ver": 8,
-            "v12_fp": _v12_code_fingerprint(),
+        seg_key = compute_graded_segment_cache_key(
+            cmd=cmd,
+            style_id=style_id,
+            pip_layout=clip_eff.get("pip_layout"),
+            pip_mode=pip_mode_k,
+            html_motion=_m_path.name if _m_path else "",
+            seg_frames=seg_frames,
+            source_hash=source_hashes[media_path],
+            stab_hash=stab_hash,
+            sec_hash=sec_hash,
+            lut_hash=source_hashes.get(lut_path),
+            fps=fps,
+            preview=preview,
+        )
+        _eff_pl = clip_eff.get("pip_layout") if isinstance(clip_eff.get("pip_layout"), dict) else {}
+        seg_meta: Dict[str, Any] = {
             "style_id": style_id,
-            "cmd": cmd[:-1],
-            "pip_layout": clip_eff.get("pip_layout"),
-            "pip_mode": pip_mode_k,
+            "seg_frames": int(seg_frames),
+            "extra_xf": int(extra_xf),
             "html_motion": _m_path.name if _m_path else "",
-            "seg_frames": seg_frames,
-            "source_hash": source_hashes[media_path],
-            "stab_hash": stab_hash,
-            "sec_hash": sec_hash,
-            "lut_hash": source_hashes.get(lut_path),
-            "fps": fps,
-            "preview": preview,
-        })
+            "html_motion_path": str(_m_path) if _m_path else "",
+            "html_motion_is_overlay": _is_opus_ov,
+            "stab_media_path": eff_media_path if stab_res.get("stabilized") else "",
+            "pip_style_id": str(_eff_pl.get("_style_id") or "") if _eff_pl else "",
+            "top_safe_y": _eff_pl.get("top_safe_y") if _eff_pl else None,
+        }
+        for _fk in ("face_anchor", "secondary_face_anchor", "face_framing", "_face_checked"):
+            if _fk in _eff_pl:
+                seg_meta[_fk] = _eff_pl[_fk]
+
         if is_isolated_window:
             local_seg = seg_out
             local_flag = local_seg.with_suffix(".sha256")
@@ -3055,23 +3416,25 @@ def build_base_video_track(
                 reused += 1
             elif (not is_trunc) and (not shared_seg.is_file()):
                 seg_out = shared_seg
-                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, shared_seg, shared_flag, seg_key))
+                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, shared_seg, shared_flag, seg_key, seg_meta))
             else:
                 local_staged = local_seg.with_suffix(".part.mp4")
                 local_cmd = [*cmd[:-1], str(local_staged)]
                 seg_out = local_seg
-                render_jobs.append((clip_eff, cf, seg_frames, local_cmd, local_staged, local_seg, local_flag, seg_key))
+                render_jobs.append((clip_eff, cf, seg_frames, local_cmd, local_staged, local_seg, local_flag, seg_key, seg_meta))
         else:
             seg_flag = seg_out.with_suffix(".sha256")
             if seg_out.is_file() and seg_flag.is_file() and seg_flag.read_text(encoding="utf-8") == seg_key:
+                if not seg_out.with_suffix(".meta.json").is_file():
+                    write_json(seg_out.with_suffix(".meta.json"), seg_meta)
                 reused += 1
             else:
-                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, seg_out, seg_flag, seg_key))
+                render_jobs.append((clip_eff, cf, seg_frames, cmd, staged_seg, seg_out, seg_flag, seg_key, seg_meta))
         seg_files.append(seg_out)
 
     if render_jobs:
-        def _exec_seg(job: Tuple[Dict[str, Any], Optional[str], int, List[str], Path, Path, Path, str]) -> None:
-            j_clip, j_cf, j_frames, j_cmd, j_staged, j_out, j_flag, j_key = job
+        def _exec_seg(job: Tuple[Dict[str, Any], Optional[str], int, List[str], Path, Path, Path, str, Dict[str, Any]]) -> None:
+            j_clip, j_cf, j_frames, j_cmd, j_staged, j_out, j_flag, j_key, j_meta = job
             try:
                 pip_cfg_m = j_clip.get("pip_layout") or {}
                 pip_m = str(pip_cfg_m.get("mode") or "")
@@ -3110,6 +3473,7 @@ def build_base_video_track(
             finally:
                 j_staged.unlink(missing_ok=True)
             j_flag.write_text(j_key, encoding="utf-8")
+            write_json(j_out.with_suffix(".meta.json"), j_meta)
 
         if len(render_jobs) == 1:
             _exec_seg(render_jobs[0])
@@ -3588,11 +3952,18 @@ def render_mp4(
             + [yb for ts, te, yb in top_bar_windows if min(e_sec, te) - max(s_sec, ts) > 0.05]
         )
 
-    # V11.0 批量预渲染所有常规镜头上的 30fps 透明 HTML 动态前景花字（单浏览器 --batch-json，彻底告别静态死花字）
+    # V11.0 / Opuscar 批量预渲染所有常规镜头上的 30fps 透明 HTML 动态前景花字与无框物理材质卡片
     v11_callout_mov_map: Dict[int, Path] = {}
+    v11_callout_spec_map: Dict[int, Dict[str, Any]] = {}
+    creative_mode_pkg = _resolve_creative_mode_for_render(pipeline_dir, edl)
     if not preview:
         try:
-            from motion_html_renderer import batch_render_motion_jobs, build_callout_job_spec
+            from motion_html_renderer import (
+                batch_render_motion_jobs,
+                build_callout_job_spec,
+                build_opuscar_card_job_spec,
+                resolve_opuscar_card_material,
+            )
             co_jobs: Dict[str, Dict[str, Any]] = {}
             for idx_co, elem_co in enumerate(pkg_data.get("visual_elements") or []):
                 st_co = max(0.0, frames_to_sec(int(elem_co.get("start_frame", 0)), fps))
@@ -3603,21 +3974,31 @@ def render_mp4(
                 if kd_co not in ("persistent_top_bar", "opening_profile_card") and truth_panel_spans:
                     if any(min(et_co, pe) - max(st_co, ps) >= 0.25 for ps, pe in truth_panel_spans):
                         continue
-                spec_co = build_callout_job_spec(
-                    elem_co, style_id=style_id, dur_sec=et_co - st_co,
-                    top_safe_y=_active_top_safe_y(st_co, et_co),
-                )
+                elem_with_top = {**elem_co, "top_safe_y": elem_co.get("top_safe_y") or _active_top_safe_y(st_co, et_co)}
+                spec_co = None
+                if resolve_opuscar_card_material(elem_with_top, style_id=style_id, creative_mode=creative_mode_pkg):
+                    spec_co = build_opuscar_card_job_spec(
+                        elem_with_top, dur_sec=et_co - st_co, style_id=style_id, creative_mode=creative_mode_pkg,
+                    )
+                if spec_co is None:
+                    spec_co = build_callout_job_spec(
+                        elem_co, style_id=style_id, dur_sec=et_co - st_co,
+                        top_safe_y=_active_top_safe_y(st_co, et_co),
+                    )
                 if spec_co is not None:
                     co_jobs[f"co_{idx_co:03d}"] = spec_co
             if co_jobs:
                 rendered_cos = batch_render_motion_jobs(co_jobs, shared_work_dir, fps=fps)
                 for ck, cp in rendered_cos.items():
-                    v11_callout_mov_map[int(ck.split("_")[1])] = cp
+                    c_i = int(ck.split("_")[1])
+                    v11_callout_mov_map[c_i] = cp
+                    v11_callout_spec_map[c_i] = co_jobs.get(ck) or {}
         except Exception as _v11_co_exc:
             print(f"[render] [WARN] V11 HTML 前景花字批渲染降级: {_v11_co_exc}")
 
     # 先预渲染包装图层，以便把与全屏分层抠像（layered_cutout_over_broll）重叠的大字/巨字压进「人物背后 4 层纵深」
     prepared_pkg_ovs: List[Tuple[int, Dict[str, Any], Path, int, int, float, float, Optional[Tuple[int, int, int, int]], bool, bool]] = []
+    pkg_motion_persist_records: List[Dict[str, Any]] = []
     for idx, elem in enumerate(pkg_data.get("visual_elements") or []):
         s_t = max(0.0, frames_to_sec(int(elem.get("start_frame", 0)), fps))
         e_t = min(exact_dur, frames_to_sec(int(elem.get("end_frame", 0)), fps))
@@ -3667,7 +4048,35 @@ def render_mp4(
                 )
             ):
                 continue
-            prepared_pkg_ovs.append((idx, elem, v11_callout_mov_map[idx], 0, 0, s_t, e_t, None, False, True))
+            mov_co_p = v11_callout_mov_map[idx]
+            spec_co_used = v11_callout_spec_map.get(idx) or {}
+            is_opus_co = str(spec_co_used.get("renderer") or "") == "opuscar"
+            if (not preview) and (not is_windowed):
+                eid_co = str(elem.get("id") or f"pkg_{idx + 1:03d}")
+                pkg_motion_persist_records.append({
+                    "id": f"overlay_{eid_co}",
+                    "element_id": eid_co,
+                    "asset_kind": "opuscar_card" if is_opus_co else "kinetic_callout",
+                    "renderer": str(spec_co_used.get("renderer") or "v11_html"),
+                    "src_path": str(mov_co_p),
+                    "events_json": str(mov_co_p.with_suffix(".events.json")) if mov_co_p.with_suffix(".events.json").is_file() else None,
+                    "start_sec": s_t,
+                    "end_sec": e_t,
+                    "duration_sec": max(0.04, e_t - s_t),
+                    "alpha": True,
+                    "material": spec_co_used.get("material"),
+                    "card_type": spec_co_used.get("card_type"),
+                    "stamp_text": spec_co_used.get("stamp_text"),
+                    "label": elem_txt_d or eid_co,
+                    "variant": spec_co_used.get("variant"),
+                    "z_layer": str(elem.get("z_layer") or "foreground"),
+                    "x": 0,
+                    "y": 0,
+                    "width": CANVAS_WIDTH,
+                    "height": CANVAS_HEIGHT,
+                    "fps": fps,
+                })
+            prepared_pkg_ovs.append((idx, elem, mov_co_p, 0, 0, s_t, e_t, None, False, True))
             continue
         if (not is_poster_burst) and (
             _is_dedupe_callout
@@ -3814,7 +4223,30 @@ def render_mp4(
                 seg_fade = bool(fade_in and abs(seg_s - s_t) <= 1e-4)
                 prepared_pkg_ovs.append((idx, elem, ov_path, px, py, seg_s, seg_e, blur_rect, seg_fade, is_video_ov))
         else:
+            if is_video_ov and (not preview) and (not is_windowed) and Path(ov_path).is_file():
+                eid_an = str(elem.get("id") or f"pkg_{idx + 1:03d}")
+                pkg_motion_persist_records.append({
+                    "id": f"overlay_{eid_an}",
+                    "element_id": eid_an,
+                    "asset_kind": "animated_overlay",
+                    "renderer": "template_overlay",
+                    "src_path": str(ov_path),
+                    "start_sec": s_t,
+                    "end_sec": e_t,
+                    "duration_sec": max(0.04, e_t - s_t),
+                    "alpha": True,
+                    "label": elem_txt_d or eid_an,
+                    "z_layer": str(elem.get("z_layer") or "foreground"),
+                    "x": int(px),
+                    "y": int(py),
+                    "width": int(pw),
+                    "height": int(ph),
+                    "fps": fps,
+                })
             prepared_pkg_ovs.append((idx, elem, ov_path, px, py, s_t, e_t, blur_rect, fade_in, is_video_ov))
+
+    if pkg_motion_persist_records and (not preview) and (not is_windowed):
+        _persist_rendered_motion_assets(pipeline_dir, pkg_motion_persist_records, edl=edl, pkg_data=pkg_data)
 
     # 动态花字舞台图层（style_02 等启用 kinetic_stage 时，一并接入舞台动画、压暗留底与人后弹幕夹层）
     ks_block = pkg_data.get("kinetic_stage") or {}

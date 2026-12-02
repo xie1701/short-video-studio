@@ -49,7 +49,13 @@ if __name__ == "__main__":
     maybe_reexec_in_venv()
 
 from export_jianying import _export_graded_segment
-from render_mp4 import build_graded_segment_cmd, compute_subtitle_place_xy, _resolve_packaging_palette
+from render_mp4 import (
+    _resolve_packaging_palette,
+    build_graded_segment_cmd,
+    compute_graded_segment_cache_key,
+    compute_subtitle_place_xy,
+    verify_graded_segment_cache,
+)
 
 
 def _clamp_window(start_sec: float, end_sec: float, max_sec: float) -> Tuple[float, float]:
@@ -190,11 +196,13 @@ def _build_video_clips(
     prepared_segments: bool,
     *,
     fg_track_index: int = 2,
-) -> tuple[list[str], list[str], list[dict], list[tuple[float, float]]]:
+    style_id: str = "",
+) -> tuple[list[str], list[str], list[dict], list[tuple[float, float]], dict[str, int]]:
     bg_clips: list[str] = []
     fg_clips: list[str] = []
     items: list[dict] = []
     layered_spans: list[tuple[float, float]] = []
+    cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "total_baked": 0}
     color_path = pipeline / "07_color_plan.json"
     color = read_json(color_path) if color_path.is_file() else {}
     by_clip = {plan["clip_id"]: plan.get("vf_filter") for plan in color.get("clip_plans", [])
@@ -395,6 +403,7 @@ def _build_video_clips(
             active = _asset_url(destination, draft)
             media_start = float(archived.get("data-media-start", "0"))
         elif needs_bake:
+            cache_stats["total_baked"] += 1
             destination = draft / "media" / "segments" / f"edit_{index:03d}.mp4"
             destination.parent.mkdir(parents=True, exist_ok=True)
             prepared = pipeline / "_render_final" / f"seg_{index - 1:03d}_f.mp4"
@@ -402,18 +411,24 @@ def _build_video_clips(
             seg_flag = prepared.with_suffix(".sha256")
             cache_valid = False
             if prepared_segments and ffmpeg and prepared.is_file() and seg_flag.is_file():
-                expected_cmd = build_graded_segment_cmd(ffmpeg, shot, vf, eyes, prepared, fps)
-                expected_key = compute_segment_cache_key({
-                    "cmd": expected_cmd[:-1],
-                    "source_hash": sha256_file(source),
-                    "lut_hash": sha256_file(Path(lut_p)) if lut_p and Path(lut_p).is_file() else None,
-                    "fps": fps,
-                    "preview": False,
-                })
-                cache_valid = seg_flag.read_text(encoding="utf-8").strip() == expected_key
+                eff_style = str(style_id or edl.get("style_id") or load_style_applied(pipeline) or "style_01")
+                cache_valid, _ = verify_graded_segment_cache(
+                    prepared_mp4=prepared,
+                    ffmpeg_bin=ffmpeg,
+                    shot=shot,
+                    color_vf=vf,
+                    eye_by_mp4=eyes,
+                    fps=fps,
+                    style_id=eff_style,
+                    lut_path=lut_p,
+                    pipeline_dir=pipeline,
+                    preview=False,
+                )
             if cache_valid:
+                cache_stats["hits"] += 1
                 link_or_copy(prepared, destination)
             elif ffmpeg:
+                cache_stats["misses"] += 1
                 _export_graded_segment(ffmpeg, shot, vf, eyes, destination, fps)
             else:
                 raise RuntimeError("保留分镜调色和推近效果需要 FFmpeg")
@@ -432,7 +447,7 @@ def _build_video_clips(
                       "pip_mode": pip_mode_str})
     if not bg_clips:
         raise ValueError("HyperFrames 工程没有视频分镜")
-    return bg_clips, fg_clips, items, layered_spans
+    return bg_clips, fg_clips, items, layered_spans, cache_stats
 
 
 def _position(bbox: dict, zone: dict, fallback: tuple[int, int], width: int, height: int) -> str:
@@ -466,6 +481,116 @@ def _resolve_graphic_z_index(
     return 20, "mid_graphics"
 
 
+def _resolve_motion_asset_path(pipeline: Optional[Path], raw_path: Any, abs_fallback: Any = None) -> Optional[Path]:
+    for cand in (raw_path, abs_fallback):
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+        if pipeline is not None:
+            rel = Path(pipeline) / s
+            if rel.is_file() and rel.stat().st_size > 0:
+                return rel
+    return None
+
+
+def _collect_hyperframes_motion_overlays(
+    pipeline: Optional[Path],
+    edl: Optional[dict],
+    package: dict,
+    fps: int,
+    total: float,
+) -> list[dict]:
+    """汇总持久化 30fps 透明 `.mov` 动态花字与无框物理材质卡片（去重、验证文件存在）。"""
+    raw_entries: list[dict] = []
+    for item in (package.get("rendered_motion_assets") or []):
+        if isinstance(item, dict):
+            raw_entries.append(dict(item))
+    if pipeline is not None:
+        m_path = Path(pipeline) / "motion_assets" / "manifest.json"
+        if m_path.is_file():
+            try:
+                m_doc = read_json(m_path)
+                for item in (m_doc.get("assets") or []) if isinstance(m_doc, dict) else []:
+                    if isinstance(item, dict):
+                        raw_entries.append(dict(item))
+            except Exception:
+                pass
+    for idx_c, shot in enumerate((edl or {}).get("clips") or [], start=1):
+        if not isinstance(shot, dict):
+            continue
+        ov = shot.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("clip_id", str(shot.get("clip_id") or f"clip_{idx_c:03d}"))
+            item.setdefault("start_sec", float(shot.get("timeline_in_sec") or 0.0))
+            item.setdefault("end_sec", float(shot.get("timeline_out_sec") or (float(shot.get("timeline_in_sec") or 0.0) + float(shot.get("duration_sec") or 0.0))))
+            raw_entries.append(item)
+    for idx_e, elem in enumerate(package.get("visual_elements") or [], start=1):
+        if not isinstance(elem, dict):
+            continue
+        ov = elem.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("element_id", str(elem.get("id") or f"pkg_{idx_e:03d}"))
+            item.setdefault("start_sec", frames_to_sec(int(elem.get("start_frame") or 0), fps))
+            item.setdefault("end_sec", frames_to_sec(int(elem.get("end_frame") or 0), fps))
+            raw_entries.append(item)
+        elif elem.get("rendered_mov"):
+            raw_entries.append({
+                "id": f"overlay_{elem.get('id') or f'pkg_{idx_e:03d}'}",
+                "element_id": str(elem.get("id") or f"pkg_{idx_e:03d}"),
+                "path": str(elem["rendered_mov"]),
+                "asset_kind": "opuscar_card" if elem.get("opuscar_material") else "kinetic_callout",
+                "material": elem.get("opuscar_material"),
+                "start_sec": frames_to_sec(int(elem.get("start_frame") or 0), fps),
+                "end_sec": frames_to_sec(int(elem.get("end_frame") or 0), fps),
+                "alpha": True,
+                "z_layer": str(elem.get("z_layer") or "foreground"),
+                "label": str(elem.get("text_or_asset") or elem.get("text") or ""),
+            })
+
+    collected: list[dict] = []
+    seen_keys: set[tuple] = set()
+    for idx, entry in enumerate(raw_entries, start=1):
+        src_p = _resolve_motion_asset_path(pipeline, entry.get("path"), entry.get("abs_path"))
+        if src_p is None or src_p.suffix.lower() not in {".mov", ".mp4", ".webm"}:
+            continue
+        is_alpha = bool(entry.get("alpha", src_p.suffix.lower() == ".mov"))
+        asset_kind = str(entry.get("asset_kind") or "motion_overlay")
+        # 全屏不透明 V11 面板（非透明 .mp4）已在主分镜轨烘焙，不重复覆盖画面；透明 .mov 卡片与动态花字全部独立挂入叠加轨
+        if (not is_alpha) and asset_kind == "v11_panel":
+            continue
+        st_s = float(entry.get("start_sec") or 0.0)
+        en_s = float(entry.get("end_sec") if entry.get("end_sec") is not None else (st_s + float(entry.get("duration_sec") or 0.0)))
+        start, end = _clamp_window(st_s, en_s, total)
+        if end <= start + 0.02:
+            continue
+        dedup_k = (
+            str(entry.get("element_id") or ""),
+            str(entry.get("clip_id") or ""),
+            str(src_p.resolve()),
+            round(start, 2),
+        )
+        if dedup_k in seen_keys:
+            continue
+        seen_keys.add(dedup_k)
+        collected.append({
+            **entry,
+            "id": str(entry.get("id") or f"motion_{idx:03d}"),
+            "src_path": src_p,
+            "start_sec": start,
+            "end_sec": end,
+            "duration_sec": round(end - start, 4),
+            "alpha": is_alpha,
+            "asset_kind": asset_kind,
+        })
+    collected.sort(key=lambda x: (x["start_sec"], x["id"]))
+    return collected
+
+
 def _build_graphics(
     draft: Path,
     package: dict,
@@ -474,15 +599,87 @@ def _build_graphics(
     style_id: str,
     *,
     layered_spans: Optional[list[tuple[float, float]]] = None,
-) -> tuple[list[str], int]:
+    pipeline: Optional[Path] = None,
+    edl: Optional[dict] = None,
+) -> tuple[list[str], int, int, list[dict]]:
     elems = list(package.get("visual_elements") or [])
     l_spans = list(layered_spans or [])
     pal = _resolve_packaging_palette(style_id)
     def color(name: str) -> str:
         return "#" + "".join(f"{part:02x}" for part in pal[name])
-    built = []
+    built: list[str] = []
     native_text = 0
+    graphic_videos = 0
+    motion_overlay_items: list[dict] = []
+    replaced_element_ids: set[str] = set()
+
+    # 1) 正式消费 30fps 透明 `.mov` 无框物理材质卡片与动态花字（打包至 media/overlays/ 并生成叠加 <video> 轨）
+    motion_overlays = _collect_hyperframes_motion_overlays(pipeline, edl, package, fps, total)
+    staged_ov_files: dict[str, str] = {}
+    for m_idx, mov in enumerate(motion_overlays, start=1):
+        src_p = Path(mov["src_path"])
+        src_k = str(src_p.resolve())
+        if src_k in staged_ov_files:
+            rel_url = staged_ov_files[src_k]
+        else:
+            dst_name = f"motion_{m_idx:03d}_{_safe_id(src_p.stem, 'ov')}{src_p.suffix.lower()}"
+            dst_p = draft / "media" / "overlays" / dst_name
+            link_or_copy(src_p, dst_p)
+            rel_url = _asset_url(dst_p, draft)
+            staged_ov_files[src_k] = rel_url
+        start = float(mov["start_sec"])
+        end = float(mov["end_sec"])
+        dur = round(end - start, 4)
+        z_idx, z_role = _resolve_graphic_z_index(mov, l_spans, start, end)
+        mx = int(mov.get("x") or 0)
+        my = int(mov.get("y") or 0)
+        mw = int(mov.get("width") or CANVAS_WIDTH)
+        mh = int(mov.get("height") or CANVAS_HEIGHT)
+        pos_css = f"left:{mx}px;top:{my}px;width:{mw}px;height:{mh}px;z-index:{z_idx};pointer-events:none;"
+        mid = f"graphics-motion-{m_idx:03d}-{_safe_id(mov.get('id') or 'card')}"
+        label = str(mov.get("label") or f"动效卡片 {m_idx:02d}")
+        v_attr_kwargs: Dict[str, Any] = dict(
+            id=mid,
+            class_="clip graphic-video" + (" graphic-behind-person" if z_role == "behind_person" else ""),
+            src=rel_url,
+            style=pos_css,
+            data_start=f"{start:.4f}",
+            data_duration=f"{dur:.4f}",
+            data_media_start="0.0000",
+            data_track_index=1,
+            data_track_kind="graphics",
+            data_label=label,
+            data_asset_kind=str(mov.get("asset_kind") or "motion_overlay"),
+            data_alpha_channel="true" if mov.get("alpha") else "false",
+            data_z_layer=z_role,
+            data_z_index=str(z_idx),
+        )
+        if mov.get("material"):
+            v_attr_kwargs["data_material"] = str(mov["material"])
+        if mov.get("card_type"):
+            v_attr_kwargs["data_card_type"] = str(mov["card_type"])
+        built.append(f'    <video {_attrs(**v_attr_kwargs)} muted playsinline preload="metadata"></video>')
+        graphic_videos += 1
+        if mov.get("element_id"):
+            replaced_element_ids.add(str(mov["element_id"]))
+        motion_overlay_items.append({
+            "id": mid,
+            "src": rel_url,
+            "asset_kind": str(mov.get("asset_kind") or "motion_overlay"),
+            "material": mov.get("material"),
+            "card_type": mov.get("card_type"),
+            "clip_id": mov.get("clip_id"),
+            "element_id": mov.get("element_id"),
+            "start_sec": start,
+            "duration_sec": dur,
+            "alpha": bool(mov.get("alpha")),
+            "z_index": z_idx,
+        })
+
     for index, elem in enumerate(elems, 1):
+        eid_cur = str(elem.get("id") or "")
+        if eid_cur and eid_cur in replaced_element_ids:
+            continue
         start, end = _clamp_window(frames_to_sec(int(elem["start_frame"]), fps),
                                    frames_to_sec(int(elem["end_frame"]), fps), total)
         if end <= start:
@@ -578,7 +775,7 @@ def _build_graphics(
         built.append(f'    <div {attrs}{extra_attrs} class="clip graphic-text{extra_cls}" style="{html.escape(pos + paint + fill, quote=True)}">'
                      f'{inner_html}{sub}{tags_html}</div>')
         native_text += 1
-    return built, native_text
+    return built, native_text, graphic_videos, motion_overlay_items
 
 
 def _escape_subtext(value: Any) -> str:
@@ -809,6 +1006,7 @@ def _build_root_index_html(proj_slug: str, total: float, fps: int, clips: list[s
     .picture {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:10; }}
     .layered-bg {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:10; }}
     .graphic-image {{ object-fit:contain; z-index:20; }}
+    .graphic-video {{ object-fit:contain; z-index:20; pointer-events:none; }}
     .graphic-text {{ display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center;
                      padding:4px 8px; font-weight:800; line-height:1.08; paint-order:stroke fill; z-index:20; }}
     .graphic-behind-person {{ z-index:20; }}
@@ -849,8 +1047,8 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
         or subtitles.get("template_id")
         or "style_01"
     )
-    video_bg, video_fg, shots, layered_spans = _build_video_clips(
-        pipeline, draft, edl, fps, duration, prepared_segments, fg_track_index=2,
+    video_bg, video_fg, shots, layered_spans, cache_stats = _build_video_clips(
+        pipeline, draft, edl, fps, duration, prepared_segments, fg_track_index=2, style_id=style,
     )
     has_layered = bool(video_fg)
     captions_track_idx = 3 if has_layered else 2
@@ -858,8 +1056,8 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
     caption_css, captions = _build_captions_track_html(
         subtitles, templates, captions_track_idx, font, duration, pkg=package, style_id=style,
     )
-    graphics, graphic_texts = _build_graphics(
-        draft, package, fps, duration, style, layered_spans=layered_spans,
+    graphics, graphic_texts, graphic_videos, motion_overlays = _build_graphics(
+        draft, package, fps, duration, style, layered_spans=layered_spans, pipeline=pipeline, edl=edl,
     )
     audios, audio_items = _build_audio_clips(
         pipeline, draft, load("03_audio_events.json"), package, load("08_mix_metrics.json"), duration,
@@ -868,7 +1066,7 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
 
     name = pipeline.parent.name if pipeline.name == "pipeline" else pipeline.name
     entry = draft / "index.html"
-    # 严格三层 DOM + z-index 顺序：底层视频(10) -> 中间信息/花字(20) -> 顶层人像抠像前景(30) -> 字幕(40) -> 音频
+    # 严格三层 DOM + z-index 顺序：底层视频(10) -> 中间信息/花字/透明材质卡片(20) -> 顶层人像抠像前景(30) -> 字幕(40) -> 音频
     entry.write_text(
         _build_root_index_html(name, duration, fps, video_bg + graphics + video_fg + captions + audios, caption_css),
         encoding="utf-8",
@@ -879,12 +1077,19 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
         "media": {"autoProxy": True},
     })
     attach_hyperframes_launchers(draft)
-    counts = {"video": len(shots), "graphics": len(graphics), "graphic_text": graphic_texts,
+    counts = {"video": len(shots) + graphic_videos, "graphics": len(graphics), "graphic_text": graphic_texts,
               "captions": len(captions), "audio": len(audio_items)}
+    hit_rate = (
+        round(cache_stats["hits"] / float(cache_stats["total_baked"]), 4)
+        if cache_stats["total_baked"] > 0
+        else 1.0
+    )
     receipt = {
         "format": "svs-hyperframes-studio-v2", "cli_version": HYPERFRAMES_VERSION,
         "entry_sha256": sha256_file(entry), "duration_sec": duration, "fps": fps, "counts": counts,
         "layered_cutout_count": len(video_fg),
+        "motion_overlays": motion_overlays,
+        "segment_cache": {**cache_stats, "hit_rate": hit_rate},
         "video": shots, "audio": audio_items,
     }
     (draft / "README_HyperFrames使用说明.txt").write_text(
@@ -902,7 +1107,7 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
 
 
 def export_hyperframes_draft(pipeline_dir: Path, simulate_failure: bool = False,
-                             prepared_segments: bool = False) -> Dict[str, Any]:
+                             prepared_segments: bool = True) -> Dict[str, Any]:
     draft_dir = pipeline_dir / "hyperframes_draft"
     try:
         if simulate_failure:
@@ -932,11 +1137,17 @@ def export_hyperframes_draft(pipeline_dir: Path, simulate_failure: bool = False,
                 raise
 
         counts = receipt["counts"]
+        seg_cache = receipt.get("segment_cache") or {}
+        motion_ovs = receipt.get("motion_overlays") or []
         status = {
             "status": "success", "degraded_to_mp4_only": False, "offline_zero_cdn": True,
             "format": receipt["format"], "draft_dir": str(draft_dir.resolve()),
             "index_html": str((draft_dir / "index.html").resolve()),
             "segments_count": counts["video"], "layered_cutout_count": int(receipt.get("layered_cutout_count") or 0),
+            "motion_overlays_count": len(motion_ovs),
+            "segment_cache_hits": int(seg_cache.get("hits") or 0),
+            "segment_cache_misses": int(seg_cache.get("misses") or 0),
+            "segment_cache_hit_rate": float(seg_cache.get("hit_rate") if seg_cache.get("hit_rate") is not None else 1.0),
             "captions_count": counts["captions"],
             "flower_texts_count": counts["graphic_text"], "audio_tracks_count": len({item["role"] for item in receipt["audio"]}),
             "audio_clips_count": counts["audio"], "previous_backup": str(backup_path) if backup_path else None,

@@ -1450,6 +1450,425 @@ def _pick_editorial_sfx_cues(
     return sfx_cues, sfx_res, disabled_reason, max_budget
 
 
+_OPUSCAR_CARD_MODES = frozenset({"opuscar_overlay_card", "frameless_material_card"})
+_OPUSCAR_EVENT_PRIORITY = {
+    "stamp": 5,
+    "seal": 5,
+    "impact": 4,
+    "reveal": 4,
+    "accent": 3,
+    "text": 2,
+    "transition": 1,
+}
+
+
+def _resolve_optional_pipeline_file(pipeline_dir: Path, raw_path: Any) -> Optional[Path]:
+    s = str(raw_path or "").strip()
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_file():
+        return p
+    rel = (Path(pipeline_dir) / s)
+    if rel.is_file():
+        return rel
+    return None
+
+
+def collect_opuscar_card_foley_events(
+    pipeline_dir: Path,
+    edl: Dict[str, Any],
+    visual_elements: Sequence[Dict[str, Any]],
+    fps: int,
+    total_dur: float,
+    rendered_motion_assets: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """收集所有无框物理材质卡片（含 `.events.json` 或显式 `opuscar_material` 声明）的精确 0ms 拟音事件。
+
+    未启用无框材质卡片时严格返回空列表，确保对既有 `editorial_audio_catalog` 与 `legacy` 路径零侵扰。
+    """
+    cards: List[Dict[str, Any]] = []
+    seen_keys: set = set()
+
+    def _add_card(
+        card_id: str,
+        material_raw: Any,
+        start_sec: float,
+        end_sec: float,
+        events_path: Optional[Path],
+        card_type: str = "",
+        has_stamp: bool = False,
+    ) -> None:
+        st = max(0.0, float(start_sec))
+        en = min(float(total_dur), float(end_sec)) if total_dur > 0 else float(end_sec)
+        if en <= st + 0.05:
+            return
+        mat_s = str(material_raw or "").strip()
+        if not mat_s and events_path is None:
+            return
+        dedup_k = (round(st, 2), mat_s.lower(), str(events_path) if events_path else card_id)
+        if dedup_k in seen_keys:
+            return
+        seen_keys.add(dedup_k)
+        cards.append({
+            "card_id": card_id,
+            "material": mat_s,
+            "start_sec": st,
+            "end_sec": en,
+            "events_path": events_path,
+            "card_type": card_type,
+            "has_stamp": has_stamp,
+        })
+
+    # 1) 已持久化的 rendered_motion_assets（优先消费精确 .events.json）
+    asset_list: List[Dict[str, Any]] = list(rendered_motion_assets or [])
+    if not asset_list:
+        manifest_p = Path(pipeline_dir) / "motion_assets" / "manifest.json"
+        if manifest_p.is_file():
+            try:
+                m_doc = read_json(manifest_p)
+                if isinstance(m_doc, dict) and isinstance(m_doc.get("assets"), list):
+                    asset_list = list(m_doc["assets"])
+            except Exception:
+                asset_list = []
+
+    covered_ids: set = set()
+    for idx_a, asset in enumerate(asset_list, start=1):
+        if not isinstance(asset, dict):
+            continue
+        is_opuscar = bool(
+            asset.get("asset_kind") == "opuscar_card"
+            or asset.get("renderer") == "opuscar"
+            or asset.get("opuscar_material")
+            or asset.get("material")
+            or asset.get("events_json")
+        )
+        if not is_opuscar:
+            continue
+        ev_p = _resolve_optional_pipeline_file(pipeline_dir, asset.get("events_json"))
+        cid = str(asset.get("id") or asset.get("clip_id") or asset.get("element_id") or f"card_asset_{idx_a:03d}")
+        if asset.get("clip_id"):
+            covered_ids.add(str(asset["clip_id"]))
+        if asset.get("element_id"):
+            covered_ids.add(str(asset["element_id"]))
+        st_s = float(asset.get("start_sec") or 0.0)
+        en_s = float(asset.get("end_sec") if asset.get("end_sec") is not None else (st_s + float(asset.get("duration_sec") or 0.0)))
+        _add_card(
+            cid,
+            asset.get("material") or asset.get("opuscar_material"),
+            st_s,
+            en_s,
+            ev_p,
+            card_type=str(asset.get("card_type") or ""),
+            has_stamp=bool(asset.get("stamp_text") or asset.get("card_type") == "quote_seal"),
+        )
+
+    # 2) EDL clips 中的无框材质卡片声明或回填的 motion_overlay_asset
+    for idx_c, clip in enumerate(edl.get("clips") or [], start=1):
+        cid = str(clip.get("clip_id") or f"clip_{idx_c:03d}")
+        if cid in covered_ids:
+            continue
+        st_s = float(clip.get("timeline_in_sec") or frames_to_sec(int(clip.get("timeline_in_frame") or 0), fps))
+        en_s = float(clip.get("timeline_out_sec") or (st_s + float(clip.get("duration_sec") or 0.0)))
+        ov = clip.get("motion_overlay_asset") if isinstance(clip.get("motion_overlay_asset"), dict) else {}
+        lay = clip.get("pip_layout") if isinstance(clip.get("pip_layout"), dict) else {}
+        mode_s = str(lay.get("mode") or "").strip().lower()
+        mat = (
+            ov.get("material")
+            or ov.get("opuscar_material")
+            or lay.get("opuscar_material")
+            or clip.get("opuscar_material")
+            or (lay.get("material") if (mode_s in _OPUSCAR_CARD_MODES or str(lay.get("card_renderer") or "").lower() == "opuscar") else None)
+        )
+        ev_p = _resolve_optional_pipeline_file(
+            pipeline_dir,
+            ov.get("events_json") or lay.get("events_json") or clip.get("motion_overlay_events_json"),
+        )
+        if mat or ev_p or mode_s in _OPUSCAR_CARD_MODES or str(lay.get("card_renderer") or "").lower() == "opuscar":
+            _add_card(
+                cid,
+                mat or lay.get("opus_style") or "ink_wash_paper",
+                st_s,
+                en_s,
+                ev_p,
+                card_type=str(lay.get("card_type") or ov.get("card_type") or ""),
+                has_stamp=bool(lay.get("stamp_text") or lay.get("card_type") == "quote_seal"),
+            )
+
+    # 3) visual_elements 中的无框材质卡片元素
+    for idx_v, elem in enumerate(visual_elements or [], start=1):
+        if not isinstance(elem, dict):
+            continue
+        eid = str(elem.get("id") or f"pkg_{idx_v:03d}")
+        if eid in covered_ids:
+            continue
+        kd = str(elem.get("kind") or elem.get("type") or "").strip().lower()
+        ov = elem.get("motion_overlay_asset") if isinstance(elem.get("motion_overlay_asset"), dict) else {}
+        mat = (
+            ov.get("material")
+            or elem.get("opuscar_material")
+            or (elem.get("material") if (kd in _OPUSCAR_CARD_MODES or str(elem.get("card_renderer") or "").lower() == "opuscar") else None)
+        )
+        ev_p = _resolve_optional_pipeline_file(pipeline_dir, ov.get("events_json") or elem.get("events_json"))
+        if mat or ev_p or kd in _OPUSCAR_CARD_MODES or str(elem.get("card_renderer") or "").lower() == "opuscar":
+            st_s = frames_to_sec(int(elem.get("start_frame") or 0), fps)
+            en_s = frames_to_sec(int(elem.get("end_frame") or 0), fps)
+            _add_card(
+                eid,
+                mat or elem.get("opus_style") or "ink_wash_paper",
+                st_s,
+                en_s,
+                ev_p,
+                card_type=str(elem.get("card_type") or ""),
+                has_stamp=bool(elem.get("stamp_text") or elem.get("card_type") == "quote_seal"),
+            )
+
+    if not cards:
+        return []
+
+    raw_events: List[Dict[str, Any]] = []
+    for card in cards:
+        ev_p = card["events_path"]
+        card_mat = str(card["material"] or "ink_wash_paper")
+        st = float(card["start_sec"])
+        en = float(card["end_sec"])
+        loaded_from_json = False
+        if ev_p is not None and ev_p.is_file():
+            try:
+                ev_doc = read_json(ev_p)
+                ev_items = ev_doc.get("events") if isinstance(ev_doc, dict) else (ev_doc if isinstance(ev_doc, list) else [])
+                meta_mat = (ev_doc.get("meta") or {}).get("compositorId") if isinstance(ev_doc, dict) else None
+                for item in ev_items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    ev_type = str(item.get("type") or "reveal").strip().lower()
+                    if ev_type == "silence":
+                        continue
+                    rel_t = max(0.0, float(item.get("t") or 0.0))
+                    abs_t = round(st + rel_t, 4)
+                    if abs_t > min(en, total_dur - 0.06):
+                        continue
+                    raw_events.append({
+                        "card_id": card["card_id"],
+                        "material": str(item.get("material") or meta_mat or card_mat),
+                        "cue_type": str(item.get("cue") or ev_type),
+                        "event_type": ev_type,
+                        "time_sec": abs_t,
+                        "intensity": float(item.get("intensity") if item.get("intensity") is not None else 0.9),
+                        "pan": float(item.get("pan") or 0.0),
+                        "events_json": str(ev_p),
+                    })
+                    loaded_from_json = True
+            except Exception:
+                loaded_from_json = False
+
+        if not loaded_from_json:
+            # 尚未渲染 .events.json 时，按与 opuscar_cards.html 一致的确定性时序自动挂入场 + 强调/落印 0ms 拟音
+            t_enter = round(min(en - 0.1, st + 0.04), 4)
+            if t_enter <= max(0.0, total_dur - 0.08):
+                raw_events.append({
+                    "card_id": card["card_id"],
+                    "material": card_mat,
+                    "cue_type": "reveal",
+                    "event_type": "reveal",
+                    "time_sec": t_enter,
+                    "intensity": 0.92,
+                    "pan": 0.0,
+                    "events_json": None,
+                })
+            if en - st >= 1.15:
+                t_stamp = round(min(en - 0.35, st + 0.65), 4)
+                if t_stamp > t_enter + 0.18 and t_stamp <= max(0.0, total_dur - 0.08):
+                    raw_events.append({
+                        "card_id": card["card_id"],
+                        "material": card_mat,
+                        "cue_type": "stamp" if (card["has_stamp"] or card["card_type"] in ("quote_seal", "metric", "core_point")) else "accent",
+                        "event_type": "stamp" if card["has_stamp"] else "accent",
+                        "time_sec": t_stamp,
+                        "intensity": 0.95,
+                        "pan": 0.0,
+                        "events_json": None,
+                    })
+
+    # 按时间排序并抑制 < 0.12s 的极近重叠拟音（保留优先级高者）
+    raw_events.sort(key=lambda e: (e["time_sec"], -_OPUSCAR_EVENT_PRIORITY.get(e["event_type"], 0)))
+    deduped: List[Dict[str, Any]] = []
+    for ev in raw_events:
+        if deduped and abs(ev["time_sec"] - deduped[-1]["time_sec"]) < 0.12:
+            if _OPUSCAR_EVENT_PRIORITY.get(ev["event_type"], 0) > _OPUSCAR_EVENT_PRIORITY.get(deduped[-1]["event_type"], 0):
+                deduped[-1] = ev
+            continue
+        deduped.append(ev)
+    return deduped
+
+
+def synthesize_opuscar_foley_cues(
+    pipeline_dir: Path,
+    events: Sequence[Dict[str, Any]],
+    fps: int,
+    total_dur: float,
+    *,
+    out_dir: Optional[Path] = None,
+    gain_db: float = -4.5,
+) -> List[Dict[str, Any]]:
+    """调用 `physical_audio_engine.render_foley_cue()` 为无框材质卡片事件生成 48kHz 真实物理拟音 WAV 并返回 cue 列表。"""
+    if not events:
+        return []
+    import physical_audio_engine as PAE
+
+    foley_dir = Path(out_dir) if out_dir else (Path(pipeline_dir) / "motion_assets" / "foley")
+    foley_dir.mkdir(parents=True, exist_ok=True)
+    cues: List[Dict[str, Any]] = []
+
+    for idx, ev in enumerate(events, start=1):
+        mat = PAE.normalize_material_id(ev.get("material"))
+        cue_type = str(ev.get("cue_type") or ev.get("event_type") or "reveal").strip().lower()
+        intensity = float(ev.get("intensity") if ev.get("intensity") is not None else 0.9)
+        pan = float(ev.get("pan") or 0.0)
+        t_sec = max(0.0, min(float(total_dur), float(ev.get("time_sec") or 0.0)))
+        seed = 100 + idx * 17
+        safe_cue = re.sub(r"[^a-z0-9_]+", "_", cue_type) or "reveal"
+        wav_path = foley_dir / f"foley_{mat}_{safe_cue}_{idx:03d}.wav"
+        PAE.render_foley_cue(
+            mat,
+            cue_type,
+            out_wav=wav_path,
+            intensity=intensity,
+            seed=seed,
+            stereo=True,
+            pan=pan,
+        )
+        frame_c = int(round(t_sec * fps))
+        cues.append({
+            "id": f"foley_{idx:03d}",
+            "source": "physical_audio_engine",
+            "opuscar_material": mat,
+            "cue_type": cue_type,
+            "event_type": str(ev.get("event_type") or cue_type),
+            "card_id": str(ev.get("card_id") or ""),
+            "file": str(wav_path.resolve()),
+            "sfx_name": wav_path.name,
+            "sfx_role": "material_foley",
+            "foley_family": mat,
+            "time_sec": round(t_sec, 4),
+            "onset_time_sec": round(t_sec, 4),
+            "file_start_sec": round(t_sec, 4),
+            "trim_head_sec": 0.0,
+            "frame": frame_c,
+            "gain_db": round(float(gain_db), 1),
+            "intensity": round(intensity, 3),
+            "pan": round(pan, 3),
+            "trigger": "opuscar_card_event",
+            "reason": f"材质卡片0ms物理拟音({mat}/{cue_type})",
+            "events_json": ev.get("events_json"),
+        })
+    return cues
+
+
+def mix_opuscar_foley_into_track(
+    sfx_track: np.ndarray,
+    foley_cues: Sequence[Dict[str, Any]],
+    total_dur: float,
+    total_samples: int,
+) -> np.ndarray:
+    """将 48kHz 物质拟音 WAV 以 0ms 精确偏移叠加入音效轨（保留瞬态咬合并防削波）。"""
+    if not foley_cues:
+        return sfx_track
+    out = np.array(sfx_track, dtype=np.float32, copy=True)
+    for cue in foley_cues:
+        fp = Path(str(cue.get("file") or ""))
+        if not fp.is_file():
+            continue
+        arr, _ = load_stereo_wav_np(fp)
+        if arr.size == 0:
+            continue
+        t_sec = max(0.0, min(float(total_dur), float(cue.get("time_sec") or 0.0)))
+        start_idx = max(0, int(round(t_sec * SR)))
+        end_idx = min(total_samples, start_idx + len(arr))
+        if end_idx <= start_idx:
+            continue
+        eff_gain_db = float(cue.get("gain_db", -4.5))
+        gain = 10.0 ** (min(0.0, eff_gain_db) / 20.0)
+        piece = arr[: end_idx - start_idx]
+        if end_idx - start_idx < len(arr):
+            piece = _fade_sfx_edges(piece, SR, fade_in_sec=0.0, fade_out_sec=0.025)
+        out[start_idx:end_idx] += piece * gain
+        cue["file_start_sec"] = round(start_idx / float(SR), 4)
+        cue["onset_time_sec"] = round(t_sec, 4)
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 0.94:
+        out = (out * (0.94 / peak)).astype(np.float32)
+    return out
+
+
+def attach_opuscar_card_foley_to_packaging(
+    pipeline_dir: Path,
+    rendered_motion_assets: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    fps: Optional[int] = None,
+) -> Dict[str, Any]:
+    """根据已落盘的无框材质卡片 `.events.json` 为 `06_packaging.json` 与 `06_sfx_track.wav` 补挂 0ms 物理拟音。"""
+    pipeline_dir = Path(pipeline_dir)
+    pkg_p = pipeline_dir / "06_packaging.json"
+    edl_p = pipeline_dir / "04_edl.json"
+    pkg = read_json(pkg_p) if pkg_p.is_file() else {}
+    edl = read_json(edl_p) if edl_p.is_file() else {}
+    eff_fps = int(fps or edl.get("fps") or DEFAULT_FPS)
+    total_dur = float(edl.get("total_duration_sec") or 0.0)
+    if total_dur <= 0.0 and edl.get("total_frames"):
+        total_dur = float(edl["total_frames"]) / float(eff_fps)
+    if total_dur <= 0.0:
+        return {"applied": False, "count": 0, "cues": []}
+
+    assets = list(rendered_motion_assets if rendered_motion_assets is not None else (pkg.get("rendered_motion_assets") or []))
+    events = collect_opuscar_card_foley_events(
+        pipeline_dir=pipeline_dir,
+        edl=edl,
+        visual_elements=pkg.get("visual_elements") or [],
+        fps=eff_fps,
+        total_dur=total_dur,
+        rendered_motion_assets=assets,
+    )
+    if not events:
+        return {"applied": False, "count": 0, "cues": []}
+
+    foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, events, fps=eff_fps, total_dur=total_dur)
+    total_samples = max(1, int(round(total_dur * SR)))
+    sfx_wav = pipeline_dir / "06_sfx_track.wav"
+    if sfx_wav.is_file():
+        base_arr, _ = load_stereo_wav_np(sfx_wav)
+        if len(base_arr) < total_samples:
+            padded = np.zeros((total_samples, 2), dtype=np.float32)
+            padded[: len(base_arr)] = base_arr
+            base_arr = padded
+        else:
+            base_arr = base_arr[:total_samples]
+    else:
+        base_arr = np.zeros((total_samples, 2), dtype=np.float32)
+
+    mixed = mix_opuscar_foley_into_track(base_arr, foley_cues, total_dur=total_dur, total_samples=total_samples)
+    save_stereo_wav_np(sfx_wav, mixed, SR)
+
+    existing_non_foley = [
+        c for c in (pkg.get("sfx_cues") or [])
+        if str(c.get("source") or "") != "physical_audio_engine"
+    ]
+    merged_cues = sorted(existing_non_foley + foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
+    for i, c in enumerate(merged_cues, start=1):
+        c["id"] = f"sfx_{i:03d}"
+
+    pkg["sfx_cues"] = merged_cues
+    pkg["sfx_track_wav"] = str(sfx_wav.resolve())
+    pkg["sfx_disabled_reason"] = None
+    pkg["opuscar_foley_applied"] = True
+    pkg["opuscar_foley_count"] = len(foley_cues)
+    if isinstance(pkg.get("budget"), dict):
+        pkg["budget"]["used_sfx_cues"] = len(merged_cues)
+    if pkg_p.is_file():
+        write_json(pkg_p, pkg)
+    return {"applied": True, "count": len(foley_cues), "cues": foley_cues, "sfx_wav": str(sfx_wav.resolve())}
+
+
 def _select_legacy_sfx_cues(
     pipeline_dir: Path,
     style_id: str,
@@ -2082,6 +2501,23 @@ def run_step6(
             )
             sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
 
+        opuscar_foley_cues: List[Dict[str, Any]] = []
+        opuscar_events = collect_opuscar_card_foley_events(
+            pipeline_dir=pipeline_dir,
+            edl=edl,
+            visual_elements=visual_elements,
+            fps=fps,
+            total_dur=total_dur,
+            rendered_motion_assets=prev_pkg.get("rendered_motion_assets") or [],
+        )
+        if opuscar_events:
+            opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
+            sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
+            sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
+            for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
+                cue_fc["id"] = f"sfx_{idx_fc:03d}"
+            sfx_disabled_reason = None
+
         sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
         save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
         prev_budget = dict(prev_pkg.get("budget") or {})
@@ -2106,6 +2542,9 @@ def run_step6(
                 "rows": sfx_res.get("rows"),
             },
         })
+        if opuscar_foley_cues:
+            packaging["opuscar_foley_applied"] = True
+            packaging["opuscar_foley_count"] = len(opuscar_foley_cues)
         if eff_sfx_mode == "editorial" or audio_palette:
             packaging["audio_palette"] = eff_palette
         write_json(pipeline_dir / "06_packaging.json", packaging)
@@ -3400,6 +3839,22 @@ def run_step6(
         )
         sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
 
+    opuscar_foley_cues: List[Dict[str, Any]] = []
+    opuscar_events = collect_opuscar_card_foley_events(
+        pipeline_dir=pipeline_dir,
+        edl=edl,
+        visual_elements=visual_elements,
+        fps=fps,
+        total_dur=total_dur,
+    )
+    if opuscar_events:
+        opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
+        sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
+        sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
+        for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
+            cue_fc["id"] = f"sfx_{idx_fc:03d}"
+        sfx_disabled_reason = None
+
     sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
     save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
 
@@ -3439,6 +3894,9 @@ def run_step6(
         "kinetic_stage": kinetic_stage_plan,
         "ending_plan": ending,
     }
+    if opuscar_foley_cues:
+        packaging["opuscar_foley_applied"] = True
+        packaging["opuscar_foley_count"] = len(opuscar_foley_cues)
     if eff_sfx_mode == "editorial" or audio_palette:
         packaging["audio_palette"] = eff_palette
     if creative_brief_applied is not None:
