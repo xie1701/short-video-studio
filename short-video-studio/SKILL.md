@@ -11,6 +11,7 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
 > **按需读取导航（路径均相对本 Skill 根目录）**：
 > - **对话互动与改片必读**：[references/interactive-coach-protocol.md](references/interactive-coach-protocol.md)（零门槛破冰、6 锚点问法、四要素进度卡、双模式边界、15+ 场景一句话最小重算改片路由）
 > - **底层 CLI、代码制片与工程排障**：[references/cli-and-engineering-notes.md](references/cli-and-engineering-notes.md)（完整 50+ 参数开关、历史阴影/路径纠偏、按源接线、Cola/gbro 联动、双层质检与复盘命令）
+> - **物理材质导演工艺与三帧预审**：[references/opuscar-director-craft.md](references/opuscar-director-craft.md)（8 要素导演构想单、三帧实码预审、6 套内置物理材质合成器与 99 款美学契约路由、无框透明卡片与离线物理音景）
 > - **选题文案速查**：[references/methodology-cheatsheet.md](references/methodology-cheatsheet.md)（做 4 周账号体系再按需翻 [references/建立可循环的内容系统.md](references/建立可循环的内容系统.md)）；数据契约、安全区与商用授权见 [references/pipeline-schemas.md](references/pipeline-schemas.md)、[references/platform-safe-zones.md](references/platform-safe-zones.md)、[references/assets-attribution.md](references/assets-attribution.md)。
 
 ---
@@ -80,21 +81,22 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
 
 | 阶梯 | 动作与关键产物 | 给用户看什么 | 放行信号 / 透明边界 |
 | :--- | :--- | :--- | :--- |
-| **1. 看图选样式** | `apply_style_spectrum.py --menu <track> --menu-card ... --brief ...` → `00_style_menu_card.jpg` | 2×2 高清视觉对比卡（按语气置顶选 A） | 绝不甩 24 套全表，用户回 A/B/C/D |
-| **2. 图文故事板** | `--mode storyboard`（或 `scripts/storyboard_sheet.py`）→ `04_storyboard_sheet.jpg` + `04_storyboard.md` | 6~9 格真实帧 + 口播与花字摘要（2 秒速出） | 不顺眼直接说「第 X 格换成 XX」 |
+| **1. 看图选样式** | `apply_style_spectrum.py --menu <track> --menu-card ... --brief ...` → `00_style_menu_card.jpg`（无实拍改用 `--opuscar-menu-card` 选物理材质） | 2×2 高清视觉对比卡（按语气置顶选 A） | 绝不甩 24 套全表，用户回 A/B/C/D |
+| **2. 图文故事板 / 三帧预审** | 实拍 `--mode storyboard` → `04_storyboard_sheet.jpg`；无实拍加 `--visual-engine opuscar --style-frames-only` → `00_导演构想单.md` + `00_style_frames_3up.png` | 6~9 格分镜或 3 张实码定调预览图 | 不顺眼直接说「第 X 格换成 XX」或换材质 |
 | **3. 6 秒真效果微试样** | `--mode hook-sample --hook-sample-sec 6` → `09_hook_sample.mp4` | 开头 6 秒 **100% 真调色/投影字幕/花字/混音** | 若改用 `lock-preview`，**必须明告仅看节奏、无最终调色与小窗** |
-| **4. 全片出片与看片把关** | `--mode full` → `output_final.mp4` + `out/10_audit_preview.mp4` + `decisions_made.md` | 完整成片、双比例封面、原生可改字剪映草稿 | 必过 5 红线完整看片自审 + 对照 Brief 交付 |
+| **4. 全片出片与看片把关** | `--mode full`（或无实拍 `--visual-engine opuscar`）→ `output_final.mp4` + `out/10_audit_preview.mp4` + `decisions_made.md` | 完整成片、双比例封面、原生可改字剪映与 HyperFrames 草稿 | 必过 5 红线完整看片自审 + 对照 Brief 交付 |
 
 常用前置视觉与主流程命令：
 ```bash
-# 阶梯 1：按人群与沟通单语气生成 2×2 风格视觉对比卡（无出镜加 --has-aroll no）
+# 阶梯 1：实拍 2×2 风格对比卡（无出镜加 --has-aroll no）或无实拍 2×2 物理材质对比卡
 python3 scripts/apply_style_spectrum.py --menu <store|creator> --menu-card <pipeline>/00_style_menu_card.jpg --brief <pipeline>/00_creative_brief.json
+python3 scripts/apply_style_spectrum.py --opuscar-menu-card <pipeline>/00_opuscar_menu_card.jpg --topic "<话题>" --brief <pipeline>/00_creative_brief.json
 
-# 阶梯 2~4：按需推进故事板 -> 开头 6 秒真效果微试样 -> 全片出片
+# 阶梯 2~4：按需推进故事板/三帧预审 -> 开头 6 秒真效果微试样 -> 全片出片（实拍共创可按需加 --card-renderer opuscar）
 python3 scripts/run_pipeline.py \
   --account <账号> --raw-dir <原素材目录> --track <store|creator> \
   --interaction-mode guided --creative-brief <pipeline>/00_creative_brief.json \
-  --mode <plan-only|storyboard|hook-sample|full> [--hook-sample-sec 6.0] [--style-id style_01]
+  --mode <plan-only|storyboard|hook-sample|full> [--hook-sample-sec 6.0] [--style-id style_01] [--card-renderer opuscar]
 ```
 
 - **双模式分治（`editorial` 共创默认 vs `replica` 复刻严锁）**：日常默认 `editorial`（字族、配色、阴影规范、安全区由 `style_lock.py` 守住品牌基准，镜长/特写/花字随内容与 Brief 雷区弹性调整）；仅明确要求 1:1 复刻某套草稿时切 `--creative-mode replica` 并用 `style_lock.py --waive` 留痕。
