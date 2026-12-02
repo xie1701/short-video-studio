@@ -3196,7 +3196,7 @@ def resolve_effective_card_renderer(
     style_id: Optional[str] = None,
     opuscar_style: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """解析实拍无框物理材质卡片渲染策略，严守 replica 与 style_01/02/03/17 黄金风格零侵扰红线。"""
+    """解析实拍无框物理材质卡片渲染策略，严守 replica 与 style_01、style_02、style_03、style_17 黄金风格零侵扰红线。"""
     from motion_html_renderer import (
         DEFAULT_STYLE_OPUS_MAP,
         PRESERVED_LEGACY_STYLES,
@@ -4704,7 +4704,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--card-renderer",
         choices=["legacy", "opuscar"],
         default="legacy",
-        help="实拍动效卡片渲染器：legacy（默认）| opuscar（仅 editorial 共创模式且非 style_01/02/03/17 黄金风格时启用无框物理材质透明卡片与 0ms 拟音；replica 模式强制忽略）",
+        help="实拍动效卡片渲染器：legacy（默认）| opuscar（仅 editorial 共创模式且非 style_01、style_02、style_03、style_17 黄金风格时启用无框物理材质透明卡片与 0ms 拟音；replica 模式强制忽略）",
     )
     g_adv.add_argument(
         "--style-frames-only",

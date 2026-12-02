@@ -3269,7 +3269,10 @@ def build_base_video_track(
                 dur_m = float(pl_m.get("v11_panel_group_dur") or 0.0) if gid_m else frames_to_sec(clip_nom_frames[idx_m] + extra_m, fps)
                 if dur_m <= 0.2:
                     dur_m = frames_to_sec(clip_nom_frames[idx_m] + extra_m, fps)
-                spec_m = build_panel_job_spec(pl_m, dur_m + 0.35, style_id=style_id, creative_mode=creative_mode)
+                try:
+                    spec_m = build_panel_job_spec(pl_m, dur_m + 0.35, style_id=style_id, creative_mode=creative_mode)
+                except TypeError:
+                    spec_m = build_panel_job_spec(pl_m, dur_m + 0.35, style_id=style_id)
                 if spec_m is not None:
                     panel_jobs[jkey_m] = spec_m
             if panel_jobs:
