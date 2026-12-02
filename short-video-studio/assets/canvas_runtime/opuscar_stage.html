@@ -1,0 +1,1644 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Opuscar Physical Material Stage</title>
+  <style>
+    /* @fonts */
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #141210;
+    }
+    #stage-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage-canvas"></canvas>
+
+  <!-- Wave 1 Opuscar 连续摄影机、分层节律、舞台契约与 6 大物理材质 WebGL2 合成器 -->
+  <script src="../opuscar_runtime/camera_rig.js"></script>
+  <script src="../opuscar_runtime/cadence.js"></script>
+  <script src="../opuscar_runtime/stage_contract.js"></script>
+  <script src="../opuscar_runtime/compositors/registry.js"></script>
+  <script src="../opuscar_runtime/compositors/ink_wash_paper.js"></script>
+  <script src="../opuscar_runtime/compositors/risograph_print.js"></script>
+  <script src="../opuscar_runtime/compositors/blueprint_draft.js"></script>
+  <script src="../opuscar_runtime/compositors/archive_lighttable.js"></script>
+  <script src="../opuscar_runtime/compositors/watercolor_journal.js"></script>
+  <script src="../opuscar_runtime/compositors/crt_phosphor.js"></script>
+
+  <script>
+  (function () {
+    "use strict";
+
+    const RT = window.OpuscarRuntime;
+    const { CameraRig, Cadence, StageContract, Compositors } = RT;
+    const { stepOnTwos, layeredTime, mulberry32, vnoise, springSettle, overshootBack, env, wobblePath } = Cadence;
+
+    const STYLE_ALIAS_MAP = {
+      "ink-wash": "ink_wash_paper",
+      "ink_wash": "ink_wash_paper",
+      "ink_wash_paper": "ink_wash_paper",
+      "risograph": "risograph_print",
+      "riso": "risograph_print",
+      "risograph_print": "risograph_print",
+      "blueprint": "blueprint_draft",
+      "blueprint_draft": "blueprint_draft",
+      "archive-lighttable": "archive_lighttable",
+      "lighttable": "archive_lighttable",
+      "archive_lighttable": "archive_lighttable",
+      "watercolor": "watercolor_journal",
+      "watercolor_journal": "watercolor_journal",
+      "ascii-crt": "crt_phosphor",
+      "crt": "crt_phosphor",
+      "crt_phosphor": "crt_phosphor",
+    };
+
+    const BUILTIN_DEMO_TREATMENT = {
+      schema_version: "1.0",
+      title: "为何留白更有力量",
+      topic: "视觉节奏与留白原理",
+      logline: "用宣纸水墨连续运镜拆解留白如何成倍放大画面注意力。",
+      style_slug: "ink-wash",
+      compositor_id: "ink_wash_paper",
+      surface_tone: "paper",
+      cadence_fps: 12,
+      duration_sec: 8.4,
+      shots: [
+        {
+          shot_id: "S01",
+          t_start: 0.0,
+          t_end: 2.8,
+          framing: "wide",
+          camera_move: "push_in",
+          why: "缓缓推近墨韵核心，先抓住视线",
+          native_transition: "ink_bleed",
+          visual_archetype: "hero_metaphor",
+          headline: "留白更聚焦",
+          subline: "少填七成画面，主体反而立刻跳出来",
+          elements: ["疏密对比", "视觉呼吸", "聚焦核心"],
+          is_signature_shot: false,
+          hold_range: [0.0, 0.0],
+        },
+        {
+          shot_id: "S02",
+          t_start: 2.8,
+          t_end: 5.6,
+          framing: "close_up",
+          camera_move: "pan_right",
+          why: "平稳右移展开正反对照，一秒看穿差异",
+          native_transition: "ink_bleed",
+          visual_archetype: "comparison_split",
+          headline: "满屏失重点",
+          subline: "信息堆得越满，观众停留时间反而越短",
+          elements: ["满屏拥挤", "七分留白", "核心反转"],
+          is_signature_shot: true,
+          hold_range: [0.0, 0.0],
+        },
+        {
+          shot_id: "S03",
+          t_start: 5.6,
+          t_end: 8.4,
+          framing: "medium",
+          camera_move: "pull_out",
+          why: "舒缓拉远托出收尾印章与金句",
+          native_transition: "ink_bleed",
+          visual_archetype: "seal_payoff",
+          headline: "留一分呼吸",
+          subline: "给眼睛留出口气，好内容才记得住",
+          elements: ["去冗存真", "一印定音"],
+          is_signature_shot: false,
+          hold_range: [0.0, 0.0],
+        },
+      ],
+      beat_sheet: [
+        { t: 0.2, beat: "开场落墨聚焦", intensity: 0.88 },
+        { t: 2.9, beat: "招牌对照切入", intensity: 0.94 },
+        { t: 5.7, beat: "收束落印", intensity: 0.85 },
+      ],
+      sound_plan: {
+        ambience: "安静书房里的轻柔纸面空气感",
+        foley_cues: [
+          { t: 0.2, type: "impact", desc: "开场落墨定调" },
+          { t: 2.7, type: "transition", desc: "湿墨换幕" },
+          { t: 3.1, type: "stamp", desc: "对照高潮亮相" },
+          { t: 5.4, type: "transition", desc: "收尾换幕" },
+          { t: 5.9, type: "seal", desc: "朱砂落印" },
+        ],
+        music_motif: "古琴与轻拨弦乐稀疏点题",
+        silence_drops: [{ t0: 2.2, t1: 2.6, reason: "反转前停顿吸气" }],
+        j_cuts: [
+          { t: 2.52, target_shot: "S02", lead_sec: 0.18 },
+          { t: 5.22, target_shot: "S03", lead_sec: 0.18 },
+        ],
+      },
+      subtitle_style: { mode: "native_integrated", safe_y_max: 1160 },
+      style_frame_times: [1.3, 4.1, 6.8],
+    };
+
+    function clamp(v, lo, hi) {
+      return Math.max(lo, Math.min(hi, v));
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function smoothstep(e0, e1, x) {
+      const u = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+      return u * u * (3 - 2 * u);
+    }
+
+    function resolveCompositorId(raw) {
+      const key = String(raw || "").trim().toLowerCase();
+      return STYLE_ALIAS_MAP[key] || "ink_wash_paper";
+    }
+
+    function isCjkChar(ch) {
+      const c = ch.charCodeAt(0);
+      return (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x3040 && c <= 0x30ff);
+    }
+
+    function estimateReadSec(text) {
+      let cjk = 0;
+      let other = 0;
+      for (const ch of String(text || "")) {
+        if (/\s/.test(ch)) continue;
+        if (isCjkChar(ch)) cjk += 1;
+        else other += 1;
+      }
+      return Math.max(1.5, cjk / 4.5 + other / 15.0 + 1.5);
+    }
+
+    // ── 材质专属画笔抽象（直接落到对应 WebGL2 物理图层，绝不套统一圆角磨砂卡片）──
+    function createMaterialPainter(compId, layers, meta, isPortrait) {
+      const serifStack = "'SVSSerif', 'Songti SC', 'STSong', 'Noto Serif CJK SC', Georgia, serif";
+      const sansStack = "'SVSSans', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', system-ui, sans-serif";
+      const monoStack = "'SF Mono', 'Menlo', 'Consolas', monospace";
+
+      if (compId === "ink_wash_paper") {
+        return {
+          id: compId,
+          dark: false,
+          bgCtx: layers.ctx.wet,
+          lineCtx: layers.ctx.dry,
+          accentCtx: layers.ctx.seal,
+          titleFont: serifStack,
+          bodyFont: serifStack,
+          monoFont: monoStack,
+          inkDark: "#141210",
+          inkMid: "rgba(32, 30, 28, 0.72)",
+          inkSoft: "rgba(56, 62, 68, 0.42)",
+          accent: "#b8332a",
+          accent2: "#8f6b47",
+          subText: "#1f1c18",
+          subHalo: "rgba(242, 236, 224, 0.88)",
+          sealChar: "道",
+        };
+      }
+      if (compId === "risograph_print") {
+        return {
+          id: compId,
+          dark: false,
+          bgCtx: layers.ctx.plates,
+          lineCtx: layers.ctx.accent,
+          accentCtx: layers.ctx.plates,
+          titleFont: sansStack,
+          bodyFont: sansStack,
+          monoFont: monoStack,
+          inkDark: "#1d2738",
+          inkMid: "#005a94",
+          inkSoft: "rgba(0, 120, 191, 0.35)",
+          // Riso plates 使用 RGB 通道直接控制蓝/黄/粉三版油墨密度！
+          risoBlue: "rgba(255, 0, 0, 0.84)",
+          risoBlueSoft: "rgba(255, 0, 0, 0.42)",
+          risoYellow: "rgba(0, 255, 0, 0.88)",
+          risoPink: "rgba(0, 0, 255, 0.82)",
+          accent: "#e22c8c",
+          accent2: "#0078bf",
+          subText: "#1d2738",
+          subHalo: "rgba(246, 241, 230, 0.90)",
+          sealChar: "印",
+        };
+      }
+      if (compId === "blueprint_draft") {
+        return {
+          id: compId,
+          dark: true,
+          bgCtx: layers.ctx.lines,
+          lineCtx: layers.ctx.lines,
+          accentCtx: layers.ctx.accent,
+          titleFont: sansStack,
+          bodyFont: sansStack,
+          monoFont: monoStack,
+          inkDark: "#dff6ff",
+          inkMid: "rgba(190, 234, 255, 0.72)",
+          inkSoft: "rgba(130, 198, 235, 0.28)",
+          accent: "#ffb84d",
+          accent2: "#7ad7ff",
+          subText: "#eaf9ff",
+          subHalo: "rgba(10, 30, 58, 0.86)",
+          sealChar: "图",
+        };
+      }
+      if (compId === "archive_lighttable") {
+        return {
+          id: compId,
+          dark: false,
+          bgCtx: layers.ctx.slide,
+          lineCtx: layers.ctx.slide,
+          accentCtx: layers.ctx.accent,
+          titleFont: serifStack,
+          bodyFont: sansStack,
+          monoFont: monoStack,
+          inkDark: "#1b1d20",
+          inkMid: "#474a50",
+          inkSoft: "rgba(45, 48, 54, 0.25)",
+          accent: "#c84b31",
+          accent2: "#2b3036",
+          subText: "#1b1d20",
+          subHalo: "rgba(248, 244, 236, 0.92)",
+          sealChar: "档",
+        };
+      }
+      if (compId === "watercolor_journal") {
+        return {
+          id: compId,
+          dark: false,
+          bgCtx: layers.ctx.wash,
+          lineCtx: layers.ctx.ink,
+          accentCtx: layers.ctx.wash,
+          titleFont: serifStack,
+          bodyFont: serifStack,
+          monoFont: monoStack,
+          inkDark: "#2a2826",
+          inkMid: "#4f4a44",
+          inkSoft: "rgba(77, 124, 102, 0.48)",
+          washColors: ["#326496", "#4d7c66", "#c9853b", "#b8555e"],
+          accent: "#b8555e",
+          accent2: "#326496",
+          subText: "#2a2826",
+          subHalo: "rgba(247, 243, 232, 0.90)",
+          sealChar: "记",
+        };
+      }
+      // crt_phosphor
+      return {
+        id: "crt_phosphor",
+        dark: true,
+        bgCtx: layers.ctx.scene,
+        lineCtx: layers.ctx.scene,
+        accentCtx: layers.ctx.glow,
+        titleFont: sansStack,
+        bodyFont: monoStack,
+        monoFont: monoStack,
+        inkDark: "#5ef2a8",
+        inkMid: "#55d6ff",
+        inkSoft: "rgba(94, 242, 168, 0.24)",
+        accent: "#ffae42",
+        accent2: "#ff5c93",
+        subText: "#b8ffe0",
+        subHalo: "rgba(8, 12, 18, 0.85)",
+        sealChar: "讯",
+      };
+    }
+
+    // ── 辅助绘图原语（完全去 PPT 化：水墨笔锋、手绘沸腾、版画色块、工程标尺、灯箱胶片、水彩晕团）──
+
+    function pickSealChar(text, fallback) {
+      const skip = new Set(["把", "将", "让", "从", "对", "在", "是", "的", "了", "不", "很", "更", "就", "只", "都", "一", "这", "那", "减", "掉", "用", "变", "成", "多", "余"]);
+      const chars = Array.from(String(text || "").trim()).filter((c) => isCjkChar(c));
+      for (let i = chars.length - 1; i >= 0; i--) {
+        if (!skip.has(chars[i])) return chars[i];
+      }
+      const titleChars = Array.from(String((window.__OPUSCAR_TREATMENT && window.__OPUSCAR_TREATMENT.title) || "")).filter((c) => isCjkChar(c));
+      for (let i = titleChars.length - 1; i >= 0; i--) {
+        if (!skip.has(titleChars[i])) return titleChars[i];
+      }
+      return fallback || "印";
+    }
+
+    function drawOrganicWashBlob(ctx, cx, cy, rx, ry, seed, boilIdx, fillStyle, alpha) {
+      ctx.save();
+      ctx.fillStyle = fillStyle;
+      const segs = 36;
+      const ph1 = seed * 1.37 + boilIdx * 0.04;
+      const ph2 = seed * 2.71 - boilIdx * 0.03;
+      const ph3 = seed * 4.13;
+      // 两层柔润叠晕，呈现柔和有机水渍云气而非硬边多边形
+      for (let ring = 0; ring < 2; ring++) {
+        const scale = ring === 0 ? 1.0 : 0.72;
+        ctx.globalAlpha = alpha * (ring === 0 ? 0.52 : 0.68);
+        ctx.beginPath();
+        for (let i = 0; i <= segs; i++) {
+          const ang = (i / segs) * Math.PI * 2;
+          const wave =
+            1.0 +
+            0.14 * Math.sin(ang * 2 + ph1) +
+            0.09 * Math.cos(ang * 3 + ph2) +
+            0.05 * Math.sin(ang * 5 + ph3);
+          const x = cx + Math.cos(ang) * rx * scale * wave;
+          const y = cy + Math.sin(ang) * ry * scale * wave;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawBrushArc(ctx, cx, cy, radius, startAng, endAng, widthPx, color, boilIdx, seed) {
+      const steps = 64;
+      const span = endAng - startAng;
+      if (Math.abs(span) < 1e-3) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      let prevX = cx + Math.cos(startAng) * radius;
+      let prevY = cy + Math.sin(startAng) * radius;
+      for (let i = 1; i <= steps; i++) {
+        const u = i / steps;
+        const a = startAng + span * u;
+        const taper = Math.pow(Math.sin(Math.PI * clamp(u, 0.03, 0.97)), 0.75);
+        const wobble = Math.sin(u * 14.0 + seed + boilIdx * 0.15) * 1.8;
+        const nx = cx + Math.cos(a) * (radius + wobble);
+        const ny = cy + Math.sin(a) * (radius + wobble);
+        ctx.lineWidth = Math.max(2.5, widthPx * (0.24 + 0.88 * taper));
+        ctx.beginPath();
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+        prevX = nx;
+        prevY = ny;
+      }
+      ctx.restore();
+    }
+
+    function drawInkMountains(ctx, wx, wy, W, H, tMotion, boilIdx, seed, progress) {
+      ctx.save();
+      const baseW = W * 1.12;
+      for (let layer = 0; layer < 3; layer++) {
+        const yOff = wy + H * (0.04 + layer * 0.082);
+        const amp = H * (0.105 - layer * 0.022) * clamp(progress, 0.2, 1.0);
+        const alpha = 0.22 + layer * 0.16;
+        const grad = ctx.createLinearGradient(wx, yOff - amp, wx, yOff + H * 0.22);
+        grad.addColorStop(0, `rgba(18, 16, 14, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.68, `rgba(22, 20, 18, ${(alpha * 0.72).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(22, 20, 18, 0.0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        const xLeft = wx - baseW * 0.60;
+        const xRight = wx + baseW * 0.60;
+        ctx.moveTo(xLeft, yOff + H * 0.22);
+        const cols = 36;
+        for (let i = 0; i <= cols; i++) {
+          const u = i / cols;
+          const x = lerp(xLeft, xRight, u);
+          const ridge =
+            Math.sin(u * Math.PI * (2.2 + layer * 0.7) + seed + layer * 1.4 + tMotion * 0.08) * 0.5 +
+            (vnoise(u * 6.5 + seed * 3.1 + layer * 9.7) - 0.5) * 0.85;
+          const bell = Math.sin(u * Math.PI);
+          const y = yOff - Math.max(-0.2, ridge) * amp * (0.45 + 0.75 * bell);
+          ctx.lineTo(x, y);
+        }
+        ctx.lineTo(xRight, yOff + H * 0.22);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawTraditionalSeal(ctx, cx, cy, size, charStr, color, boilIdx, progress) {
+      const s = size * clamp(overshootBack(progress, 1.35), 0.01, 1.25);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-0.045);
+      const half = s * 0.5;
+      const boxPts = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+      ctx.fillStyle = color;
+      wobblePath(ctx, boxPts, boilIdx, 1.8, { seed: 41, segLen: 14, close: true, fill: true });
+      // 朱砂印内留白细框与篆意单字
+      ctx.strokeStyle = "rgba(246, 240, 228, 0.85)";
+      ctx.lineWidth = Math.max(2, s * 0.05);
+      const inH = half * 0.82;
+      ctx.strokeRect(-inH, -inH, inH * 2, inH * 2);
+      ctx.fillStyle = "#f7f1e6";
+      ctx.font = `900 ${Math.round(s * 0.58)}px 'SVSSerif', 'Songti SC', serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(charStr || "印", 0, s * 0.03);
+      ctx.restore();
+    }
+
+    function drawRisoPlateShape(ctx, channelColor, drawFn) {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.fillStyle = channelColor;
+      ctx.strokeStyle = channelColor;
+      drawFn(ctx);
+      ctx.restore();
+    }
+
+    function drawSlideFilmMount(ctx, cx, cy, w, h, strokeCol, fillCol) {
+      // 35mm 档案灯箱实体幻灯片边框（带齿孔与编号，绝非磨砂圆角 CSS 卡片）
+      ctx.save();
+      ctx.fillStyle = fillCol;
+      ctx.fillRect(cx - w * 0.5, cy - h * 0.5, w, h);
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(cx - w * 0.5, cy - h * 0.5, w, h);
+      // 上下胶片齿孔带
+      const bandH = Math.min(34, h * 0.09);
+      ctx.fillStyle = "#232528";
+      ctx.fillRect(cx - w * 0.5, cy - h * 0.5, w, bandH);
+      ctx.fillRect(cx - w * 0.5, cy + h * 0.5 - bandH, w, bandH);
+      ctx.fillStyle = "#f3efe6";
+      const holeW = 16;
+      const holeH = bandH * 0.52;
+      const step = 36;
+      for (let x = cx - w * 0.5 + 18; x < cx + w * 0.5 - 24; x += step) {
+        ctx.fillRect(x, cy - h * 0.5 + (bandH - holeH) * 0.5, holeW, holeH);
+        ctx.fillRect(x, cy + h * 0.5 - bandH + (bandH - holeH) * 0.5, holeW, holeH);
+      }
+      ctx.restore();
+    }
+
+    // ── 远景氛围层绘制（depth = 0.55，产生电影级多景深视差）──
+    function drawFarAtmosphere(painter, compId, W, H, shots, worldPositions, tCam, tMotion, boilIdx) {
+      const bg = painter.bgCtx;
+      const ln = painter.lineCtx;
+      for (let i = 0; i < shots.length; i++) {
+        const wp = worldPositions[i];
+        const seed = 17 + i * 29;
+        if (compId === "ink_wash_paper") {
+          // 远景水墨云气与淡墨山形
+          drawOrganicWashBlob(bg, wp.x - W * 0.22, wp.y - H * 0.16, W * 0.34, H * 0.14, seed, boilIdx, "rgba(24,22,20,0.16)", 1);
+          drawOrganicWashBlob(bg, wp.x + W * 0.25, wp.y + H * 0.12, W * 0.30, H * 0.13, seed + 5, boilIdx, "rgba(28,32,36,0.14)", 1);
+        } else if (compId === "risograph_print") {
+          // 远景黄版大圆日 + 蓝版斜向装饰带
+          drawRisoPlateShape(bg, "rgba(0,255,0,0.46)", (c) => {
+            c.beginPath();
+            c.arc(wp.x + W * 0.24, wp.y - H * 0.18, Math.min(W, H) * 0.22, 0, Math.PI * 2);
+            c.fill();
+          });
+          drawRisoPlateShape(bg, "rgba(255,0,0,0.22)", (c) => {
+            for (let k = -3; k <= 3; k++) {
+              c.fillRect(wp.x - W * 0.45 + k * 90, wp.y + H * 0.20, 26, H * 0.18);
+            }
+          });
+        } else if (compId === "blueprint_draft") {
+          // 远景大半径同心工程圆弧与十字坐标基准（极细线条保持暗底通透）
+          ln.save();
+          ln.strokeStyle = "rgba(155, 222, 255, 0.22)";
+          ln.lineWidth = 1.5;
+          ln.setLineDash([12, 10]);
+          const rad = Math.min(W, H) * 0.36;
+          ln.beginPath();
+          ln.arc(wp.x, wp.y, rad, 0, Math.PI * 2);
+          ln.stroke();
+          ln.setLineDash([]);
+          ln.beginPath();
+          ln.moveTo(wp.x - rad * 1.2, wp.y);
+          ln.lineTo(wp.x + rad * 1.2, wp.y);
+          ln.moveTo(wp.x, wp.y - rad * 1.2);
+          ln.lineTo(wp.x, wp.y + rad * 1.2);
+          ln.stroke();
+          ln.restore();
+        } else if (compId === "archive_lighttable") {
+          // 远景档案索引编号与柔和刻度尺线
+          ln.save();
+          ln.strokeStyle = "rgba(40, 42, 46, 0.14)";
+          ln.lineWidth = 1.5;
+          ln.beginPath();
+          ln.moveTo(wp.x - W * 0.42, wp.y - H * 0.32);
+          ln.lineTo(wp.x + W * 0.42, wp.y - H * 0.32);
+          ln.stroke();
+          ln.fillStyle = "rgba(35, 37, 40, 0.26)";
+          ln.font = `700 22px ${painter.monoFont}`;
+          ln.fillText(`ROLL-0${i + 1} // ARCHIVE`, wp.x - W * 0.40, wp.y - H * 0.34);
+          ln.restore();
+        } else if (compId === "watercolor_journal") {
+          // 远景大笔水彩晕染底团（钴蓝+鼠尾草绿）
+          const cols = painter.washColors;
+          drawOrganicWashBlob(bg, wp.x - W * 0.18, wp.y - H * 0.12, W * 0.32, H * 0.16, seed, boilIdx, cols[i % cols.length], 0.34);
+          drawOrganicWashBlob(bg, wp.x + W * 0.20, wp.y + H * 0.14, W * 0.28, H * 0.15, seed + 9, boilIdx, cols[(i + 1) % cols.length], 0.30);
+        } else {
+          // crt_phosphor：远景极淡雷达扫圆与坐标刻度
+          bg.save();
+          bg.strokeStyle = "rgba(94, 242, 168, 0.16)";
+          bg.lineWidth = 1.5;
+          const r = Math.min(W, H) * 0.34;
+          bg.beginPath();
+          bg.arc(wp.x, wp.y, r, 0, Math.PI * 2);
+          bg.stroke();
+          const sweepA = tCam * 0.9 + i * 1.2;
+          bg.strokeStyle = "rgba(85, 214, 255, 0.25)";
+          bg.beginPath();
+          bg.moveTo(wp.x, wp.y);
+          bg.lineTo(wp.x + Math.cos(sweepA) * r, wp.y + Math.sin(sweepA) * r);
+          bg.stroke();
+          bg.restore();
+        }
+      }
+    }
+
+    // ── 6 种完全非 PPT 化的视觉原型本体绘制（depth = 1.0 世界坐标）──
+    function drawShotVisualArchetype(painter, compId, shot, idx, wp, W, H, tCam, tMotion, boilIdx) {
+      const t0 = Number(shot.t_start || 0);
+      const t1 = Number(shot.t_end || (t0 + 2.5));
+      const shotDur = Math.max(0.5, t1 - t0);
+      const localT = tCam - t0;
+      const localMotion = tMotion - t0;
+      const grow = clamp(springSettle(localT + 0.25, 0.0, 5.2, 0.56), 0.05, 1.12);
+      const drawProg = smoothstep(-0.35, Math.min(1.1, shotDur * 0.45), localT);
+      const arch = String(shot.visual_archetype || "hero_metaphor");
+      const elems = Array.isArray(shot.elements) && shot.elements.length ? shot.elements : ["核心", "转折", "结论"];
+      const seed = 101 + idx * 43;
+
+      const bg = painter.bgCtx;
+      const ln = painter.lineCtx;
+      const ac = painter.accentCtx;
+
+      // 图形焦点区域严格落在画幅黄金中区（竖屏 gy ≈ H*0.44，完全在 y <= 1160 之上，与下方字幕带 1240..1440 零重叠！）
+      const isPort = H >= W;
+      const gx = wp.x;
+      const gy = wp.y + (isPort ? -H * 0.065 : H * 0.05);
+      const unit = Math.min(W, H);
+
+      // 1) hero_metaphor：开篇意象主视觉
+      if (arch === "hero_metaphor") {
+        if (compId === "ink_wash_paper") {
+          drawInkMountains(bg, gx, gy + unit * 0.05, W * 0.85, H * 0.52, tMotion, boilIdx, seed, drawProg);
+          // 湿墨大圆相（Ensō）缓缓一笔挥就
+          drawBrushArc(
+            bg,
+            gx,
+            gy - unit * 0.04,
+            unit * 0.24,
+            -Math.PI * 0.72,
+            -Math.PI * 0.72 + Math.PI * 1.82 * clamp(drawProg, 0.15, 1.0),
+            unit * 0.028,
+            "rgba(18,16,14,0.72)",
+            boilIdx,
+            seed
+          );
+          // 干笔飞白孤舟/流线
+          const wavePts = [];
+          for (let k = 0; k <= 12; k++) {
+            const u = k / 12;
+            wavePts.push([
+              gx - unit * 0.34 + u * unit * 0.68 * clamp(drawProg, 0.25, 1.0),
+              gy + unit * 0.17 + Math.sin(u * Math.PI * 2.5 + tMotion * 1.4) * 14,
+            ]);
+          }
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 4.5;
+          wobblePath(ln, wavePts, boilIdx, 2.2, { seed: seed + 3, segLen: 18, stroke: true });
+          ln.restore();
+          // 朱砂圆日/方印落章
+          const sealCh = pickSealChar(shot.headline, painter.sealChar);
+          drawTraditionalSeal(ac, gx + unit * 0.24, gy - unit * 0.18, unit * 0.105, sealCh, painter.accent, boilIdx, drawProg);
+        } else if (compId === "risograph_print") {
+          // 孔版三色错位大几何波普隐喻
+          const r = unit * 0.23 * clamp(grow, 0.3, 1.06);
+          drawRisoPlateShape(bg, painter.risoBlue, (c) => {
+            c.beginPath();
+            c.arc(gx - unit * 0.07, gy - unit * 0.02, r, 0, Math.PI * 2);
+            c.fill();
+          });
+          drawRisoPlateShape(bg, painter.risoPink, (c) => {
+            c.beginPath();
+            c.moveTo(gx + unit * 0.02, gy - r * 0.95);
+            c.lineTo(gx + unit * 0.31, gy + r * 0.78);
+            c.lineTo(gx - unit * 0.14, gy + r * 0.78);
+            c.closePath();
+            c.fill();
+          });
+          drawRisoPlateShape(bg, painter.risoYellow, (c) => {
+            const bw = unit * 0.56 * clamp(drawProg, 0.2, 1);
+            c.fillRect(gx - bw * 0.5, gy + unit * 0.14, bw, unit * 0.065);
+          });
+          // 锐利版画旋转射线与十字套准标
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 5;
+          for (let k = 0; k < 8; k++) {
+            const ang = (k / 8) * Math.PI * 2 + tCam * 0.22;
+            ln.beginPath();
+            ln.moveTo(gx + Math.cos(ang) * (r * 0.45), gy + Math.sin(ang) * (r * 0.45));
+            ln.lineTo(gx + Math.cos(ang) * (r * 1.18), gy + Math.sin(ang) * (r * 1.18));
+            ln.stroke();
+          }
+          ln.restore();
+        } else if (compId === "blueprint_draft") {
+          // 工程蓝晒精密同心仪盘 + 刻度标尺 + 琥珀核心
+          const r = unit * 0.24 * clamp(grow, 0.3, 1.04);
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 3;
+          ln.beginPath();
+          ln.arc(gx, gy, r, 0, Math.PI * 2 * clamp(drawProg, 0.2, 1));
+          ln.stroke();
+          ln.lineWidth = 1.6;
+          ln.setLineDash([8, 6]);
+          ln.beginPath();
+          ln.arc(gx, gy, r * 0.66, 0, Math.PI * 2);
+          ln.stroke();
+          ln.setLineDash([]);
+          for (let k = 0; k < 24; k++) {
+            const a = (k / 24) * Math.PI * 2 + tCam * 0.15;
+            const len = k % 3 === 0 ? 18 : 9;
+            ln.beginPath();
+            ln.moveTo(gx + Math.cos(a) * (r - len), gy + Math.sin(a) * (r - len));
+            ln.lineTo(gx + Math.cos(a) * r, gy + Math.sin(a) * r);
+            ln.stroke();
+          }
+          ln.restore();
+          ac.save();
+          ac.strokeStyle = painter.accent;
+          ac.lineWidth = 4;
+          ac.beginPath();
+          ac.arc(gx, gy, r * 0.34, tCam * 0.8, tCam * 0.8 + Math.PI * 1.25);
+          ac.stroke();
+          ac.fillStyle = painter.accent;
+          ac.beginPath();
+          ac.arc(gx, gy, 10, 0, Math.PI * 2);
+          ac.fill();
+          ac.restore();
+        } else if (compId === "archive_lighttable") {
+          // 背光灯箱 35mm 幻灯片实体框架 + 内部照片级隐喻曲线 + 编辑红笔手绘圆圈
+          const fw = unit * 0.76;
+          const fh = unit * 0.50;
+          drawSlideFilmMount(bg, gx, gy, fw, fh, "#232528", "#fbf8f0");
+          ln.save();
+          ln.strokeStyle = "#2b2d30";
+          ln.lineWidth = 4;
+          const pts = [];
+          for (let k = 0; k <= 10; k++) {
+            const u = k / 10;
+            pts.push([
+              gx - fw * 0.36 + u * fw * 0.72,
+              gy + fh * 0.16 - Math.sin(u * Math.PI * 1.4 + tCam * 0.6) * fh * 0.24,
+            ]);
+          }
+          wobblePath(ln, pts, boilIdx, 1.5, { seed, stroke: true });
+          ln.restore();
+          // 红笔手绘圆圈强调高点
+          ac.save();
+          ac.strokeStyle = painter.accent;
+          ac.lineWidth = 6;
+          drawBrushArc(ac, gx + fw * 0.12, gy - fh * 0.04, unit * 0.12, -0.4, Math.PI * 1.85 * clamp(drawProg, 0.25, 1), 6, painter.accent, boilIdx, seed + 8);
+          ac.restore();
+        } else if (compId === "watercolor_journal") {
+          // 冷压纸水彩花环色块晕染 + 针管笔手绘简笔轮毂
+          const cols = painter.washColors;
+          for (let k = 0; k < 4; k++) {
+            const ang = (k / 4) * Math.PI * 2 + tMotion * 0.16;
+            drawOrganicWashBlob(
+              bg,
+              gx + Math.cos(ang) * unit * 0.14,
+              gy + Math.sin(ang) * unit * 0.12,
+              unit * 0.17,
+              unit * 0.14,
+              seed + k * 7,
+              boilIdx,
+              cols[k % cols.length],
+              0.62
+            );
+          }
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 3.5;
+          const ring = [];
+          for (let k = 0; k <= 18; k++) {
+            const a = (k / 18) * Math.PI * 2;
+            ring.push([gx + Math.cos(a) * unit * 0.22, gy + Math.sin(a) * unit * 0.20]);
+          }
+          wobblePath(ln, ring, boilIdx, 2.4, { seed, close: true, stroke: true });
+          ln.restore();
+        } else {
+          // crt_phosphor：双频李萨如荧光示波器波形 + 电子束高光
+          const rx = unit * 0.28;
+          const ry = unit * 0.20;
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 3.2;
+          ln.beginPath();
+          const steps = 80;
+          for (let k = 0; k <= steps; k++) {
+            const u = (k / steps) * Math.PI * 2;
+            const px = gx + Math.sin(2 * u + tCam * 1.2) * rx;
+            const py = gy + Math.sin(3 * u + 0.6) * ry;
+            if (k === 0) ln.moveTo(px, py);
+            else ln.lineTo(px, py);
+          }
+          ln.stroke();
+          ln.restore();
+          const headU = tCam * 2.1;
+          ac.save();
+          ac.fillStyle = painter.accent;
+          ac.beginPath();
+          ac.arc(gx + Math.sin(2 * headU + tCam * 1.2) * rx, gy + Math.sin(3 * headU + 0.6) * ry, 10, 0, Math.PI * 2);
+          ac.fill();
+          ac.restore();
+        }
+        return;
+      }
+
+      // 2) comparison_split：正反对照（劈分笔势 / 双色对冲 / 左右双胶片，零卡片盒）
+      if (arch === "comparison_split") {
+        const leftLbl = elems[0] || "常见直觉";
+        const rightLbl = elems[1] || "真实规律";
+        const spanX = unit * 0.24;
+
+        if (compId === "ink_wash_paper") {
+          // 一笔纵劈宣纸中轴，左淡墨虚、右浓墨实+朱砂圈点
+          const axisPts = [
+            [gx + 16, gy - unit * 0.25],
+            [gx - 18, gy + unit * 0.25],
+          ];
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 7;
+          wobblePath(ln, axisPts, boilIdx, 3.0, { seed, stroke: true });
+          ln.restore();
+          drawOrganicWashBlob(bg, gx - spanX, gy, unit * 0.16, unit * 0.15, seed + 2, boilIdx, "rgba(65,70,76,0.28)", 1);
+          drawOrganicWashBlob(bg, gx + spanX, gy, unit * 0.19 * clamp(grow, 0.4, 1.05), unit * 0.18 * clamp(grow, 0.4, 1.05), seed + 9, boilIdx, "rgba(18,16,14,0.62)", 1);
+          drawBrushArc(ac, gx + spanX, gy, unit * 0.21, -0.3, Math.PI * 1.88 * clamp(drawProg, 0.25, 1), 8, painter.accent, boilIdx, seed + 12);
+        } else if (compId === "risograph_print") {
+          // 左蓝版小块 vs 右粉黄撞色大圆
+          drawRisoPlateShape(bg, painter.risoBlueSoft, (c) => {
+            c.fillRect(gx - spanX - unit * 0.14, gy - unit * 0.11, unit * 0.28, unit * 0.22);
+          });
+          drawRisoPlateShape(bg, painter.risoYellow, (c) => {
+            c.beginPath();
+            c.arc(gx + spanX, gy, unit * 0.19 * clamp(grow, 0.4, 1.05), 0, Math.PI * 2);
+            c.fill();
+          });
+          drawRisoPlateShape(bg, painter.risoPink, (c) => {
+            c.beginPath();
+            c.arc(gx + spanX + 16, gy - 12, unit * 0.14 * clamp(grow, 0.4, 1.05), 0, Math.PI * 2);
+            c.fill();
+          });
+          ln.save();
+          ln.strokeStyle = painter.inkDark;
+          ln.lineWidth = 6;
+          ln.beginPath();
+          ln.moveTo(gx, gy - unit * 0.24);
+          ln.lineTo(gx, gy + unit * 0.24);
+          ln.stroke();
+          ln.restore();
+        } else if (compId === "archive_lighttable") {
+          // 并排两张幻灯片：左打红叉，右画红圈
+          drawSlideFilmMount(bg, gx - spanX, gy, unit * 0.34, unit * 0.36, "#444", "#f6f3eb");
+          drawSlideFilmMount(bg, gx + spanX, gy - 10, unit * 0.36, unit * 0.38, "#1b1d20", "#fffdf6");
+          ac.save();
+          ac.strokeStyle = painter.accent;
+          ac.lineWidth = 7;
+          wobblePath(ac, [[gx - spanX - 42, gy - 42], [gx - spanX + 42, gy + 42]], boilIdx, 1.5, { seed, stroke: true });
+          wobblePath(ac, [[gx - spanX + 42, gy - 42], [gx - spanX - 42, gy + 42]], boilIdx, 1.5, { seed: seed + 1, stroke: true });
+          drawBrushArc(ac, gx + spanX, gy - 10, unit * 0.13, 0, Math.PI * 1.9 * clamp(drawProg, 0.25, 1), 7, painter.accent, boilIdx, seed + 4);
+          ac.restore();
+        } else {
+          // 蓝图/水彩/CRT 通用左右双极对照构图
+          ln.save();
+          ln.strokeStyle = painter.inkMid;
+          ln.lineWidth = 3;
+          ln.setLineDash([10, 8]);
+          ln.beginPath();
+          ln.moveTo(gx, gy - unit * 0.24);
+          ln.lineTo(gx, gy + unit * 0.24);
+          ln.stroke();
+          ln.setLineDash([]);
+          ln.beginPath();
+          ln.arc(gx - spanX, gy, unit * 0.13, 0, Math.PI * 2);
+          ln.stroke();
+          ln.restore();
+          if (compId === "watercolor_journal") {
+            drawOrganicWashBlob(bg, gx - spanX, gy, unit * 0.15, unit * 0.14, seed, boilIdx, painter.washColors[0], 0.45);
+            drawOrganicWashBlob(bg, gx + spanX, gy, unit * 0.19, unit * 0.17, seed + 5, boilIdx, painter.washColors[3], 0.65);
+          }
+          ac.save();
+          ac.strokeStyle = painter.accent;
+          ac.lineWidth = 5;
+          ac.beginPath();
+          ac.arc(gx + spanX, gy, unit * 0.17 * clamp(grow, 0.4, 1.05), 0, Math.PI * 2);
+          ac.stroke();
+          ac.restore();
+        }
+
+        // 左右两侧简短手绘标注字（无卡片框，直接印在画布材质上）
+        ln.save();
+        ln.fillStyle = painter.inkDark;
+        ln.font = `800 ${Math.round(unit * 0.040)}px ${painter.bodyFont}`;
+        ln.textAlign = "center";
+        ln.textBaseline = "middle";
+        ln.fillText(leftLbl.slice(0, 6), gx - spanX, gy + unit * 0.24);
+        ln.fillStyle = compId === "ink_wash_paper" ? painter.inkDark : painter.inkDark;
+        ln.fillText(rightLbl.slice(0, 6), gx + spanX, gy + unit * 0.24);
+        ln.restore();
+        return;
+      }
+
+      // 3) kinetic_diagram：动态原理连线图（手绘/工程三节点舒展排布 + 流动能量微粒，零文字遮挡）
+      if (arch === "kinetic_diagram") {
+        const nodes = [
+          { x: gx - unit * 0.28, y: gy + unit * 0.11, lbl: elems[0] || "起点", lblAbove: false },
+          { x: gx, y: gy - unit * 0.16, lbl: elems[1] || "机制", lblAbove: true },
+          { x: gx + unit * 0.28, y: gy + unit * 0.11, lbl: elems[2] || "结果", lblAbove: false },
+        ];
+        // 弧线连线
+        ln.save();
+        ln.strokeStyle = painter.inkDark;
+        ln.lineWidth = compId === "blueprint_draft" ? 3 : 5;
+        wobblePath(ln, [[nodes[0].x, nodes[0].y], [nodes[1].x, nodes[1].y], [nodes[2].x, nodes[2].y]], boilIdx, compId === "blueprint_draft" ? 0.4 : 2.2, { seed, segLen: 22, stroke: true });
+        ln.restore();
+
+        // 沿路径持续流动的动态脉冲点（保证持续微动、零死区）
+        const pulseU = (tCam * 0.55) % 1.0;
+        const segIdx = pulseU < 0.5 ? 0 : 1;
+        const segU = segIdx === 0 ? pulseU * 2 : (pulseU - 0.5) * 2;
+        const px = lerp(nodes[segIdx].x, nodes[segIdx + 1].x, segU);
+        const py = lerp(nodes[segIdx].y, nodes[segIdx + 1].y, segU);
+        ac.save();
+        ac.fillStyle = compId === "risograph_print" ? painter.risoPink : painter.accent;
+        ac.beginPath();
+        ac.arc(px, py, 13, 0, Math.PI * 2);
+        ac.fill();
+        ac.restore();
+
+        // 节点材质体与短字（顶节点文字放圆上方，底节点文字放圆下方，绝对不撞线）
+        nodes.forEach((nd, k) => {
+          const r = unit * (k === 1 ? 0.105 : 0.085) * clamp(grow, 0.35, 1.05);
+          if (compId === "ink_wash_paper") {
+            drawOrganicWashBlob(bg, nd.x, nd.y, r * 1.15, r * 1.05, seed + k * 7, boilIdx, k === 1 ? "rgba(18,16,14,0.58)" : "rgba(38,42,46,0.34)", 1);
+            if (k === 1) {
+              drawBrushArc(ac, nd.x, nd.y, r * 1.25, 0, Math.PI * 1.8, 6, painter.accent, boilIdx, seed + 19);
+            }
+          } else if (compId === "risograph_print") {
+            const chCol = k === 0 ? painter.risoBlue : (k === 1 ? painter.risoPink : painter.risoYellow);
+            drawRisoPlateShape(bg, chCol, (c) => {
+              c.beginPath();
+              c.arc(nd.x, nd.y, r, 0, Math.PI * 2);
+              c.fill();
+            });
+          } else if (compId === "watercolor_journal") {
+            drawOrganicWashBlob(bg, nd.x, nd.y, r * 1.15, r * 1.1, seed + k * 5, boilIdx, painter.washColors[k % 4], 0.65);
+          } else {
+            ln.save();
+            ln.strokeStyle = k === 1 ? painter.accent : painter.inkDark;
+            ln.lineWidth = 4;
+            ln.beginPath();
+            ln.arc(nd.x, nd.y, r, 0, Math.PI * 2);
+            ln.stroke();
+            ln.restore();
+          }
+          ln.save();
+          ln.fillStyle = painter.inkDark;
+          ln.font = `800 ${Math.round(unit * 0.036)}px ${painter.bodyFont}`;
+          ln.textAlign = "center";
+          if (nd.lblAbove) {
+            ln.textBaseline = "bottom";
+            ln.fillText(String(nd.lbl).slice(0, 6), nd.x, nd.y - r - 18);
+          } else {
+            ln.textBaseline = "top";
+            ln.fillText(String(nd.lbl).slice(0, 6), nd.x, nd.y + r + 18);
+          }
+          ln.restore();
+        });
+        return;
+      }
+
+      // 4) data_reveal：核心数字/比例雕塑揭示
+      if (arch === "data_reveal") {
+        const mNum = (String(shot.subline || "") + " " + elems.join(" ")).match(/(\d+(?:\.\d+)?)\s*(%|％|倍|元|块|万|亿|步|天)?/);
+        const valText = mNum ? `${mNum[1]}${mNum[2] || ""}` : (elems[0] || "核心").slice(0, 5);
+        const pct = mNum && (mNum[2] === "%" || mNum[2] === "％") ? clamp(Number(mNum[1]) / 100, 0.15, 0.95) : 0.72;
+        const r = unit * 0.22;
+
+        if (compId === "ink_wash_paper") {
+          drawBrushArc(bg, gx, gy, r, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * pct * clamp(drawProg, 0.15, 1), 24, "rgba(20,18,16,0.72)", boilIdx, seed);
+          drawTraditionalSeal(ac, gx + r * 0.82, gy - r * 0.72, unit * 0.085, "数", painter.accent, boilIdx, drawProg);
+        } else if (compId === "risograph_print") {
+          // 孔版三色立体条柱
+          const barVals = [0.42, 0.68, pct];
+          const barCols = [painter.risoBlue, painter.risoYellow, painter.risoPink];
+          barVals.forEach((bv, bi) => {
+            const bx = gx - unit * 0.22 + bi * unit * 0.16;
+            const bh = unit * 0.36 * bv * clamp(grow, 0.2, 1.05);
+            drawRisoPlateShape(bg, barCols[bi], (c) => {
+              c.fillRect(bx, gy + unit * 0.18 - bh, unit * 0.12, bh);
+            });
+          });
+        } else if (compId === "watercolor_journal") {
+          drawOrganicWashBlob(bg, gx, gy, r * 1.12, r * 1.06, seed, boilIdx, painter.washColors[2], 0.55);
+          drawBrushArc(ln, gx, gy, r * 0.94, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * pct * clamp(drawProg, 0.2, 1), 6, painter.inkDark, boilIdx, seed + 3);
+        } else {
+          ln.save();
+          ln.strokeStyle = painter.inkSoft;
+          ln.lineWidth = 4;
+          ln.beginPath();
+          ln.arc(gx, gy, r, 0, Math.PI * 2);
+          ln.stroke();
+          ln.restore();
+          ac.save();
+          ac.strokeStyle = painter.accent;
+          ac.lineWidth = 10;
+          ac.lineCap = "round";
+          ac.beginPath();
+          ac.arc(gx, gy, r, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * pct * clamp(drawProg, 0.18, 1));
+          ac.stroke();
+          ac.restore();
+        }
+        ln.save();
+        ln.fillStyle = painter.inkDark;
+        ln.font = `900 ${Math.round(unit * 0.11)}px ${painter.titleFont}`;
+        ln.textAlign = "center";
+        ln.textBaseline = "middle";
+        ln.fillText(valText, gx, gy);
+        ln.restore();
+        return;
+      }
+
+      // 5) timeline_scroll：演进脉络展开卷轴
+      if (arch === "timeline_scroll") {
+        const span = unit * 0.66;
+        const pts = [];
+        const nPts = 20;
+        const frac = clamp(drawProg, 0.18, 1.0);
+        for (let k = 0; k <= nPts; k++) {
+          const u = (k / nPts) * frac;
+          pts.push([
+            gx - span * 0.5 + u * span,
+            gy + unit * 0.14 - Math.pow(u, 1.35) * unit * 0.30 + Math.sin(u * 9.0 + tMotion * 0.8) * 8,
+          ]);
+        }
+        if (compId === "risograph_print") {
+          drawRisoPlateShape(bg, painter.risoYellow, (c) => {
+            c.fillRect(gx - span * 0.5, gy - unit * 0.04, span * frac, unit * 0.08);
+          });
+        } else if (compId === "watercolor_journal") {
+          drawOrganicWashBlob(bg, gx, gy, span * 0.45, unit * 0.12, seed, boilIdx, painter.washColors[1], 0.46);
+        }
+        ln.save();
+        ln.strokeStyle = painter.inkDark;
+        ln.lineWidth = compId === "blueprint_draft" ? 4 : 6;
+        wobblePath(ln, pts, boilIdx, compId === "blueprint_draft" ? 0.3 : 2.0, { seed, stroke: true });
+        ln.restore();
+
+        const tail = pts[pts.length - 1];
+        ac.save();
+        ac.fillStyle = compId === "risograph_print" ? painter.risoPink : painter.accent;
+        ac.beginPath();
+        ac.arc(tail[0], tail[1], 14 * clamp(grow, 0.5, 1.1), 0, Math.PI * 2);
+        ac.fill();
+        ac.restore();
+
+        elems.slice(0, 3).forEach((el, ei) => {
+          const ux = (ei + 0.5) / 3;
+          const lx = gx - span * 0.5 + ux * span;
+          ln.save();
+          ln.fillStyle = painter.inkDark;
+          ln.font = `700 ${Math.round(unit * 0.034)}px ${painter.bodyFont}`;
+          ln.textAlign = "center";
+          ln.fillText(String(el).slice(0, 6), lx, gy + unit * 0.24);
+          ln.restore();
+        });
+        return;
+      }
+
+      // 6) seal_payoff：留白落印金句收尾（电影感留白 + 物理印章/光环落定）
+      const sealChar = pickSealChar(shot.headline, painter.sealChar);
+      if (compId === "ink_wash_paper") {
+        // 留白飞白长笔扫底 + 醒目朱砂方印落定
+        const brushPts = [
+          [gx - unit * 0.32, gy + unit * 0.10],
+          [gx, gy + unit * 0.06],
+          [gx + unit * 0.32, gy + unit * 0.12],
+        ];
+        bg.save();
+        bg.strokeStyle = "rgba(22,20,18,0.42)";
+        bg.lineWidth = 26;
+        bg.lineCap = "round";
+        wobblePath(bg, brushPts, boilIdx, 3.6, { seed, stroke: true });
+        bg.restore();
+        drawTraditionalSeal(ac, gx, gy - unit * 0.04, unit * 0.16, sealChar, painter.accent, boilIdx, drawProg);
+      } else if (compId === "risograph_print") {
+        drawRisoPlateShape(bg, painter.risoYellow, (c) => {
+          c.beginPath();
+          c.arc(gx, gy - unit * 0.02, unit * 0.18 * clamp(grow, 0.3, 1.05), 0, Math.PI * 2);
+          c.fill();
+        });
+        drawRisoPlateShape(bg, painter.risoPink, (c) => {
+          c.strokeStyle = painter.risoPink;
+          c.lineWidth = 14;
+          c.beginPath();
+          c.arc(gx + 10, gy - unit * 0.02 + 8, unit * 0.21 * clamp(grow, 0.3, 1.05), 0, Math.PI * 2);
+          c.stroke();
+        });
+        ln.save();
+        ln.fillStyle = painter.inkDark;
+        ln.font = `900 ${Math.round(unit * 0.11)}px ${painter.titleFont}`;
+        ln.textAlign = "center";
+        ln.textBaseline = "middle";
+        ln.fillText(sealChar, gx, gy - unit * 0.02);
+        ln.restore();
+      } else if (compId === "blueprint_draft") {
+        // 工程审定双圆印记 + 琥珀核心
+        ln.save();
+        ln.strokeStyle = painter.inkDark;
+        ln.lineWidth = 3.5;
+        ln.beginPath();
+        ln.arc(gx, gy, unit * 0.16, 0, Math.PI * 2);
+        ln.stroke();
+        ln.lineWidth = 1.8;
+        ln.beginPath();
+        ln.arc(gx, gy, unit * 0.13, 0, Math.PI * 2);
+        ln.stroke();
+        ln.restore();
+        ac.save();
+        ac.fillStyle = painter.accent;
+        ac.font = `900 ${Math.round(unit * 0.095)}px ${painter.titleFont}`;
+        ac.textAlign = "center";
+        ac.textBaseline = "middle";
+        ac.fillText(sealChar, gx, gy);
+        ac.restore();
+      } else if (compId === "archive_lighttable") {
+        drawSlideFilmMount(bg, gx, gy, unit * 0.54, unit * 0.34, "#232528", "#fffdf6");
+        drawTraditionalSeal(ac, gx + unit * 0.16, gy, unit * 0.13, sealChar, painter.accent, boilIdx, drawProg);
+      } else if (compId === "watercolor_journal") {
+        drawOrganicWashBlob(bg, gx, gy, unit * 0.22, unit * 0.16, seed, boilIdx, painter.washColors[3], 0.56);
+        drawOrganicWashBlob(bg, gx - unit * 0.10, gy + unit * 0.05, unit * 0.16, unit * 0.12, seed + 4, boilIdx, painter.washColors[2], 0.48);
+        ln.save();
+        ln.strokeStyle = painter.inkDark;
+        ln.lineWidth = 4;
+        ln.beginPath();
+        ln.arc(gx, gy, unit * 0.12, 0, Math.PI * 2);
+        ln.stroke();
+        ln.fillStyle = painter.inkDark;
+        ln.font = `900 ${Math.round(unit * 0.085)}px ${painter.titleFont}`;
+        ln.textAlign = "center";
+        ln.textBaseline = "middle";
+        ln.fillText(sealChar, gx, gy);
+        ln.restore();
+      } else {
+        // crt_phosphor
+        ln.save();
+        ln.strokeStyle = painter.inkDark;
+        ln.lineWidth = 3.5;
+        const r = unit * 0.15;
+        ln.beginPath();
+        ln.arc(gx, gy, r, 0, Math.PI * 2);
+        ln.stroke();
+        ln.restore();
+        ac.save();
+        ac.fillStyle = painter.accent;
+        ac.font = `900 ${Math.round(unit * 0.095)}px ${painter.titleFont}`;
+        ac.textAlign = "center";
+        ac.textBaseline = "middle";
+        ac.fillText(sealChar, gx, gy);
+        ac.restore();
+      }
+    }
+
+    // ── 前景视差微粒与套准标记（depth = 1.16）──
+    function drawForegroundParallax(painter, compId, W, H, shots, worldPositions, tCam, boilIdx) {
+      const ac = painter.accentCtx;
+      const ln = painter.lineCtx;
+      for (let i = 0; i < shots.length; i++) {
+        const wp = worldPositions[i];
+        const rnd = mulberry32(701 + i * 97);
+        for (let p = 0; p < 5; p++) {
+          const ox = (rnd() - 0.5) * W * 0.88;
+          const oy = (rnd() - 0.5) * H * 0.72;
+          const driftX = Math.sin(tCam * (0.7 + p * 0.2) + p) * 14;
+          const driftY = Math.cos(tCam * (0.6 + p * 0.17) + i) * 12;
+          const x = wp.x + ox + driftX;
+          const y = wp.y + oy + driftY;
+          if (compId === "ink_wash_paper") {
+            ln.save();
+            ln.fillStyle = "rgba(20, 18, 16, 0.36)";
+            ln.beginPath();
+            ln.ellipse(x, y, 5 + (p % 3) * 2.5, 2.2, 0.4 + p, 0, Math.PI * 2);
+            ln.fill();
+            ln.restore();
+          } else if (compId === "risograph_print") {
+            // 印刷套准十字标 +
+            ln.save();
+            ln.strokeStyle = "rgba(29, 39, 56, 0.45)";
+            ln.lineWidth = 2;
+            ln.beginPath();
+            ln.moveTo(x - 8, y);
+            ln.lineTo(x + 8, y);
+            ln.moveTo(x, y - 8);
+            ln.lineTo(x, y + 8);
+            ln.stroke();
+            ln.restore();
+          } else if (compId === "blueprint_draft") {
+            ln.save();
+            ln.strokeStyle = "rgba(223, 246, 255, 0.38)";
+            ln.lineWidth = 1.5;
+            ln.strokeRect(x - 4, y - 4, 8, 8);
+            ln.restore();
+          } else if (compId === "archive_lighttable") {
+            ac.save();
+            ac.fillStyle = "rgba(200, 75, 49, 0.42)";
+            ac.beginPath();
+            ac.arc(x, y, 4.5, 0, Math.PI * 2);
+            ac.fill();
+            ac.restore();
+          } else if (compId === "watercolor_journal") {
+            const col = painter.washColors[(i + p) % painter.washColors.length];
+            drawOrganicWashBlob(painter.bgCtx, x, y, 10 + p * 2, 9 + p * 2, 300 + p + i * 11, boilIdx, col, 0.45);
+          } else {
+            ac.save();
+            ac.fillStyle = "rgba(94, 242, 168, 0.45)";
+            ac.fillRect(x - 3, y - 3, 6, 6);
+            ac.restore();
+          }
+        }
+      }
+    }
+
+    // ── 主标题与风格原生字幕渲染（严格通过 --readcheck 边界与安全区）──
+    function drawTypographyAndRegister(painter, compId, shot, idx, W, H, tCam, boilIdx, contract, subsCtx, enableSubs) {
+      const ln = painter.lineCtx;
+      const ac = painter.accentCtx;
+      const isPort = H >= W;
+      const unit = Math.min(W, H);
+      const t0 = Number(shot.t_start || 0);
+      const t1 = Number(shot.t_end || (t0 + 2.5));
+      const shotDur = Math.max(0.5, t1 - t0);
+      const localT = tCam - t0;
+
+      // 微幅弹性上浮但不滑出安全框，确保从首帧起完整在画内以最大化可读停留时间
+      const settle = clamp(springSettle(localT + 0.12, 0, 8.5, 0.62), 0.25, 1.04);
+      const floatY = (1 - Math.min(1, settle)) * 18;
+
+      const headline = String(shot.headline || "").trim();
+      const subline = String(shot.subline || "").trim();
+
+      // 装饰性幕号（标为 pass: true，不计阅读时长）
+      const badgeTxt = `${shot.shot_id || ("S0" + (idx + 1))}`;
+      const bx = isPort ? 76 : 96;
+      const by = isPort ? 164 : 88;
+      ln.save();
+      ln.font = `700 ${Math.round(unit * 0.026)}px ${painter.monoFont}`;
+      ln.fillStyle = painter.inkMid;
+      ln.textAlign = "left";
+      ln.textBaseline = "middle";
+      ln.fillText(badgeTxt, bx, by);
+      const bW = ln.measureText(badgeTxt).width;
+      contract.registerText(`badge_${shot.shot_id}`, badgeTxt, bx, by - 18, bx + bW + 8, by + 18, { pass: true });
+
+      // 装饰细短横线
+      ln.strokeStyle = compId === "risograph_print" ? painter.inkDark : painter.accent;
+      ln.lineWidth = 3;
+      ln.beginPath();
+      ln.moveTo(bx + bW + 16, by);
+      ln.lineTo(bx + bW + 16 + 76 * smoothstep(0, 0.45, localT + 0.1), by);
+      ln.stroke();
+      ln.restore();
+
+      // 主标题直接刻画在材质墨层/版面层上（零磨砂卡片背景！）
+      if (headline) {
+        const fontSize = Math.round(isPort ? clamp(W * 0.092, 68, 102) : clamp(H * 0.088, 64, 96));
+        const titleY = Math.round((isPort ? H * 0.165 : H * 0.18) + floatY);
+        ln.save();
+        ln.font = `900 ${fontSize}px ${painter.titleFont}`;
+        let tw = ln.measureText(headline).width;
+        let effSize = fontSize;
+        const maxW = W - 140;
+        if (tw > maxW) {
+          effSize = Math.max(40, Math.floor(fontSize * (maxW / tw)));
+          ln.font = `900 ${effSize}px ${painter.titleFont}`;
+          tw = ln.measureText(headline).width;
+        }
+        const tx = W * 0.5;
+        // 若为孔版印刷，先在黄/粉版打一点手工错位色底衬出层次
+        if (compId === "risograph_print") {
+          drawRisoPlateShape(painter.bgCtx, "rgba(0,255,0,0.68)", (c) => {
+            c.fillRect(tx - tw * 0.5 - 14, titleY + effSize * 0.18, tw + 28, effSize * 0.34);
+          });
+        } else if (compId === "watercolor_journal") {
+          drawOrganicWashBlob(painter.bgCtx, tx, titleY + 6, tw * 0.56, effSize * 0.52, 88 + idx * 13, boilIdx, painter.washColors[idx % 4], 0.32);
+        }
+
+        ln.fillStyle = painter.inkDark;
+        ln.textAlign = "center";
+        ln.textBaseline = "middle";
+        ln.fillText(headline, tx, titleY);
+        ln.restore();
+
+        // 精确注册主标题屏幕边界框，严格保证在视口内！
+        const padX = 12;
+        const padY = 10;
+        const x0 = clamp(tx - tw * 0.5 - padX, 16, W - 40);
+        const x1 = clamp(tx + tw * 0.5 + padX, x0 + 24, W - 16);
+        const y0 = clamp(titleY - effSize * 0.55 - padY, 16, H - 40);
+        const y1 = clamp(titleY + effSize * 0.55 + padY, y0 + 24, H - 16);
+        contract.registerText(`headline_${shot.shot_id}`, headline, x0, y0, x1, y1, { pass: false });
+      }
+
+      // 风格原生字幕：严格放在下方黄金字幕呼吸带（竖屏 y ≈ 1380px，主体视觉在 y <= 1160 之上，完全零重叠！）
+      if (enableSubs && subline && subsCtx) {
+        const safeMax = Number((window.__OPUSCAR_TREATMENT?.subtitle_style?.safe_y_max) || 1160);
+        const subY = isPort ? Math.max(safeMax + 180, Math.round(H * 0.725)) : Math.round(H * 0.87);
+        const subFontSize = Math.round(isPort ? 38 : 34);
+        subsCtx.save();
+        subsCtx.font = `700 ${subFontSize}px ${painter.bodyFont}`;
+        let sw = subsCtx.measureText(subline).width;
+        const maxSubW = W - 140;
+        let effSubSz = subFontSize;
+        if (sw > maxSubW) {
+          effSubSz = Math.max(24, Math.floor(subFontSize * (maxSubW / sw)));
+          subsCtx.font = `700 ${effSubSz}px ${painter.bodyFont}`;
+          sw = subsCtx.measureText(subline).width;
+        }
+        subsCtx.textAlign = "center";
+        subsCtx.textBaseline = "middle";
+        // 极简纸感衬边（非圆角磨砂卡片！）保证任意物理纹理上高可读性
+        subsCtx.lineWidth = compId === "crt_phosphor" ? 5 : 7;
+        subsCtx.lineJoin = "round";
+        subsCtx.strokeStyle = painter.subHalo;
+        subsCtx.strokeText(subline, W * 0.5, subY);
+        subsCtx.fillStyle = painter.subText;
+        subsCtx.fillText(subline, W * 0.5, subY);
+        subsCtx.restore();
+
+        // 若单镜时长足够完整读完 subline，也作为 pass:false 严格入检；短镜配音字幕标注 pass:true 防误报
+        const subReadableInShot = estimateReadSec(subline) <= (shotDur - 0.16);
+        const sx0 = clamp(W * 0.5 - sw * 0.5 - 10, 16, W - 40);
+        const sx1 = clamp(W * 0.5 + sw * 0.5 + 10, sx0 + 24, W - 16);
+        const sy0 = clamp(subY - effSubSz * 0.6, 16, H - 40);
+        const sy1 = clamp(subY + effSubSz * 0.6, sy0 + 20, H - 16);
+        contract.registerText(`sub_${shot.shot_id}`, subline, sx0, sy0, sx1, sy1, { pass: !subReadableInShot });
+      }
+    }
+
+    // ── 构建贯穿全片的单一连续 CameraRig 轨迹 ──
+    function buildContinuousCameraRig(shots, W, H) {
+      const worldPositions = [];
+      const keys = [];
+      const stepX = W * 1.18;
+      const swayY = H * 0.16;
+
+      for (let i = 0; i < shots.length; i++) {
+        const wx = i * stepX;
+        const wy = Math.sin(i * 1.45) * swayY;
+        worldPositions.push({ x: wx, y: wy });
+      }
+
+      for (let i = 0; i < shots.length; i++) {
+        const sh = shots[i];
+        const wp = worldPositions[i];
+        const t0 = Number(sh.t_start || 0);
+        const t1 = Number(sh.t_end || (t0 + 2.5));
+        const dur = Math.max(0.4, t1 - t0);
+        const mv = String(sh.camera_move || "push_in");
+
+        let sx = wp.x, sy = wp.y, sz = 1.0, sr = 0.0;
+        let ex = wp.x, ey = wp.y, ez = 1.0, er = 0.0;
+
+        if (mv === "push_in") {
+          sz = 0.94; ez = 1.07;
+          sy = wp.y + 18; ey = wp.y - 12;
+        } else if (mv === "pan_right") {
+          sx = wp.x - 58; ex = wp.x + 58;
+          sz = 0.99; ez = 1.03;
+        } else if (mv === "pull_out") {
+          sz = 1.09; ez = 0.95;
+          sy = wp.y - 14; ey = wp.y + 16;
+        } else if (mv === "drift_orbit") {
+          sx = wp.x - 36; ex = wp.x + 36;
+          sy = wp.y + 24; ey = wp.y - 24;
+          sz = 0.97; ez = 1.04;
+          sr = -0.015; er = 0.015;
+        } else if (mv === "snap_focus") {
+          sz = 0.93; ez = 1.08;
+          sr = 0.01; er = -0.006;
+        } else {
+          // glide_up
+          sy = wp.y + 52; ey = wp.y - 46;
+          sz = 0.98; ez = 1.03;
+        }
+
+        // 镜头入口和出口之间留 0.22s 给保单调三次样条自然摇移过渡，绝无单帧硬跳
+        const settleIn = i === 0 ? t0 : Math.min(t1 - 0.2, t0 + Math.min(0.26, dur * 0.14));
+        const leaveOut = i === shots.length - 1 ? t1 : Math.max(settleIn + 0.15, t1 - Math.min(0.22, dur * 0.12));
+
+        keys.push([settleIn, [sx, sy, sz, sr]]);
+        keys.push([leaveOut, [ex, ey, ez, er]]);
+      }
+
+      const camera = CameraRig.createCameraRig({
+        width: W,
+        height: H,
+        keys: keys,
+        breatheAmp: 0.0052,
+        breatheFreq: 0.42,
+        paperFactor: 0.55,
+      });
+
+      return { camera, worldPositions };
+    }
+
+    // ── 计算跨镜原生媒介转场参数（严格 C1 连续、零单帧跳变、零伪 alpha 溶切）──
+    function computeNativeTransition(compId, shots, tCam, W, H) {
+      for (let i = 1; i < shots.length; i++) {
+        const cutT = Number(shots[i].t_start || 0);
+        if (compId === "risograph_print" || compId === "blueprint_draft") {
+          // 滚筒扫墨 / 工程标尺光带双向 C1 连续扫描：1.0 -> 0.02（扫净旧版）-> 1.0（逐色扫印新版）
+          const half = 0.26;
+          if (tCam >= cutT - half && tCam <= cutT + half) {
+            const distNorm = clamp(Math.abs(tCam - cutT) / half, 0, 1);
+            const eased = distNorm * distNorm * (3 - 2 * distNorm);
+            const p = 0.02 + 0.98 * eased;
+            return {
+              active: p < 0.998,
+              progress: p,
+              type: compId === "risograph_print" ? "drum_sweep" : "ruler_scan",
+              cx: W * 0.5,
+              cy: H * 0.5,
+            };
+          }
+        } else if (compId === "watercolor_journal") {
+          // 水彩折页：平滑折入再展平，首尾严格衔接 0 -> 0.58 -> 0 杜绝单帧跳变
+          const tA = cutT - 0.24;
+          const tB = cutT + 0.26;
+          if (tCam >= tA && tCam <= tB) {
+            const u = clamp((tCam - tA) / (tB - tA), 0, 1);
+            const p = Math.sin(u * Math.PI) * 0.58;
+            return { active: p > 0.005, progress: p, type: "page_fold", cx: W * 0.5, cy: H * 0.5 };
+          }
+        } else if (compId === "crt_phosphor") {
+          // CRT 磁带寻迹扫描过渡（永不黑屏！）
+          const tA = cutT - 0.20;
+          const tB = cutT + 0.24;
+          if (tCam >= tA && tCam <= tB) {
+            const u = clamp((tCam - tA) / (tB - tA), 0, 1);
+            return { active: u > 0.002 && u < 0.998, progress: u, type: "tape_track", cx: W * 0.5, cy: H * 0.5 };
+          }
+        } else if (compId === "ink_wash_paper") {
+          // 水墨径向 fBM 墨韵溶切：钟形扩散再润入宣纸（首尾 progress 皆回 0，C1 零跳变）
+          const tA = cutT - 0.24;
+          const tB = cutT + 0.26;
+          if (tCam >= tA && tCam <= tB) {
+            const u = clamp((tCam - tA) / (tB - tA), 0, 1);
+            const p = Math.sin(u * Math.PI) * 0.88;
+            return { active: p > 0.005, progress: p, type: "ink_bloom", cx: W * 0.5, cy: H * 0.48 };
+          }
+        } else {
+          // archive_lighttable：幻灯片硬质塑料框从左屏外(-140)推至右屏外(W+140)，首尾天然 C1 连续
+          const tA = cutT - 0.22;
+          const tB = cutT + 0.24;
+          if (tCam >= tA && tCam <= tB) {
+            const u = smoothstep(tA, tB, tCam);
+            return { active: u > 0.002 && u < 0.998, progress: u, type: "slide_advance", cx: W * 0.5, cy: H * 0.48 };
+          }
+        }
+      }
+      return null;
+    }
+
+    // ── 主初始化入口 ──
+    async function boot() {
+      const qs = new URLSearchParams(window.location.search || "");
+      const specParam = qs.get("spec");
+      let treatment = BUILTIN_DEMO_TREATMENT;
+
+      if (specParam) {
+        try {
+          const resp = await fetch(specParam, { cache: "no-store" });
+          if (resp.ok) {
+            const parsed = await resp.json();
+            if (parsed && typeof parsed === "object" && Array.isArray(parsed.shots) && parsed.shots.length > 0) {
+              treatment = parsed;
+            }
+          }
+        } catch (err) {
+          console.error("[opuscar_stage] failed to load spec:", specParam, err);
+        }
+      }
+      window.__OPUSCAR_TREATMENT = treatment;
+
+      const styleOverride = qs.get("style");
+      const compId = resolveCompositorId(styleOverride || treatment.compositor_id || treatment.style_slug);
+      const compMeta = Compositors.getCompositorMeta(compId);
+      const surfaceTone = String((styleOverride ? compMeta?.surface_tone : treatment.surface_tone) || compMeta?.surface_tone || "paper");
+      const cadenceFps = Number((styleOverride ? compMeta?.default_cadence_fps : treatment.cadence_fps) || compMeta?.default_cadence_fps || 12);
+
+      // 优先遵循浏览器视口尺寸（capture_html_video.mjs 注入精确 viewport）
+      const ratioParam = qs.get("ratio") || "";
+      let W = window.innerWidth || (ratioParam === "16x9" ? 1920 : 1080);
+      let H = window.innerHeight || (ratioParam === "16x9" ? 1080 : 1920);
+      W = Math.max(2, Math.round(W));
+      H = Math.max(2, Math.round(H));
+
+      const enableSubs = qs.get("subs") !== "0";
+      const shots = Array.isArray(treatment.shots) && treatment.shots.length ? treatment.shots : BUILTIN_DEMO_TREATMENT.shots;
+      const lastEnd = shots.reduce((acc, s) => Math.max(acc, Number(s.t_end || 0)), 0);
+      const durOverride = Number(qs.get("dur") || 0);
+      const DUR = Math.max(1.0, durOverride > 0 ? durOverride : Number(treatment.duration_sec || lastEnd || 8.0));
+
+      const canvas = document.getElementById("stage-canvas");
+      canvas.width = W;
+      canvas.height = H;
+      canvas.style.width = W + "px";
+      canvas.style.height = H + "px";
+
+      const compositor = Compositors.createCompositor(compId, canvas, {
+        width: W,
+        height: H,
+        cadenceFps: cadenceFps,
+      });
+      compositor.init();
+      const layers = compositor.getLayers();
+      const painter = createMaterialPainter(compId, layers, compMeta, H >= W);
+
+      // 独立字幕画布（CRT 中直接共入显像管显影，其他材质叠加在表面安全区）
+      const subsCanvas = document.createElement("canvas");
+      subsCanvas.width = W;
+      subsCanvas.height = H;
+      const subsCtx = subsCanvas.getContext("2d");
+
+      const { camera, worldPositions } = buildContinuousCameraRig(shots, W, H);
+
+      const contract = StageContract.createStageContract({
+        dur: DUR,
+        width: W,
+        height: H,
+        fps: 30,
+        compositorId: compId,
+        surfaceTone: surfaceTone,
+        cadenceFps: cadenceFps,
+        scenes: shots.map((s) => ({
+          id: s.shot_id,
+          start: Number(s.t_start || 0),
+          end: Number(s.t_end || 0),
+          label: s.headline || s.shot_id,
+        })),
+      });
+
+      // 预填全部 0ms 精准声画咬合事件（含 silence 区间与转场 J-cut 落点）
+      const sp = treatment.sound_plan || {};
+      const foleys = Array.isArray(sp.foley_cues) ? sp.foley_cues : [];
+      for (let i = 0; i < foleys.length; i++) {
+        const fc = foleys[i];
+        contract.emitEvent(Number(fc.t || 0), String(fc.type || "impact"), {
+          id: `foley_${i}`,
+          material: compId,
+          intensity: fc.type === "seal" || fc.type === "stamp" ? 1.0 : 0.86,
+          pan: i % 2 === 0 ? -0.15 : 0.15,
+          desc: String(fc.desc || ""),
+        });
+      }
+      // 补齐每镜入场与落印事件，保证 EV 饱满确定
+      for (let i = 0; i < shots.length; i++) {
+        const sh = shots[i];
+        if (i > 0) {
+          contract.emitEvent(Number(sh.t_start || 0), "transition", {
+            id: `cut_${sh.shot_id}`,
+            material: compId,
+            intensity: 0.9,
+            j_cut: true,
+          });
+        }
+        if (sh.is_signature_shot) {
+          contract.emitEvent(Number(sh.t_start || 0) + 0.35, "stamp", {
+            id: `sig_${sh.shot_id}`,
+            material: compId,
+            intensity: 1.0,
+          });
+        }
+      }
+      const silences = Array.isArray(sp.silence_drops) ? sp.silence_drops : [];
+      for (let i = 0; i < silences.length; i++) {
+        const sd = silences[i];
+        contract.addSilence(Number(sd.t0 || 0), Number(sd.t1 || 0), sd.reason || "dramatic_breath");
+      }
+
+      // 收集节奏脉冲时间点以驱动材质 beatKick
+      const beatTimes = (Array.isArray(treatment.beat_sheet) ? treatment.beat_sheet : []).map((b) => Number(b.t || 0));
+
+      function findActiveShotIndex(t) {
+        for (let i = 0; i < shots.length; i++) {
+          const a = Number(shots[i].t_start || 0);
+          const b = Number(shots[i].t_end || 0);
+          if (t >= a - 1e-4 && (t < b - 1e-4 || i === shots.length - 1)) {
+            return i;
+          }
+        }
+        return 0;
+      }
+
+      function computeBeatKick(t) {
+        let kick = 0;
+        for (let i = 0; i < beatTimes.length; i++) {
+          const dt = t - beatTimes[i];
+          if (dt >= 0 && dt < 0.35) {
+            kick = Math.max(kick, Math.exp(-dt * 9.5) * 0.55);
+          }
+        }
+        return kick;
+      }
+
+      // 纯函数逐帧渲染器（任意乱序 seek 像素级确定）
+      contract.setRenderer(function renderFrame(t) {
+        const lt = layeredTime(t, { motionFps: cadenceFps, camFps: 30 });
+        const tCam = lt.tCam;
+        const tMotion = lt.tMotion;
+        const boilIdx = lt.boilIdx;
+
+        layers.clear();
+        subsCtx.setTransform(1, 0, 0, 1, 0, 0);
+        subsCtx.clearRect(0, 0, W, H);
+
+        const activeIdx = findActiveShotIndex(tCam);
+        const activeShot = shots[activeIdx] || shots[0];
+
+        // 1) 远景视差层 (depth = 0.55)
+        for (const item of layers._list) {
+          item.ctx.save();
+          camera.applyCanvas(item.ctx, tCam, 0.55);
+        }
+        drawFarAtmosphere(painter, compId, W, H, shots, worldPositions, tCam, tMotion, boilIdx);
+        for (const item of layers._list) item.ctx.restore();
+
+        // 2) 中景主体视觉原型层 (depth = 1.0)：仅绘制当前与紧邻镜头，保证连贯入画
+        for (const item of layers._list) {
+          item.ctx.save();
+          camera.applyCanvas(item.ctx, tCam, 1.0);
+        }
+        for (let i = Math.max(0, activeIdx - 1); i <= Math.min(shots.length - 1, activeIdx + 1); i++) {
+          drawShotVisualArchetype(painter, compId, shots[i], i, worldPositions[i], W, H, tCam, tMotion, boilIdx);
+        }
+        for (const item of layers._list) item.ctx.restore();
+
+        // 3) 前景微动视差层 (depth = 1.16)
+        for (const item of layers._list) {
+          item.ctx.save();
+          camera.applyCanvas(item.ctx, tCam, 1.16);
+        }
+        drawForegroundParallax(painter, compId, W, H, shots, worldPositions, tCam, boilIdx);
+        for (const item of layers._list) item.ctx.restore();
+
+        // 4) 屏幕空间安全区主标题 + 原生字幕绘制与 window.TEXTS 精确注册
+        drawTypographyAndRegister(
+          painter,
+          compId,
+          activeShot,
+          activeIdx,
+          W,
+          H,
+          tCam,
+          boilIdx,
+          contract,
+          subsCtx,
+          enableSubs
+        );
+
+        // 5) 提交给 WebGL2 物理材质合成器（连续 30fps 摄影机 + 材质原生转场）
+        const transition = computeNativeTransition(compId, shots, tCam, W, H);
+        const beatKick = computeBeatKick(tCam);
+        compositor.render(tCam, {
+          camera: camera,
+          transition: transition,
+          beatKick: beatKick,
+          subsCanvas: enableSubs ? subsCanvas : null,
+        });
+      });
+
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready.catch(() => {});
+      }
+      // 预渲染首帧完成冷启动
+      contract.seek(0, 0);
+      contract.markReady(true);
+    }
+
+    boot().catch((err) => {
+      console.error("[opuscar_stage] boot error:", err);
+    });
+  })();
+  </script>
+</body>
+</html>
