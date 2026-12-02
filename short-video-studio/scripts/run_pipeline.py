@@ -1857,8 +1857,10 @@ def _render_code_scenes_from_spec(
     code_html_p: Optional[Path] = None,
     code_backend: str = "auto",
     visual_preset: Optional[str] = None,
+    visual_engine: str = "legacy",
+    opuscar_style: Optional[str] = None,
 ) -> Path:
-    """根据已落盘的 00_code_spec.json 与锁定音轨批量渲染 01_code_scenes（支持自定义 sections 保留与 tidy 后自愈重渲）。"""
+    """根据已落盘的 00_code_spec.json 与锁定音轨批量渲染 01_code_scenes（支持自定义 sections 保留、Opuscar 连续材质舞台与 tidy 后自愈重渲）。"""
     import re
     import subprocess
 
@@ -1871,6 +1873,15 @@ def _render_code_scenes_from_spec(
 
     eff_style = active_style_id or str(spec.get("style_id") or default_style_id(track))
     eff_visual_preset = normalize_opus_style(visual_preset or spec.get("visual_preset"))
+    eff_opuscar_style = str(
+        opuscar_style
+        or spec.get("opuscar_style")
+        or (spec.get("opuscar") or {}).get("style_slug")
+        or ""
+    ).strip() or None
+    eff_visual_engine = str(visual_engine or spec.get("visual_engine") or "legacy").strip().lower()
+    if eff_visual_engine != "opuscar" and eff_opuscar_style and str(visual_engine or "").strip().lower() != "legacy":
+        eff_visual_engine = "opuscar"
     locked_dur = max(3.0, float(ae.get("total_duration_sec", ae.get("locked_duration_sec", (spec.get("format") or {}).get("target_duration_sec", 12.0)))))
     sentences = ae.get("sentences") or tr.get("segments") or tr.get("sentences") or []
     sections = spec.get("sections") or []
@@ -2278,7 +2289,15 @@ def _render_code_scenes_from_spec(
                 "sentence_ids": list(u.get("sentence_ids") or []),
             }
 
-        batch_kw = {"visual_preset": eff_visual_preset} if eff_visual_preset else {}
+        batch_kw: Dict[str, Any] = {}
+        if eff_visual_preset:
+            batch_kw["visual_preset"] = eff_visual_preset
+        if eff_visual_engine == "opuscar":
+            batch_kw["visual_engine"] = "opuscar"
+            if eff_opuscar_style:
+                batch_kw["opuscar_style"] = eff_opuscar_style
+            batch_kw["continuous_stage"] = True
+            batch_kw["events_out"] = scenes_dir / "opuscar_events.json"
         render_spec_scenes_batch(
             batch_tasks,
             style_id=eff_style,
@@ -2333,6 +2352,57 @@ def _render_code_scenes_from_spec(
     return scenes_dir
 
 
+def _render_style_frames_artifact(
+    pipeline_dir: Path,
+    treatment: Dict[str, Any],
+    *,
+    stage_parent_dir: Optional[Path] = None,
+    ratio: str = "9x16",
+    font_mode: str = "sans",
+    style_slug: Optional[str] = None,
+    out_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """为无实拍模式生成 00_treatment.json + 00_导演构想单.md + 00_style_frames_3up.png 三帧实码预审产物。"""
+    from director_treatment import render_style_frames, render_treatment_markdown
+    from knowledge_animator import scaffold_opuscar_animation
+
+    pdir = Path(pipeline_dir).resolve()
+    pdir.mkdir(parents=True, exist_ok=True)
+    tr_json_p = pdir / "00_treatment.json"
+    tr_md_p = pdir / "00_导演构想单.md"
+    write_json(tr_json_p, treatment)
+    tr_md_p.write_text(render_treatment_markdown(treatment), encoding="utf-8")
+
+    dim_map = {"16x9": "1920x1080", "9x16": "1080x1920", "1x1": "1080x1080", "3x4": "1080x1440"}
+    size_str = dim_map.get(ratio, "1080x1920")
+    s_root = Path(stage_parent_dir).resolve() if stage_parent_dir is not None else (pdir / "_opuscar_style_frames")
+    scaffold = scaffold_opuscar_animation(
+        s_root,
+        treatment=treatment,
+        ratio=ratio,
+        font_mode=font_mode,
+        style_slug=style_slug or str(treatment.get("style_slug") or "ink-wash"),
+    )
+    sf_png = pdir / "00_style_frames_3up.png"
+    sf_res = render_style_frames(s_root, treatment, sf_png, page="opuscar_stage.html", size=size_str)
+
+    if out_dir is not None:
+        od = Path(out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        for fp in (tr_json_p, tr_md_p, sf_png):
+            if fp.is_file():
+                shutil.copy2(fp, od / fp.name)
+
+    return {
+        "ok": bool(sf_res.get("ok")),
+        "treatment_json": str(tr_json_p),
+        "treatment_md": str(tr_md_p),
+        "style_frames_3up": str(sf_png),
+        "style_frames": sf_res,
+        "scaffold": scaffold,
+    }
+
+
 def _run_code_video_branch(
     pipeline_dir: Path,
     track: str,
@@ -2350,26 +2420,96 @@ def _run_code_video_branch(
     whisper_model: Optional[str] = None,
     visual_preset: Optional[str] = None,
     audio_palette: Optional[str] = None,
-) -> Path:
-    """入口 3 纯代码制片工作流：00_code_spec 规约 -> 音轨先锁 -> 比例对齐与校验 -> 单浏览器批量渲染分场。"""
+    visual_engine: str = "legacy",
+    opuscar_style: Optional[str] = None,
+    style_frames_only: bool = False,
+    creative_brief: Optional[Dict[str, Any]] = None,
+    out_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """入口 3 纯代码制片工作流：可选导演构想与三帧预审 -> 00_code_spec 规约 -> 音轨先锁 -> 比例对齐与校验 -> 单浏览器批量渲染分场。"""
     eff_style = active_style_id or default_style_id(track)
     eff_visual_preset = normalize_opus_style(visual_preset) or (str(visual_preset).strip() if visual_preset else None)
+    eff_opuscar_style = str(opuscar_style or "").strip() or None
+    eff_visual_engine = str(visual_engine or "legacy").strip().lower()
+    if eff_visual_engine not in ("legacy", "opuscar"):
+        eff_visual_engine = "legacy"
 
     seed_items: List[Dict[str, Any]] = []
     if script_p and script_p.exists():
         raw_scr = read_json(script_p)
         seed_items = raw_scr.get("sentences") or raw_scr.get("segments") or [] if isinstance(raw_scr, dict) else list(raw_scr)
 
+    # 0. Opuscar 引擎前置：先产出 8 要素 00_treatment.json 与大白话 00_导演构想单.md（支持 --style-frames-only 预审退出）
+    treatment_path: Optional[Path] = None
+    if eff_visual_engine == "opuscar":
+        from director_treatment import build_treatment
+        from opuscar_bridge import recommend_styles
+
+        tr_topic = str(
+            (creative_brief or {}).get("topic")
+            or store_anchor
+            or (seed_items[0].get("show") or seed_items[0].get("text") if seed_items else "")
+            or "纯代码视觉拆解"
+        ).strip()
+        if code_spec_p and code_spec_p.exists():
+            try:
+                _pre_spec = read_json(code_spec_p)
+                if _pre_spec.get("title"):
+                    tr_topic = str(_pre_spec["title"]).strip()
+                if not eff_opuscar_style and _pre_spec.get("opuscar_style"):
+                    eff_opuscar_style = str(_pre_spec["opuscar_style"]).strip()
+            except Exception:
+                pass
+        if not eff_opuscar_style:
+            recs = recommend_styles(topic=tr_topic, tone=str((creative_brief or {}).get("tone") or ""), limit=1)
+            eff_opuscar_style = str(recs[0]["slug"]) if recs else "blueprint"
+
+        tr_segs = [
+            {"id": str(it.get("id") or f"seg_{i+1:02d}"), "text": str(it.get("show") or it.get("text") or "").strip()}
+            for i, it in enumerate(seed_items)
+            if str(it.get("show") or it.get("text") or "").strip()
+        ]
+        tr_doc = build_treatment(
+            topic=tr_topic,
+            script_segments=tr_segs or None,
+            style_slug=eff_opuscar_style,
+            brief=creative_brief,
+            out_dir=pipeline_dir,
+        )
+        treatment_path = pipeline_dir / "00_treatment.json"
+        if style_frames_only:
+            _render_style_frames_artifact(
+                pipeline_dir,
+                tr_doc,
+                ratio="9x16",
+                style_slug=eff_opuscar_style,
+                out_dir=out_dir,
+            )
+            return None
+
     # 1. 准备初始 00_code_spec.json（如果传入 --code-spec 则保留用户全部自定义顶层字段）
     spec_out = pipeline_dir / "00_code_spec.json"
     user_custom_sections = False
     user_extra_fields: Dict[str, Any] = {}
+    opuscar_spec_kw: Dict[str, Any] = (
+        {
+            "visual_engine": "opuscar",
+            "opuscar_style": eff_opuscar_style,
+            "treatment": treatment_path,
+        }
+        if eff_visual_engine == "opuscar"
+        else {}
+    )
     if code_spec_p and code_spec_p.exists():
         spec = read_json(code_spec_p)
         if not eff_visual_preset and spec.get("visual_preset"):
             eff_visual_preset = normalize_opus_style(spec.get("visual_preset")) or str(spec.get("visual_preset")).strip()
         if eff_visual_preset:
             spec["visual_preset"] = eff_visual_preset
+        if eff_visual_engine == "opuscar":
+            spec["visual_engine"] = "opuscar"
+            if eff_opuscar_style:
+                spec["opuscar_style"] = eff_opuscar_style
         user_custom_sections = bool(spec.get("sections"))
         known_spec_keys = {
             "version", "title", "one_idea", "format", "style_id", "visual_preset", "track", "palette",
@@ -2397,6 +2537,7 @@ def _run_code_video_branch(
                 risks=spec.get("risks"),
                 must_haves=spec.get("must_haves"),
                 visual_preset=eff_visual_preset,
+                **opuscar_spec_kw,
             )
     else:
         t_seed = extract_scene_clause(store_anchor or (seed_items[0].get("show") or seed_items[0].get("text") if seed_items else "重点拆解"), max_chars=12) or "重点拆解"
@@ -2417,6 +2558,7 @@ def _run_code_video_branch(
             track=track,
             exact_copy=copy_seed,
             visual_preset=eff_visual_preset,
+            **opuscar_spec_kw,
         )
         spec = read_json(spec_out)
 
@@ -2462,6 +2604,7 @@ def _run_code_video_branch(
             facts=spec.get("facts"),
             asset_paths=[Path(a["path"]) for a in spec.get("assets", []) if a.get("path")],
             visual_preset=eff_visual_preset,
+            **opuscar_spec_kw,
         )
         spec = read_json(spec_out)
     else:
@@ -2501,6 +2644,7 @@ def _run_code_video_branch(
             risks=spec.get("risks"),
             must_haves=spec.get("must_haves"),
             visual_preset=eff_visual_preset,
+            **opuscar_spec_kw,
         )
         spec = read_json(spec_out)
     if user_extra_fields or user_custom_sections or (code_html_p and code_html_p.exists()):
@@ -2522,6 +2666,8 @@ def _run_code_video_branch(
         code_html_p=code_html_p,
         code_backend=code_backend,
         visual_preset=eff_visual_preset,
+        visual_engine=eff_visual_engine,
+        opuscar_style=eff_opuscar_style,
     )
 
 
@@ -3025,6 +3171,351 @@ def _render_and_verify_only(
     return result
 
 
+_OPUSCAR_CARD_PIP_MODES = frozenset({
+    "concept_diagram_pip",
+    "dark_typewriter_card_pip",
+    "opuscar_overlay_card",
+    "frameless_material_card",
+})
+_OPUSCAR_CARD_ELEMENT_KINDS = frozenset({
+    "kinetic_callout",
+    "quote_citation_card",
+    "card_overlay",
+    "callout_card",
+    "opuscar_overlay_card",
+    "frameless_material_card",
+    "section_card",
+    "stat_card",
+})
+
+
+def resolve_effective_card_renderer(
+    card_renderer: Optional[str],
+    *,
+    creative_mode: str = "editorial",
+    style_id: Optional[str] = None,
+    opuscar_style: Optional[str] = None,
+) -> Dict[str, Any]:
+    """解析实拍无框物理材质卡片渲染策略，严守 replica 与 style_01、style_02、style_03、style_17 黄金风格零侵扰红线。"""
+    from motion_html_renderer import (
+        DEFAULT_STYLE_OPUS_MAP,
+        PRESERVED_LEGACY_STYLES,
+        normalize_opuscar_material,
+    )
+
+    raw_cr = str(card_renderer or "legacy").strip().lower()
+    cmode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    sid = str(style_id or "").strip()
+
+    if raw_cr != "opuscar":
+        return {"enabled": False, "renderer": "legacy", "material": None, "reason": "default_legacy"}
+    if cmode == "replica":
+        return {"enabled": False, "renderer": "legacy", "material": None, "reason": "replica_mode_protected"}
+    if sid in PRESERVED_LEGACY_STYLES:
+        return {"enabled": False, "renderer": "legacy", "material": None, "reason": f"legacy_gold_style_protected:{sid}"}
+
+    mat_id: Optional[str] = None
+    if opuscar_style:
+        mat_id = normalize_opuscar_material(opuscar_style)
+        if not mat_id:
+            try:
+                from opuscar_bridge import resolve_style_contract
+
+                mat_id = str(resolve_style_contract(opuscar_style).get("builtin_compositor") or "")
+            except Exception:
+                mat_id = None
+    if not mat_id and sid and sid in DEFAULT_STYLE_OPUS_MAP:
+        mat_id = normalize_opuscar_material(DEFAULT_STYLE_OPUS_MAP[sid])
+    if not mat_id:
+        mat_id = "ink_wash_paper"
+
+    return {
+        "enabled": True,
+        "renderer": "opuscar",
+        "material": mat_id,
+        "opuscar_style": opuscar_style or mat_id,
+        "reason": "editorial_opuscar_cards_active",
+    }
+
+
+def _apply_opuscar_card_directive_to_edl(pipeline_dir: Path, card_policy: Dict[str, Any]) -> int:
+    """在允许的无框卡片策略下，将 card_renderer/opuscar_material 注入 04_edl.json 卡片类 pip_layout。"""
+    if not card_policy.get("enabled"):
+        return 0
+    edl_p = Path(pipeline_dir) / "04_edl.json"
+    if not edl_p.is_file():
+        return 0
+    edl = read_json(edl_p)
+    mat_id = str(card_policy["material"])
+    touched = 0
+    for clip in edl.get("clips") or []:
+        pl = clip.get("pip_layout")
+        if not isinstance(pl, dict):
+            continue
+        if pl.get("secondary_media_path"):
+            continue
+        pmode = str(pl.get("mode") or "").strip().lower()
+        is_card_pip = (
+            pmode in _OPUSCAR_CARD_PIP_MODES
+            or bool(pl.get("panel_title") or pl.get("diagram_mode") or pl.get("frameless_card"))
+        )
+        if not is_card_pip:
+            continue
+        pl["card_renderer"] = "opuscar"
+        pl["opuscar_material"] = mat_id
+        pl["frameless_card"] = True
+        touched += 1
+    if touched > 0:
+        edl["card_renderer"] = "opuscar"
+        edl["opuscar_material"] = mat_id
+        write_json(edl_p, edl)
+    return touched
+
+
+def _apply_opuscar_card_directive_to_packaging(pipeline_dir: Path, card_policy: Dict[str, Any]) -> Dict[str, Any]:
+    """在允许的无框卡片策略下，将 card_renderer/opuscar_material 注入 06_packaging.json 并补挂 0ms 物理拟音。"""
+    if not card_policy.get("enabled"):
+        return {"enabled": False, "touched_elements": 0, "foley": {"applied": False, "count": 0}}
+    pdir = Path(pipeline_dir)
+    pkg_p = pdir / "06_packaging.json"
+    if not pkg_p.is_file():
+        return {"enabled": True, "touched_elements": 0, "foley": {"applied": False, "count": 0}}
+    pkg = read_json(pkg_p)
+    mat_id = str(card_policy["material"])
+    touched = 0
+    for elem in pkg.get("visual_elements") or []:
+        if not isinstance(elem, dict):
+            continue
+        kd = str(elem.get("kind") or elem.get("type") or "").strip().lower()
+        if kd in _OPUSCAR_CARD_ELEMENT_KINDS or bool(elem.get("frameless_card")):
+            elem["card_renderer"] = "opuscar"
+            elem["opuscar_material"] = mat_id
+            elem["frameless_card"] = True
+            touched += 1
+    pkg["card_renderer"] = "opuscar"
+    pkg["opuscar_material"] = mat_id
+    write_json(pkg_p, pkg)
+
+    foley_res: Dict[str, Any] = {"applied": False, "count": 0}
+    try:
+        from step6_packaging import attach_opuscar_card_foley_to_packaging
+
+        foley_res = attach_opuscar_card_foley_to_packaging(pdir)
+    except Exception as exc:
+        print(f"[pipeline] [WARN] 无框物理材质卡片 0ms 拟音挂接跳过（{exc}）")
+    return {"enabled": True, "touched_elements": touched, "foley": foley_res}
+
+
+def _run_opuscar_knowledge_animation(
+    *,
+    pipeline_dir: Path,
+    anim_dir: Path,
+    ws: Dict[str, Any],
+    args: argparse.Namespace,
+    active_style_id: Optional[str],
+    lines_override: Optional[List[Dict[str, Any]]],
+    anim_voice_path: Optional[Path],
+    creative_brief_obj: Optional[Dict[str, Any]],
+    whitelist_path: Optional[Path],
+    licenses_path: Optional[Path],
+    non_interactive: bool,
+) -> Dict[str, Any]:
+    """--mode knowledge-animation 启用 Opuscar 物理材质引擎的完整串联路径（含 --style-frames-only 预审退出）。"""
+    from director_treatment import build_treatment
+    from knowledge_animator import render_opuscar_animation
+    from opuscar_bridge import recommend_styles
+
+    topic_eff = str(args.topic or args.anim_title or "知识讲解动画").strip()
+    eff_ostyle = str(getattr(args, "opuscar_style", "") or "").strip() or None
+    if not eff_ostyle:
+        recs = recommend_styles(
+            topic=topic_eff,
+            tone=str((creative_brief_obj or {}).get("tone") or ""),
+            limit=1,
+        )
+        eff_ostyle = str(recs[0]["slug"]) if recs else "ink-wash"
+
+    script_segs: List[Dict[str, Any]] = []
+    if lines_override:
+        for idx, item in enumerate(lines_override):
+            if item.get("card"):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if txt:
+                seg_obj: Dict[str, Any] = {"id": str(item.get("id") or f"seg_{idx+1:02d}"), "text": txt}
+                if item.get("start") is not None and item.get("end") is not None:
+                    seg_obj["start"] = float(item["start"])
+                    seg_obj["end"] = float(item["end"])
+                script_segs.append(seg_obj)
+    if not script_segs and args.anim_idea:
+        script_segs = [
+            {"id": "seg_01", "text": topic_eff},
+            {"id": "seg_02", "text": str(args.anim_idea).strip()},
+            {"id": "seg_03", "text": f"看透{topic_eff}的关键底层逻辑"},
+        ]
+
+    target_dur: Optional[float] = None
+    if anim_voice_path and anim_voice_path.is_file():
+        try:
+            target_dur = max(6.0, float(media_duration_sec(ffprobe_media(anim_voice_path))) + 0.6)
+        except Exception:
+            target_dur = None
+
+    tr_brief: Dict[str, Any] = dict(creative_brief_obj) if isinstance(creative_brief_obj, dict) else {}
+    if args.anim_title:
+        tr_brief.setdefault("title", args.anim_title)
+    if args.anim_idea:
+        tr_brief.setdefault("core_claim", args.anim_idea)
+
+    treatment = build_treatment(
+        topic=topic_eff,
+        script_segments=script_segs or None,
+        style_slug=eff_ostyle,
+        duration_sec=target_dur,
+        brief=tr_brief or None,
+        out_dir=pipeline_dir,
+    )
+
+    if bool(getattr(args, "style_frames_only", False)):
+        sf_bundle = _render_style_frames_artifact(
+            pipeline_dir,
+            treatment,
+            stage_parent_dir=anim_dir,
+            ratio=args.anim_ratio,
+            font_mode=args.anim_font_mode,
+            style_slug=eff_ostyle,
+            out_dir=ws.get("out_dir"),
+        )
+        record_stop_once(
+            pipeline_dir,
+            "stop1b_storyboard",
+            "已生成导演构想单与 3 张实码定调预审图（待确认画风与构图）",
+            rehearsal=non_interactive,
+        )
+        record_milestone(pipeline_dir, "stop1b_storyboard", "已完成无实拍三帧实码预审")
+        set_dialogue_stage(pipeline_dir, "storyboard", "已生成导演构想单与三帧实码预审图，等待拍板")
+        prog_card = render_progress_card(pipeline_dir, user_type="faceless_visual", track=args.track, write_files=True)
+        print(
+            f"[knowledge-animation/opuscar] 三帧实码预审已就绪 -> "
+            f"{sf_bundle['treatment_md']} | {sf_bundle['style_frames_3up']}"
+        )
+        print("\n" + prog_card["markdown_card"])
+        return {"style_frames_only": True, **sf_bundle}
+
+    out_mp4 = pipeline_dir / "output_final.mp4"
+    render_res = render_opuscar_animation(
+        project_dir=anim_dir,
+        treatment=treatment,
+        script_segments=script_segs or None,
+        ratio=args.anim_ratio,
+        style_slug=eff_ostyle,
+        voice_wav=anim_voice_path,
+        out_mp4=out_mp4,
+        export_editables=True,
+    )
+
+    # 同步 00_style_frames_3up.png、双端可编辑工程（HyperFrames + 剪映原生草稿）与质检报告至 pipeline_dir / out_dir
+    sf_src = Path(str(render_res.get("style_frames_3up") or ""))
+    if sf_src.is_file():
+        shutil.copy2(sf_src, pipeline_dir / "00_style_frames_3up.png")
+    ed_res = render_res.get("editables") or {}
+    hf_src = Path(str(((ed_res.get("hyperframes") or {}).get("draft_dir")) or ""))
+    if hf_src.is_dir():
+        hf_dst = pipeline_dir / "hyperframes_draft"
+        if hf_dst.exists():
+            shutil.rmtree(hf_dst)
+        shutil.copytree(hf_src, hf_dst)
+    jy_src = Path(str(((ed_res.get("jianying_native") or {}).get("draft_dir")) or ""))
+    if jy_src.is_dir():
+        jy_parent_dst = pipeline_dir / "jianying_native" / jy_src.name
+        if jy_parent_dst.exists():
+            shutil.rmtree(jy_parent_dst)
+        jy_parent_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(jy_src, jy_parent_dst)
+
+    audit_payload = {
+        "engine": "opuscar",
+        "ok": bool(render_res.get("ok")),
+        "anti_ppt": render_res.get("anti_ppt"),
+        "readcheck": render_res.get("readcheck"),
+        "video_audit": render_res.get("video_audit"),
+        "audio": render_res.get("audio"),
+        "editables": ed_res,
+    }
+    write_json(pipeline_dir / "10_animation_audit.json", audit_payload)
+    _build_anim_action_strips(out_mp4, pipeline_dir / "10_action_strips.jpg")
+    _anim_audit_preview = generate_multimodal_audit_preview(out_mp4, pipeline_dir / "10_audit_preview.mp4")
+    write_multimodal_audit_checklist(pipeline_dir, _anim_audit_preview)
+    write_review_player_html(pipeline_dir)
+
+    spoken_sents = [
+        {"id": sh.get("shot_id", f"S{i+1:02d}"), "text": str(sh.get("subline") or sh.get("headline") or "")}
+        for i, sh in enumerate(treatment.get("shots") or [])
+    ]
+    hero_seed, sub_badge = _resolve_ka_cover_copy(args.anim_title, args.anim_idea, spoken_sents)
+    hero_cov = _ka_split_hero_lines(_ka_semantic_trim(hero_seed, 18), max_chars=9)
+    cov_4k = render_dual_4k_code_covers(
+        pipeline_dir,
+        kicker=_ka_semantic_trim(args.anim_idea, 16),
+        hero_lines=hero_cov,
+        title=_ka_semantic_trim(sub_badge, 16),
+        font_mode=args.anim_font_mode,
+    )
+    attr_code = _make_attribution_code(pipeline_dir, args.anim_title, active_style_id)
+    copy_pack = build_publish_copy_pack(
+        pipeline_dir,
+        title_seed=args.anim_title,
+        hook_text=args.anim_idea,
+        sentences=spoken_sents,
+        keywords=[_ka_semantic_trim(args.anim_title, 8)],
+        track=args.track,
+        cover_main=args.anim_title,
+        cover_sub=_ka_semantic_trim(args.anim_idea, 12),
+        has_4k_covers=bool(cov_4k.get("ok")),
+        attribution_code=attr_code,
+    )
+    write_publish_ops_doc(
+        pipeline_dir,
+        attribution_code=attr_code,
+        preferred_title=copy_pack["preferred_title"],
+        style_id=active_style_id,
+        track=args.track,
+    )
+    audit_script_compliance(
+        spoken_sents,
+        source_type="script",
+        pipeline_dir=pipeline_dir,
+        whitelist_path=whitelist_path,
+        auto_action=False,
+    )
+    build_asset_license_manifest(pipeline_dir, out_dir=ws["out_dir"], licenses_path=licenses_path)
+    record_stop_once(
+        pipeline_dir,
+        "stop3_final",
+        f"Opuscar 物理材质知识动画出片完成({args.anim_ratio}, {treatment.get('duration_sec')}s)",
+        rehearsal=non_interactive,
+    )
+    record_milestone(pipeline_dir, "stop3_final", f"Opuscar 物理材质知识动画出片完成({eff_ostyle})")
+    prog_card = render_progress_card(pipeline_dir, user_type="faceless_visual", track=args.track, write_files=True)
+    tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
+    _sync_anim_out_deliverables(pipeline_dir, ws["out_dir"], cov_4k)
+
+    out_dir_p = Path(ws["out_dir"])
+    for extra_name in ("00_treatment.json", "00_导演构想单.md", "00_style_frames_3up.png"):
+        ep = pipeline_dir / extra_name
+        if ep.is_file():
+            shutil.copy2(ep, out_dir_p / extra_name)
+    if (anim_dir / "out" / "editables").is_dir():
+        ed_out_dst = out_dir_p / "editables"
+        if ed_out_dst.exists():
+            shutil.rmtree(ed_out_dst)
+        shutil.copytree(anim_dir / "out" / "editables", ed_out_dst)
+
+    print(f"[knowledge-animation/opuscar] 完成 -> {out_dir_p / 'output_final.mp4'}")
+    print("\n" + prog_card["markdown_card"])
+    return render_res
+
+
 def run_visual_to_delivery(
     pipeline_dir: Path,
     track: str,
@@ -3070,6 +3561,8 @@ def run_visual_to_delivery(
     audio_palette: Optional[str] = None,
     mix_profile: Optional[str] = None,
     creative_mode: str = "editorial",
+    card_renderer: str = "legacy",
+    opuscar_style: Optional[str] = None,
 ) -> Dict[str, Any]:
     eff_creative_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
     eff_sfx_mode = (
@@ -3078,6 +3571,14 @@ def run_visual_to_delivery(
         else ("legacy" if eff_creative_mode == "replica" else "editorial")
     )
     eff_mix_profile = str(mix_profile or "auto").strip().lower()
+    card_policy = resolve_effective_card_renderer(
+        card_renderer,
+        creative_mode=eff_creative_mode,
+        style_id=style_id,
+        opuscar_style=opuscar_style,
+    )
+    if str(card_renderer or "legacy").strip().lower() == "opuscar" and not card_policy["enabled"]:
+        print(f"[pipeline] 卡片隔离护栏生效（{card_policy['reason']}）：已安全忽略 --card-renderer opuscar。")
     _persist_applied_creative_mode(pipeline_dir, eff_creative_mode)
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
     # 口播干净度：锁定人声再转写一遍，看还有多少秒对不上成稿（别人的话/废话）。
@@ -3156,6 +3657,8 @@ def run_visual_to_delivery(
             if use_kinetic_stage:
                 step4_kwargs["enable_v6_director"] = True
             run_step4(pipeline_dir, **step4_kwargs)
+        if card_policy.get("enabled"):
+            _apply_opuscar_card_directive_to_edl(pipeline_dir, card_policy)
         _record_cli_style_choices(pipeline_dir, style_id, subtitle_template, lut_name)
         run_step5(pipeline_dir, track=track, template_id=subtitle_template, enable_v6_director=bool(suppress_native_subtitles))
         step6_kwargs: Dict[str, Any] = dict(
@@ -3166,6 +3669,8 @@ def run_visual_to_delivery(
         if use_kinetic_stage:
             step6_kwargs["enable_v6_director"] = True
         run_step6(pipeline_dir, **step6_kwargs)
+        if card_policy.get("enabled"):
+            _apply_opuscar_card_directive_to_packaging(pipeline_dir, card_policy)
         write_source_review(pipeline_dir)
         run_step7(pipeline_dir, track=track, lut_name=lut_name, style_id=style_id)
         _enforce_style_lock(
@@ -4184,6 +4689,29 @@ def build_argument_parser() -> argparse.ArgumentParser:
         default=None,
         help="入口 3 (code-video)：7 大美学视觉预设",
     )
+    g_adv.add_argument(
+        "--visual-engine",
+        choices=["legacy", "opuscar"],
+        default="legacy",
+        help="无实拍视觉引擎：legacy（默认保护旧流程）| opuscar（连续摄影机、6 套内置物理材质与物理建模音景）；传入 --opuscar-style 时自动升档为 opuscar",
+    )
+    g_adv.add_argument(
+        "--opuscar-style",
+        default=None,
+        help="物理材质或 99 款美学契约 slug（如 ink-wash / blueprint / risograph / archive-lighttable / watercolor / ascii-crt 或自建风格）",
+    )
+    g_adv.add_argument(
+        "--card-renderer",
+        choices=["legacy", "opuscar"],
+        default="legacy",
+        help="实拍动效卡片渲染器：legacy（默认）| opuscar（仅 editorial 共创模式且非 style_01、style_02、style_03、style_17 黄金风格时启用无框物理材质透明卡片与 0ms 拟音；replica 模式强制忽略）",
+    )
+    g_adv.add_argument(
+        "--style-frames-only",
+        action="store_true",
+        default=False,
+        help="无实拍模式前置预审：生成 00_treatment.json + 00_导演构想单.md + 00_style_frames_3up.png 供确认后即刻退出，不触发耗时全片渲染",
+    )
     return parser
 
 
@@ -4202,6 +4730,17 @@ def _cli_flag_present(flag: str, argv: Optional[List[str]] = None) -> bool:
     """判断命令行参数列表是否显式传入了指定 flag（支持 --flag val 与 --flag=val）。"""
     tokens = sys.argv[1:] if argv is None else list(argv)
     return any(tok == flag or tok.startswith(f"{flag}=") for tok in tokens)
+
+
+def _cli_flag_value(flag: str, argv: Optional[List[str]] = None) -> Optional[str]:
+    """提取命令行参数列表中显式传入的指定 flag 取值（未传入返回 None）。"""
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    for i, tok in enumerate(tokens):
+        if tok.startswith(f"{flag}="):
+            return tok.split("=", 1)[1].strip()
+        if tok == flag and i + 1 < len(tokens):
+            return str(tokens[i + 1]).strip()
+    return None
 
 
 def resolve_interaction_mode(
@@ -4583,6 +5122,15 @@ def _run_hook_sample_mode(
         non_interactive=non_interactive,
     )
 
+    card_policy = resolve_effective_card_renderer(
+        getattr(args, "card_renderer", "legacy"),
+        creative_mode=args.creative_mode,
+        style_id=active_style_id,
+        opuscar_style=getattr(args, "opuscar_style", None),
+    )
+    if str(getattr(args, "card_renderer", "legacy") or "legacy").strip().lower() == "opuscar" and not card_policy["enabled"]:
+        print(f"[hook-sample] 卡片隔离护栏生效（{card_policy['reason']}）：已安全忽略 --card-renderer opuscar。")
+
     has_subs = (pipeline_dir / "05_subtitles.json").is_file()
     has_pkg = (pipeline_dir / "06_packaging.json").is_file()
     has_color = (pipeline_dir / "07_color_plan.json").is_file()
@@ -4592,6 +5140,7 @@ def _run_hook_sample_mode(
             _cli_flag_present("--style-id")
             or _cli_flag_present("--subtitle-template")
             or _cli_flag_present("--lut")
+            or _cli_flag_present("--card-renderer")
             or bool(args.no_flower_text)
         )
         and (pipeline_dir / "03_audio_events.json").is_file()
@@ -4601,6 +5150,9 @@ def _run_hook_sample_mode(
     need_pkg = rebuilt_edl or (not has_pkg) or force_refresh_visual
     need_color = rebuilt_edl or (not has_color) or force_refresh_visual
     need_master = not has_master
+
+    if card_policy.get("enabled"):
+        _apply_opuscar_card_directive_to_edl(pipeline_dir, card_policy)
 
     if need_subs or need_pkg or need_color or need_master:
         _persist_applied_creative_mode(pipeline_dir, args.creative_mode)
@@ -4636,6 +5188,8 @@ def _run_hook_sample_mode(
             if use_kinetic_stage:
                 step6_kwargs["enable_v6_director"] = True
             run_step6(pipeline_dir, **step6_kwargs)
+            if card_policy.get("enabled"):
+                _apply_opuscar_card_directive_to_packaging(pipeline_dir, card_policy)
         if need_color:
             run_step7(pipeline_dir, track=args.track, lut_name=lut_name, style_id=active_style_id)
         if need_master:
@@ -4672,8 +5226,11 @@ def _run_hook_sample_mode(
     return sample_res
 
 
-def resolve_runtime_modes(args: argparse.Namespace) -> Dict[str, Any]:
-    """统一解析 --preset / --creative-mode / --sfx-mode / --mix-profile / --interaction-mode 的优先级与默认值。"""
+def resolve_runtime_modes(
+    args: argparse.Namespace,
+    argv: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """统一解析 --preset / --creative-mode / --sfx-mode / --mix-profile / --interaction-mode / --visual-engine / --card-renderer 的优先级与默认值。"""
     preset = getattr(args, "preset", None)
     explicit_creative = getattr(args, "creative_mode", None)
     if explicit_creative in CREATIVE_MODES:
@@ -4704,6 +5261,23 @@ def resolve_runtime_modes(args: argparse.Namespace) -> Dict[str, Any]:
     interaction_mode = raw_im if raw_im in INTERACTION_MODES else DEFAULT_INTERACTION_MODE
     hook_sample_sec = _clamp_hook_sample_sec(getattr(args, "hook_sample_sec", 6.0))
 
+    opuscar_style = str(getattr(args, "opuscar_style", "") or "").strip() or None
+    raw_ve = str(getattr(args, "visual_engine", "legacy") or "legacy").strip().lower()
+    if raw_ve not in ("legacy", "opuscar"):
+        raw_ve = "legacy"
+    explicit_ve_val = _cli_flag_value("--visual-engine", argv)
+    explicit_ve_legacy = str(explicit_ve_val or "").strip().lower() == "legacy"
+    if opuscar_style and raw_ve != "opuscar" and not explicit_ve_legacy:
+        visual_engine = "opuscar"
+    else:
+        visual_engine = raw_ve
+
+    raw_cr = str(getattr(args, "card_renderer", "legacy") or "legacy").strip().lower()
+    card_renderer = raw_cr if raw_cr in ("legacy", "opuscar") else "legacy"
+    if creative_mode == "replica" and card_renderer == "opuscar":
+        card_renderer = "legacy"
+    style_frames_only = bool(getattr(args, "style_frames_only", False))
+
     return {
         "preset": preset,
         "creative_mode": creative_mode,
@@ -4713,6 +5287,10 @@ def resolve_runtime_modes(args: argparse.Namespace) -> Dict[str, Any]:
         "exports": exports,
         "interaction_mode": interaction_mode,
         "hook_sample_sec": hook_sample_sec,
+        "visual_engine": visual_engine,
+        "opuscar_style": opuscar_style,
+        "card_renderer": card_renderer,
+        "style_frames_only": style_frames_only,
     }
 
 
@@ -4723,6 +5301,10 @@ def main() -> None:
     args.creative_mode = runtime_modes["creative_mode"]
     args.sfx_mode = runtime_modes["sfx_mode"]
     args.mix_profile = runtime_modes["mix_profile"]
+    args.visual_engine = runtime_modes["visual_engine"]
+    args.opuscar_style = runtime_modes["opuscar_style"]
+    args.card_renderer = runtime_modes["card_renderer"]
+    args.style_frames_only = runtime_modes["style_frames_only"]
     if args.exports is None and runtime_modes["exports"] is not None:
         args.exports = runtime_modes["exports"]
     non_interactive = bool(args.non_interactive or os.environ.get("SVS_NON_INTERACTIVE") == "1")
@@ -4730,6 +5312,9 @@ def main() -> None:
         f"[pipeline] 创作模式={args.creative_mode}"
         + (f" (preset={runtime_modes['preset']})" if runtime_modes.get("preset") else "")
         + f" | 音效={args.sfx_mode} | 混音={args.mix_profile}->{runtime_modes['resolved_mix_profile']}"
+        + (f" | 视觉引擎={args.visual_engine}" if args.visual_engine != "legacy" else "")
+        + (f" ({args.opuscar_style})" if args.opuscar_style else "")
+        + (f" | 卡片={args.card_renderer}" if args.card_renderer != "legacy" else "")
     )
     if args.mode is None:
         if args.entry == "new":
@@ -5083,6 +5668,24 @@ def main() -> None:
                 whisper_model=args.whisper_model,
             )
 
+        if args.visual_engine == "opuscar" or args.style_frames_only:
+            op_res = _run_opuscar_knowledge_animation(
+                pipeline_dir=pipeline_dir,
+                anim_dir=anim_dir,
+                ws=ws,
+                args=args,
+                active_style_id=active_style_id,
+                lines_override=lines_override,
+                anim_voice_path=anim_voice_path,
+                creative_brief_obj=creative_brief_obj,
+                whitelist_path=whitelist_path,
+                licenses_path=licenses_path,
+                non_interactive=non_interactive,
+            )
+            if not op_res.get("style_frames_only") and not op_res.get("ok"):
+                sys.exit(2)
+            return
+
         init_res = init_animation_project(
             anim_dir,
             title=args.anim_title,
@@ -5280,6 +5883,7 @@ def main() -> None:
             if ann_items:
                 apply_review_annotations(pipeline_dir, ann_items, allow_edl_exclude=True)
 
+        eff_code_engine = "opuscar" if (args.visual_engine == "opuscar" or args.style_frames_only) else "legacy"
         scenes_dir = _run_code_video_branch(
             pipeline_dir=pipeline_dir,
             track=args.track,
@@ -5297,7 +5901,29 @@ def main() -> None:
             whisper_model=args.whisper_model,
             visual_preset=getattr(args, "visual_preset", None),
             audio_palette=getattr(args, "audio_palette", None),
+            visual_engine=eff_code_engine,
+            opuscar_style=args.opuscar_style,
+            style_frames_only=bool(args.style_frames_only),
+            creative_brief=creative_brief_obj,
+            out_dir=ws.get("out_dir"),
         )
+        if args.style_frames_only and scenes_dir is None:
+            record_stop_once(
+                pipeline_dir,
+                "stop1b_storyboard",
+                "已生成代码制片导演构想单与 3 张实码定调预审图（待确认）",
+                rehearsal=non_interactive,
+            )
+            record_milestone(pipeline_dir, "stop1b_storyboard", "已完成代码制片三帧实码预审")
+            set_dialogue_stage(pipeline_dir, "storyboard", "已生成导演构想单与三帧实码预审图，等待拍板")
+            prog_card = render_progress_card(pipeline_dir, user_type="faceless_visual", track=args.track, write_files=True)
+            print(
+                f"[code-video/opuscar] 三帧实码预审已就绪 -> "
+                f"{pipeline_dir / '00_导演构想单.md'} | {pipeline_dir / '00_style_frames_3up.png'}"
+            )
+            print("\n" + prog_card["markdown_card"])
+            return
+        assert scenes_dir is not None
         run_step1([scenes_dir], pipeline_dir)
         eff_director_plan = _maybe_prepare_pro_director_plan(
             pipeline_dir,
@@ -5332,6 +5958,8 @@ def main() -> None:
                 code_html_p=Path(args.code_html) if args.code_html else None,
                 code_backend=args.code_backend,
                 visual_preset=getattr(args, "visual_preset", None),
+                visual_engine=eff_code_engine,
+                opuscar_style=args.opuscar_style,
             )
             run_step1([new_scenes_dir], pipeline_dir)
             run_step4(
@@ -5400,6 +6028,8 @@ def main() -> None:
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
             creative_mode=args.creative_mode,
+            card_renderer=args.card_renderer,
+            opuscar_style=args.opuscar_style,
         )
     elif args.mode == "plan-only":
         if args.entry == "new" and not args.raw_dir:
@@ -5651,6 +6281,8 @@ def main() -> None:
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
             creative_mode=args.creative_mode,
+            card_renderer=args.card_renderer,
+            opuscar_style=args.opuscar_style,
         )
     else:
         if args.mode in ("full", "lock-preview"):
@@ -5804,6 +6436,8 @@ def main() -> None:
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
             creative_mode=args.creative_mode,
+            card_renderer=args.card_renderer,
+            opuscar_style=args.opuscar_style,
         )
 
     if res.get("paused_for_director"):

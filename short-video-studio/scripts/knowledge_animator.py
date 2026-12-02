@@ -9,15 +9,17 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -25,16 +27,19 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from common import (
     ASSETS_DIR,
+    HYPERFRAMES_VERSION,
     TARGET_LUFS,
     detect_browser_renderer,
     ffprobe_media,
     find_bin,
     find_commercial_font,
+    link_or_copy,
     maybe_reexec_in_venv,
     measure_lufs_ebur128,
     parse_fps,
     read_json,
     read_wav_as_48k_stereo,
+    sha256_file,
     write_json,
     write_wav_48k_stereo,
 )
@@ -58,6 +63,24 @@ from text_utils import (
 import numpy as np
 
 CANVAS_RUNTIME_DIR = ASSETS_DIR / "canvas_runtime"
+OPUSCAR_RUNTIME_DIR = ASSETS_DIR / "opuscar_runtime"
+CAPTURE_MJS = _SCRIPTS_DIR / "capture_html_video.mjs"
+
+_AUTO_FILM_GRAIN_BY_COMPOSITOR: Dict[str, int] = {
+    "ink_wash_paper": 2,
+    "risograph_print": 2,
+    "blueprint_draft": 1,
+    "archive_lighttable": 2,
+    "watercolor_journal": 2,
+    "crt_phosphor": 3,
+}
+
+_RATIO_TO_SIZE: Dict[str, Tuple[int, int]] = {
+    "9x16": (1080, 1920),
+    "16x9": (1920, 1080),
+    "1x1": (1080, 1080),
+    "3x4": (1080, 1440),
+}
 _DANGLING_TAIL_CHARS = set("的得地了着过和与及并在是有把被给就只都而且但比让从对向将更很最太挺超")
 _DANGLING_TAIL_WORDS = (
     "真的", "非常", "十分", "比较", "更加", "特别", "相当", "极其",
@@ -864,8 +887,41 @@ def init_animation_project(
     lines_override: Optional[List[Dict[str, Any]]] = None,
     palette: Optional[Dict[str, str]] = None,
     audio_events_path: Optional[Path] = None,
+    engine: str = "legacy",
+    style_slug: str = "ink-wash",
+    treatment: Optional[Union[Dict[str, Any], Path, str]] = None,
+    duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """初始化独立知识动画工程目录（舞台运行时 + 商用字体注入 + 双比例 4K 封面模板 + 初始字幕稿与时间轴）。"""
+    """初始化独立知识动画工程目录（legacy 舞台或 opuscar 连续摄影机物理材质舞台）。"""
+    if str(engine or "legacy").strip().lower() == "opuscar":
+        from director_treatment import build_treatment
+
+        eff_treatment: Dict[str, Any]
+        if isinstance(treatment, (str, Path)):
+            eff_treatment = read_json(Path(treatment))
+        elif isinstance(treatment, dict):
+            eff_treatment = dict(treatment)
+        else:
+            segs = lines_override or [
+                {"text": f"{title}：{one_idea}"},
+                {"text": "拆开正反对比与底层逻辑"},
+                {"text": f"回到开头结论，{one_idea}"},
+            ]
+            eff_treatment = build_treatment(
+                topic=title,
+                script_segments=segs,
+                style_slug=style_slug,
+                duration_sec=duration_sec,
+                brief={"title": title, "core_claim": one_idea},
+            )
+        return scaffold_opuscar_animation(
+            project_dir=project_dir,
+            treatment=eff_treatment,
+            script_segments=lines_override,
+            ratio=ratio,
+            font_mode=font_mode,
+        )
+
     proj = Path(project_dir).resolve()
     stage_dir = proj / "stage"
     work_dir = proj / "work"
@@ -1012,24 +1068,152 @@ def _decode_gray_frames(video_path: Path, width: int = 192) -> Tuple[np.ndarray,
     return frames, fps, dur, vw, vh
 
 
+def _resolve_surface_tone(surface_tone: Optional[str], dark_style: bool) -> str:
+    if surface_tone is not None:
+        tone = str(surface_tone).strip().lower()
+        if tone in ("dark", "light", "paper"):
+            return tone
+    return "dark" if dark_style else "light"
+
+
+def _detect_single_frame_spikes(
+    g: np.ndarray,
+    diff_full: np.ndarray,
+    t_axis: np.ndarray,
+    fps: float,
+    cut_ranges: List[Tuple[float, float]],
+    cadence_fps: Optional[float] = None,
+) -> List[Dict[str, float]]:
+    def _in_range(x: float, rs: List[Tuple[float, float]], pad: float = 0.0) -> bool:
+        return any((a - pad) <= x <= (b + pad) for a, b in rs)
+
+    use_cadence = cadence_fps is not None and float(cadence_fps) > 0.0 and float(cadence_fps) < fps * 0.75
+    diff_cadence: Optional[np.ndarray] = None
+    t_cadence: Optional[np.ndarray] = None
+    if use_cadence:
+        cfps = float(cadence_fps)
+        n_steps = max(2, int(math.floor((len(g) - 1) * cfps / max(1e-3, fps))) + 1)
+        cadence_idx = sorted({min(len(g) - 1, int(round(j * fps / cfps))) for j in range(n_steps)})
+        if len(cadence_idx) >= 3:
+            gc = g[cadence_idx]
+            diff_cadence = np.abs(np.diff(gc, axis=0)).mean(axis=(1, 2))
+            t_cadence = np.array(
+                [(cadence_idx[m] + cadence_idx[m + 1]) * 0.5 / max(1e-3, fps) for m in range(len(diff_cadence))],
+                dtype=np.float32,
+            )
+
+    spikes: List[Dict[str, float]] = []
+    for k in range(2, len(diff_full) - 2):
+        nb = float(np.median(np.r_[diff_full[k - 2 : k], diff_full[k + 1 : k + 3]]))
+        if diff_cadence is not None and t_cadence is not None and len(diff_cadence) >= 3:
+            tk = float(t_axis[k])
+            m = int(np.argmin(np.abs(t_cadence - tk)))
+            left = diff_cadence[max(0, m - 5) : max(0, m - 1)]
+            right = diff_cadence[min(len(diff_cadence), m + 2) : min(len(diff_cadence), m + 6)]
+            cand = np.r_[left, right]
+            if len(cand) < 2:
+                cand = np.r_[diff_cadence[max(0, m - 4) : m], diff_cadence[m + 1 : min(len(diff_cadence), m + 5)]]
+            if len(cand) > 0:
+                nb = max(nb, float(np.median(cand)))
+        if float(diff_full[k]) > 6.0 and float(diff_full[k]) > 3.0 * max(nb, 0.8):
+            if not _in_range(float(t_axis[k]), cut_ranges, pad=1.5 / fps):
+                spikes.append({"t_sec": round(float(t_axis[k]), 3), "delta": round(float(diff_full[k]), 2), "neighbor": round(nb, 2)})
+    return spikes
+
+
+def _detect_flash_frames(frame_means: np.ndarray, fps: float, surface_tone: str) -> List[float]:
+    flashes: List[float] = []
+    if surface_tone == "dark":
+        for k in range(1, len(frame_means) - 1):
+            if (frame_means[k] < 6.0 or frame_means[k] > 249.0) and abs(frame_means[k] - frame_means[k - 1]) > 40.0:
+                flashes.append(round(k / fps, 3))
+    else:
+        for k in range(1, len(frame_means) - 1):
+            black_flash = frame_means[k] < 6.0 and abs(frame_means[k] - frame_means[k - 1]) > 40.0
+            white_spike = (
+                (frame_means[k] - frame_means[k - 1]) > 55.0
+                and (frame_means[k] - frame_means[k + 1]) > 55.0
+            )
+            if black_flash or white_spike:
+                flashes.append(round(k / fps, 3))
+    return flashes
+
+
+def _evaluate_luminance_fingerprint(g: np.ndarray, fps: float, surface_tone: str) -> Dict[str, Any]:
+    stride2 = max(1, int(round(fps * 2.0)))
+    gl = g[::stride2][:, : max(1, int(0.85 * g.shape[1]))]
+    flat = gl.reshape(len(gl), -1)
+    p05 = round(float(np.median(np.percentile(flat, 5, axis=1))), 1)
+    p95 = round(float(np.median(np.percentile(flat, 95, axis=1))), 1)
+    p99 = round(float(np.median(np.percentile(flat, 99, axis=1))), 1)
+    luma_std = round(float(np.median(flat.std(axis=1))), 2)
+    contrast_span = round(float(p95 - p05), 1)
+    bright_pct = round(float(np.median((gl > 110).mean(axis=(1, 2)))) * 100.0, 2)
+    luma_mean = round(float(np.median(gl.mean(axis=(1, 2)))), 1)
+    near_black_ratio = round(float(((gl < 18).mean(axis=(1, 2)) > 0.85).mean()), 3)
+
+    luma_ok = True
+    luma_notes: List[str] = []
+    if near_black_ratio > 0.25:
+        luma_ok = False
+        luma_notes.append(f"近黑帧占比 {near_black_ratio:.1%} 过高（>25%）")
+    if surface_tone == "dark":
+        if p99 < 130.0:
+            luma_ok = False
+            luma_notes.append(f"亮部峰值 p99={p99} 偏暗（目标 >=130），建议增强主体高光/亮核")
+        if bright_pct < 1.0:
+            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏少（推荐 1.5–2.4%）")
+        elif bright_pct > 4.5:
+            luma_ok = False
+            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏亮（>4.5% 易过曝）")
+        if luma_mean > 32.0:
+            luma_notes.append(f"整体均值 {luma_mean} 偏亮（暗底推荐 17–24）")
+    else:
+        if p05 > 248.0 and luma_std < 4.0:
+            luma_ok = False
+            luma_notes.append(f"亮底疑似全白死屏/过曝（p05={p05} > 248 且 std={luma_std} < 4.0）")
+        if contrast_span < 28.0:
+            luma_ok = False
+            luma_notes.append(f"亮底内容墨迹对比度不足（p95-p05={contrast_span} < 28.0）")
+
+    return {
+        "surface_tone": surface_tone,
+        "p05": p05,
+        "p95": p95,
+        "p99": p99,
+        "contrast_span": contrast_span,
+        "luma_std": luma_std,
+        "bright_pixel_pct": bright_pct,
+        "mean_luma": luma_mean,
+        "near_black_frame_ratio": near_black_ratio,
+        "ok": luma_ok,
+        "notes": luma_notes,
+    }
+
+
 def audit_animation_video(
     video_path: Path,
     dead_sec: float = 2.5,
     holds: Optional[List[Tuple[float, float]]] = None,
     cut_ranges: Optional[List[Tuple[float, float]]] = None,
     dark_style: bool = True,
+    surface_tone: Optional[str] = None,
+    cadence_fps: Optional[float] = None,
+    readcheck_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     动画成片硬伤与视觉秩序体检：
-    1. 6x6 分区 15fps 活跃度与死区检测（精准适配暗底细线动画）；
-    2. 单帧跳变（3 倍邻帧中位数）与黑白闪帧检测；
-    3. 暗底亮度指纹四指标（去底部 15% 字幕带：p99 / 高亮>110占比 / 画面均值 / 近黑帧占比）。
+    1. 6x6 分区 15fps 活跃度与死区检测（精准适配暗底/亮纸动画）；
+    2. 单帧跳变（支持 12fps 拍二 cadence_fps 防误杀）与黑白闪帧检测；
+    3. 按 surface_tone（dark / light / paper）分流亮度指纹校验（去底部 15% 字幕带）；
+    4. 可选集成 readcheck_report 阅读时长硬门禁。
     """
     vp = Path(video_path).resolve()
     g, fps, dur, vw, vh = _decode_gray_frames(vp, width=192)
     if len(g) < 3:
         return {"video": str(vp), "error": "too_few_frames", "passed": False}
 
+    eff_surface_tone = _resolve_surface_tone(surface_tone, dark_style)
     diff_full = np.abs(np.diff(g, axis=0)).mean(axis=(1, 2))
     t_axis = (np.arange(len(diff_full)) + 1) / fps
     holds = holds or []
@@ -1070,46 +1254,29 @@ def audit_animation_video(
         else:
             i += 1
 
-    # 2) 单帧跳变与黑白闪帧
-    spikes: List[Dict[str, float]] = []
-    for k in range(2, len(diff_full) - 2):
-        nb = float(np.median(np.r_[diff_full[k - 2 : k], diff_full[k + 1 : k + 3]]))
-        if float(diff_full[k]) > 6.0 and float(diff_full[k]) > 3.0 * max(nb, 0.8):
-            if not _in_range(float(t_axis[k]), cut_ranges, pad=1.5 / fps):
-                spikes.append({"t_sec": round(float(t_axis[k]), 3), "delta": round(float(diff_full[k]), 2), "neighbor": round(nb, 2)})
-
+    # 2) 单帧跳变（兼容拍二 cadence_fps）与黑白闪帧
+    spikes = _detect_single_frame_spikes(g, diff_full, t_axis, fps, cut_ranges, cadence_fps=cadence_fps)
     frame_means = g.mean(axis=(1, 2))
-    flashes = [
-        round(k / fps, 3)
-        for k in range(1, len(frame_means) - 1)
-        if (frame_means[k] < 6.0 or frame_means[k] > 249.0) and abs(frame_means[k] - frame_means[k - 1]) > 40.0
-    ]
+    flashes = _detect_flash_frames(frame_means, fps, eff_surface_tone)
 
-    # 3) 暗底亮度指纹（每 2 秒采样、去底部 15% 字幕带）
-    stride2 = max(1, int(round(fps * 2.0)))
-    gl = g[::stride2][:, : max(1, int(0.85 * g.shape[1]))]
-    p99 = round(float(np.median(np.percentile(gl.reshape(len(gl), -1), 99, axis=1))), 1)
-    bright_pct = round(float(np.median((gl > 110).mean(axis=(1, 2)))) * 100.0, 2)
-    luma_mean = round(float(np.median(gl.mean(axis=(1, 2)))), 1)
-    near_black_ratio = round(float(((gl < 18).mean(axis=(1, 2)) > 0.85).mean()), 3)
+    # 3) 按 surface_tone 分流亮度指纹（每 2 秒采样、去底部 15% 字幕带）
+    luma_fp = _evaluate_luminance_fingerprint(g, fps, eff_surface_tone)
+    luma_ok = bool(luma_fp["ok"])
 
-    luma_ok = True
-    luma_notes: List[str] = []
-    near_black_ok = near_black_ratio <= 0.25
-    if not near_black_ok:
-        luma_ok = False
-        luma_notes.append(f"近黑帧占比 {near_black_ratio:.1%} 过高（>25%）")
-    if dark_style:
-        if p99 < 130.0:
-            luma_ok = False
-            luma_notes.append(f"亮部峰值 p99={p99} 偏暗（目标 >=130），建议增强主体高光/亮核")
-        if bright_pct < 1.0:
-            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏少（推荐 1.5–2.4%）")
-        elif bright_pct > 4.5:
-            luma_ok = False
-            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏亮（>4.5% 易过曝）")
-        if luma_mean > 32.0:
-            luma_notes.append(f"整体均值 {luma_mean} 偏亮（暗底推荐 17–24）")
+    # 4) 可选阅读时长硬门禁合并
+    readcheck_ok = True
+    readcheck_summary: Optional[Dict[str, Any]] = None
+    if isinstance(readcheck_report, dict):
+        rc_failures = list(readcheck_report.get("failures") or [])
+        rc_passed = bool(readcheck_report.get("passed", False)) and len(rc_failures) == 0
+        rc_status = str(readcheck_report.get("status") or ("PASS" if rc_passed else "FAIL"))
+        readcheck_ok = rc_passed
+        readcheck_summary = {
+            "status": rc_status,
+            "passed": rc_passed,
+            "failed_count": len(rc_failures),
+            "failures": rc_failures[:20],
+        }
 
     spikes_ok = len(spikes) == 0
     moving_ratio = round(float((act > 1.5).mean()), 3)
@@ -1120,28 +1287,25 @@ def audit_animation_video(
     mx_bin = max(sec_bins) if sec_bins else 1.0
     sparkline = "".join(" ▁▂▃▄▅▆▇█"[min(8, int(8 * v / max(1e-4, mx_bin) + 0.5))] for v in sec_bins)
 
-    return {
+    res: Dict[str, Any] = {
         "video": str(vp),
         "width": vw,
         "height": vh,
         "fps": round(fps, 3),
         "duration_sec": round(dur, 3),
+        "surface_tone": eff_surface_tone,
+        "cadence_fps": float(cadence_fps) if cadence_fps is not None else None,
         "dead_zones": dead_zones,
         "single_frame_spikes": spikes[:12],
         "single_frame_spike_count": len(spikes),
         "flash_frames": flashes[:10],
         "moving_ratio": moving_ratio,
         "activity_sparkline": sparkline,
-        "luminance_fingerprint": {
-            "p99": p99,
-            "bright_pixel_pct": bright_pct,
-            "mean_luma": luma_mean,
-            "near_black_frame_ratio": near_black_ratio,
-            "ok": luma_ok,
-            "notes": luma_notes,
-        },
-        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and spikes_ok and luma_ok),
+        "luminance_fingerprint": luma_fp,
+        "readcheck": readcheck_summary,
+        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and spikes_ok and luma_ok and readcheck_ok),
     }
+    return res
 
 
 def build_review_pack(
@@ -1286,6 +1450,915 @@ def build_review_pack(
     }
 
 
+# ===========================================================================
+# Opuscar Wave 2 电影级物理材质连续摄影机舞台、物理四分轨混音与双端可编辑工程导出
+# ===========================================================================
+
+
+def _resolve_treatment_obj(
+    treatment: Union[Dict[str, Any], Path, str],
+    script_segments: Optional[Sequence[Any]] = None,
+    style_slug: str = "ink-wash",
+    duration_sec: Optional[float] = None,
+) -> Dict[str, Any]:
+    if isinstance(treatment, (str, Path)):
+        return read_json(Path(treatment))
+    if isinstance(treatment, dict):
+        return dict(treatment)
+    from director_treatment import build_treatment
+
+    return build_treatment(
+        topic="知识讲解短片",
+        script_segments=script_segments,
+        style_slug=style_slug,
+        duration_sec=duration_sec,
+    )
+
+
+def scaffold_opuscar_animation(
+    project_dir: Union[str, Path],
+    treatment: Union[Dict[str, Any], Path, str],
+    script_segments: Optional[Sequence[Any]] = None,
+    *,
+    ratio: str = "9x16",
+    font_mode: str = "sans",
+    style_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    初始化 Opuscar 连续摄影机物理材质知识动画工程：
+    1. 在 project_dir 下布局 `stage/opuscar_stage.html` 与同级 `opuscar_runtime/`（确保相对路径 `../opuscar_runtime/` 零 404）；
+    2. 落盘 `00_treatment.json`（根目录与 stage 目录同源）与 100% 大白话 `00_导演构想单.md`；
+    3. 按剧本文字子集化注入随仓开源商用字体（SVSSans / SVSSerif）到 `opuscar_stage.html`。
+    """
+    from director_treatment import render_treatment_markdown
+    from opuscar_bridge import resolve_style_contract
+
+    proj = Path(project_dir).resolve()
+    stage_dir = proj / "stage"
+    work_dir = proj / "work"
+    out_dir = proj / "out"
+    runtime_dst = proj / "opuscar_runtime"
+    for d in (stage_dir, work_dir, out_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    tr = _resolve_treatment_obj(
+        treatment,
+        script_segments=script_segments,
+        style_slug=style_slug or "ink-wash",
+    )
+    if style_slug:
+        contract = resolve_style_contract(style_slug)
+        tr["style_slug"] = contract["slug"]
+        tr["compositor_id"] = contract["builtin_compositor"]
+        tr["surface_tone"] = contract["surface_tone"]
+        tr["cadence_fps"] = int(contract["cadence_fps"])
+
+    stage_src = CANVAS_RUNTIME_DIR / "opuscar_stage.html"
+    if not stage_src.is_file():
+        raise FileNotFoundError(f"缺少 Opuscar 物理材质舞台模板: {stage_src}")
+    shutil.copy2(stage_src, stage_dir / "opuscar_stage.html")
+
+    cover_src = CANVAS_RUNTIME_DIR / "cover_4k.html"
+    if cover_src.is_file():
+        shutil.copy2(cover_src, stage_dir / "cover_4k.html")
+
+    if not OPUSCAR_RUNTIME_DIR.is_dir():
+        raise FileNotFoundError(f"缺少 Wave 1 opuscar_runtime 运行时目录: {OPUSCAR_RUNTIME_DIR}")
+    shutil.copytree(OPUSCAR_RUNTIME_DIR, runtime_dst, dirs_exist_ok=True)
+
+    # 双位同源落盘 00_treatment.json + 100% 大白话 00_导演构想单.md
+    tr_root = proj / "00_treatment.json"
+    tr_stage = stage_dir / "00_treatment.json"
+    tr_md = proj / "00_导演构想单.md"
+    write_json(tr_root, tr)
+    write_json(tr_stage, tr)
+    md_text = render_treatment_markdown(tr)
+    tr_md.write_text(md_text, encoding="utf-8")
+
+    # 收集剧本及舞台中可能出现的所有中文字符用于字体子集化（零缺失、零豆腐块）
+    extra_chars_parts: List[str] = [
+        str(tr.get("title") or ""),
+        str(tr.get("topic") or ""),
+        str(tr.get("logline") or ""),
+        "道印图档记讯数核心拆解留白呼吸对照结论",
+    ]
+    for sh in tr.get("shots") or []:
+        extra_chars_parts.append(str(sh.get("headline") or ""))
+        extra_chars_parts.append(str(sh.get("subline") or ""))
+        for el in sh.get("elements") or []:
+            extra_chars_parts.append(str(el))
+    font_info = inject_stage_commercial_fonts(
+        stage_dir,
+        extra_text="".join(extra_chars_parts),
+        html_files=("opuscar_stage.html", "cover_4k.html"),
+    )
+
+    return {
+        "engine": "opuscar",
+        "project_dir": str(proj),
+        "stage_dir": str(stage_dir),
+        "runtime_dir": str(runtime_dst),
+        "stage_html": str(stage_dir / "opuscar_stage.html"),
+        "treatment_json": str(tr_root),
+        "treatment_stage_json": str(tr_stage),
+        "treatment_md": str(tr_md),
+        "ratio": ratio,
+        "font_mode": font_mode,
+        "style_slug": tr.get("style_slug"),
+        "compositor_id": tr.get("compositor_id"),
+        "surface_tone": tr.get("surface_tone"),
+        "cadence_fps": int(tr.get("cadence_fps") or 12),
+        "duration_sec": float(tr.get("duration_sec") or 8.0),
+        "fonts": font_info,
+    }
+
+
+def mix_opuscar_animation_audio(
+    video_in: Union[str, Path],
+    video_out: Union[str, Path],
+    events_json: Union[str, Path, Sequence[Dict[str, Any]], Dict[str, Any]],
+    material_id: str,
+    work_dir: Union[str, Path],
+    *,
+    duration_sec: Optional[float] = None,
+    voice_wav: Optional[Union[str, Path]] = None,
+    enable_music: bool = True,
+    j_cut_sec: float = 0.18,
+    seed: int = 11,
+) -> Dict[str, Any]:
+    """
+    Opuscar 物理音频引擎全链路混音与封装（彻底告别死板循环 BGM）：
+    1. 消费 capture_html_video.mjs 导出的 `events.json`，调用 `physical_audio_engine.synthesize_soundscape()`
+       合成物理建模乐器 + 物质拟音 + J-cut + 真实 -60dB Silence Drop；
+    2. 输出标准四分轨 WAV（08_voice_stem.wav / 08_music_stem.wav / 08_sfx_stem.wav / 08_ambience_stem.wav）；
+    3. 经 `master_audio_true_peak_safe()` 统一母带响度至 `-14.0 ± 1.5 LUFS, <= -0.5 dBTP` 并单次编码 AAC；
+    4. 无损合流视频与已校验 AAC 母带（`-c:a copy` 绝不二次重编，严格守恒 BT.709 TV Range）。
+    """
+    from physical_audio_engine import (
+        SR,
+        master_audio_true_peak_safe,
+        normalize_material_id,
+        synthesize_soundscape,
+    )
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("需要 ffmpeg 封装物理音景终片。")
+
+    vin = Path(video_in).resolve()
+    vout = Path(video_out).resolve()
+    wd = Path(work_dir).resolve()
+    wd.mkdir(parents=True, exist_ok=True)
+
+    meta = ffprobe_media(vin)
+    vid_dur = max(1.0, float(meta.get("format", {}).get("duration") or duration_sec or 6.0))
+
+    has_voice = bool(voice_wav and Path(voice_wav).is_file())
+    voice_arr = np.zeros((0, 2), dtype=np.float32)
+    voice_dur = 0.0
+    if has_voice and voice_wav is not None:
+        voice_arr, _ = read_wav_as_48k_stereo(Path(voice_wav), target_sr=SR)
+        voice_dur = len(voice_arr) / float(SR)
+
+    eff_dur = max(vid_dur, float(duration_sec or 0.0), (voice_dur + 0.12) if has_voice else 0.0)
+    mat_id = normalize_material_id(material_id)
+
+    sc_dir = wd / "soundscape"
+    sc_manifest = synthesize_soundscape(
+        events=events_json,
+        material_id=mat_id,
+        duration_sec=eff_dur,
+        out_dir=sc_dir,
+        sr=SR,
+        voice_duration_sec=voice_dur if has_voice else None,
+        enable_music=enable_music,
+        j_cut_sec=j_cut_sec,
+        seed=seed,
+    )
+
+    # 规范落盘标准四分轨（供 HyperFrames & 剪映原生草稿直接引用）
+    stems_dir = wd / "stems"
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    voice_stem_p = stems_dir / "08_voice_stem.wav"
+    music_stem_p = stems_dir / "08_music_stem.wav"
+    sfx_stem_p = stems_dir / "08_sfx_stem.wav"
+    amb_stem_p = stems_dir / "08_ambience_stem.wav"
+
+    n_samples = max(SR, int(round(eff_dur * SR)))
+    if has_voice and len(voice_arr) > 0:
+        v_buf = np.zeros((n_samples, 2), dtype=np.float32)
+        c = min(n_samples, len(voice_arr))
+        v_buf[:c] = voice_arr[:c]
+        write_wav_48k_stereo(voice_stem_p, v_buf, SR)
+    else:
+        write_wav_48k_stereo(voice_stem_p, np.zeros((n_samples, 2), dtype=np.float32), SR)
+
+    shutil.copy2(Path(sc_manifest["files"]["music"]), music_stem_p)
+    shutil.copy2(Path(sc_manifest["files"]["foley"]), sfx_stem_p)
+    shutil.copy2(Path(sc_manifest["files"]["ambience"]), amb_stem_p)
+
+    master_wav_p = wd / "08_master.wav"
+    master_m4a_p = wd / "08_master.m4a"
+    master_res = master_audio_true_peak_safe(
+        out_wav=master_wav_p,
+        out_m4a=master_m4a_p,
+        voice_wav=voice_stem_p if has_voice else None,
+        music_wav=music_stem_p,
+        foley_wav=sfx_stem_p,
+        ambience_wav=amb_stem_p,
+    )
+
+    # 无损封装视频与已真峰验证的 AAC 母带（不二次重编 AAC）
+    tmp_mux = wd / "opuscar_mux_tmp.mp4"
+    pad_sec = max(0.0, eff_dur - vid_dur)
+    if pad_sec > 0.05:
+        mux_cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(vin),
+            "-i", str(master_m4a_p),
+            "-filter_complex", (
+                f"[0:v:0]tpad=stop_mode=clone:stop_duration={pad_sec:.3f},"
+                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vpad]"
+            ),
+            "-map", "[vpad]", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            str(tmp_mux),
+        ]
+    else:
+        mux_cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(vin),
+            "-i", str(master_m4a_p),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-shortest", "-movflags", "+faststart",
+            str(tmp_mux),
+        ]
+    subprocess.run(mux_cmd, check=True)
+    vout.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(tmp_mux), str(vout))
+
+    final_audio_r128 = measure_lufs_ebur128(vout, raise_on_error=False)
+    return {
+        "has_audio": True,
+        "engine": "opuscar_physical",
+        "material_id": mat_id,
+        "sound_family": sc_manifest.get("sound_family"),
+        "duration_sec": round(eff_dur, 3),
+        "has_voice": has_voice,
+        "stems_dir": str(stems_dir),
+        "stems": {
+            "voice": str(voice_stem_p),
+            "music": str(music_stem_p),
+            "sfx": str(sfx_stem_p),
+            "ambience": str(amb_stem_p),
+        },
+        "master_wav": str(master_wav_p),
+        "master_m4a": str(master_m4a_p),
+        "soundscape_manifest": sc_manifest["files"]["manifest"],
+        "events_placed_count": len(sc_manifest.get("events_placed") or []),
+        "silence_windows": sc_manifest.get("silence_windows") or [],
+        "integrated_lufs": master_res["lufs"],
+        "true_peak_dbtp": master_res["true_peak_dbtp"],
+        "master_passed": bool(master_res["passed"]),
+        "final_mp4_audio_metrics": final_audio_r128,
+        "video_out": str(vout),
+    }
+
+
+def _collect_editable_subtitles(
+    treatment: Dict[str, Any],
+    subtitles: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """整理可用于 HyperFrames 与剪映原生草稿的可编辑字幕条目。"""
+    rows: List[Dict[str, Any]] = []
+    if subtitles:
+        for idx, item in enumerate(subtitles, 1):
+            txt = str(item.get("text") or "").strip()
+            st = float(item.get("start_sec", item.get("start", 0.0)))
+            en = float(item.get("end_sec", item.get("end", st + 1.5)))
+            if txt and en > st + 0.05:
+                rows.append({"id": f"cap_{idx:03d}", "text": txt, "start_sec": round(st, 3), "end_sec": round(en, 3)})
+        if rows:
+            return rows
+
+    for idx, sh in enumerate(treatment.get("shots") or [], 1):
+        txt = str(sh.get("subline") or sh.get("headline") or "").strip()
+        st = float(sh.get("t_start", 0.0))
+        en = float(sh.get("t_end", st + 2.0))
+        if txt and en > st + 0.05:
+            rows.append({
+                "id": f"cap_{idx:03d}",
+                "text": txt,
+                "headline": str(sh.get("headline") or "").strip(),
+                "start_sec": round(st, 3),
+                "end_sec": round(en, 3),
+            })
+    return rows
+
+
+def export_knowledge_animation_editables(
+    project_dir: Union[str, Path],
+    video_path: Union[str, Path],
+    treatment: Dict[str, Any],
+    stems_dir: Union[str, Path],
+    subtitles: Optional[Sequence[Dict[str, Any]]] = None,
+    out_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    打通知识讲解动画双端可编辑工程导出：
+    1. HyperFrames 可编辑工程（可编辑 HTML 时间轴 + 主视频轨 + 原生可改字幕轨 + 四分轨音频 + 随仓字体）；
+    2. 剪映原生草稿（严格对齐 export_jianying_native.py 规范：draft_content.json / draft_meta_info.json，
+       含主视频轨 + 独立四分轨音频 + 原生可编辑真文字字幕轨，零硬编码个人绝对路径）。
+    """
+    from export_hyperframes import attach_hyperframes_launchers
+    from export_jianying_native import (
+        US,
+        _jy_os_value,
+        _safe_name,
+        _uid,
+        _us,
+        build_audio_material,
+        build_audio_segment,
+        build_text_material,
+        build_video_material,
+        build_video_segment,
+    )
+
+    proj = Path(project_dir).resolve()
+    vp = Path(video_path).resolve()
+    if not vp.is_file():
+        raise FileNotFoundError(f"待导出视频不存在: {vp}")
+    sdir = Path(stems_dir).resolve()
+    od = Path(out_dir).resolve() if out_dir is not None else (proj / "out" / "editables")
+    od.mkdir(parents=True, exist_ok=True)
+
+    info = ffprobe_media(vp)
+    vs = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
+    vw = int(vs.get("width") or 1080)
+    vh = int(vs.get("height") or 1920)
+    fps = int(round(parse_fps(str(vs.get("r_frame_rate") or "30/1")) or 30.0))
+    total_sec = max(
+        0.5,
+        float(info.get("format", {}).get("duration") or treatment.get("duration_sec") or 6.0),
+    )
+
+    title_raw = str(treatment.get("title") or proj.name or "knowledge_animation")
+    draft_slug = _safe_name(title_raw)
+    sub_rows = _collect_editable_subtitles(treatment, subtitles=subtitles)
+
+    stem_specs: List[Tuple[str, str, str, Path]] = [
+        ("voice", "人声轨", "voice", sdir / "08_voice_stem.wav"),
+        ("music", "物理配乐轨", "bgm", sdir / "08_music_stem.wav"),
+        ("sfx", "材质拟音轨", "sfx", sdir / "08_sfx_stem.wav"),
+        ("ambience", "空间底噪轨", "ambience", sdir / "08_ambience_stem.wav"),
+    ]
+    available_stems = [(role, label, cat, p) for role, label, cat, p in stem_specs if p.is_file()]
+
+    # ── 1) 导出 HyperFrames 可编辑工程 ────────────────────────────────────
+    hf_dir = od / "hyperframes_draft"
+    if hf_dir.exists():
+        shutil.rmtree(hf_dir)
+    (hf_dir / "media" / "sources").mkdir(parents=True, exist_ok=True)
+    (hf_dir / "media" / "audio").mkdir(parents=True, exist_ok=True)
+    (hf_dir / "media" / "fonts").mkdir(parents=True, exist_ok=True)
+
+    hf_video_dst = hf_dir / "media" / "sources" / "animation_master.mp4"
+    link_or_copy(vp, hf_video_dst)
+
+    font_src = find_commercial_font(
+        ["AlimamaShuHeiTi-Bold.otf", "SourceHanSerifCN-Bold.otf"],
+        verified_only=True,
+    )
+    font_css = ""
+    if font_src and Path(font_src).is_file():
+        fp = Path(font_src)
+        fdst = hf_dir / "media" / "fonts" / fp.name
+        link_or_copy(fp, fdst)
+        fmt = "opentype" if fp.suffix.lower() == ".otf" else "truetype"
+        font_css = (
+            f"    @font-face {{ font-family: 'CustomStudioFont'; "
+            f"src: url('media/fonts/{fp.name}') format('{fmt}'); font-weight: 100 900; font-display: block; }}"
+        )
+
+    surface_tone = str(treatment.get("surface_tone") or "paper")
+    sub_fg = "#F4F8FF" if surface_tone == "dark" else "#1D1B18"
+    sub_stroke = "rgba(10,16,28,0.85)" if surface_tone == "dark" else "rgba(245,241,232,0.92)"
+    safe_y_max = int((treatment.get("subtitle_style") or {}).get("safe_y_max") or 1160)
+    cap_top_px = max(safe_y_max + 180, int(round(vh * 0.725))) if vh >= vw else int(round(vh * 0.84))
+
+    hf_clips: List[str] = [
+        (
+            f'    <video id="track-video-main" class="clip picture" src="media/sources/animation_master.mp4" '
+            f'data-start="0.0000" data-duration="{total_sec:.4f}" data-media-start="0.0000" '
+            f'data-track-index="0" data-label="主动画画面" muted playsinline preload="metadata"></video>'
+        )
+    ]
+
+    for row in sub_rows:
+        st_s = max(0.0, min(total_sec, float(row["start_sec"])))
+        en_s = max(st_s + 0.05, min(total_sec, float(row["end_sec"])))
+        hf_clips.append(
+            f'    <div id="{html.escape(row["id"])}" class="clip cap-clip" data-start="{st_s:.4f}" '
+            f'data-duration="{(en_s - st_s):.4f}" data-track-index="1" data-label="原生字幕">{html.escape(row["text"])}</div>'
+        )
+
+    hf_audio_items: List[Dict[str, Any]] = []
+    for a_idx, (role, label, _cat, src_p) in enumerate(available_stems):
+        dst_a = hf_dir / "media" / "audio" / src_p.name
+        link_or_copy(src_p, dst_a)
+        rel_a = f"media/audio/{src_p.name}"
+        clip_id = f"audio-{role}-001"
+        hf_clips.append(
+            f'    <audio id="{clip_id}" data-label="{html.escape(label)}" src="{rel_a}" '
+            f'data-track-index="{2 + a_idx}" data-start="0.0000" data-duration="{total_sec:.4f}" '
+            f'data-media-start="0.0000" data-volume="1.0"></audio>'
+        )
+        hf_audio_items.append({"id": clip_id, "role": role, "label": label, "src": rel_a})
+
+    hf_html = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width={vw}, height={vh}">
+  <title>{html.escape(title_raw)} · HyperFrames</title>
+  <style>
+{font_css}
+    * {{ box-sizing:border-box; }}
+    html, body {{ margin:0; width:{vw}px; height:{vh}px; overflow:hidden; background:#000; }}
+    #main {{ position:relative; width:100%; height:100%; overflow:hidden; font-family:CustomStudioFont,sans-serif; }}
+    .clip {{ position:absolute; }}
+    .picture {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:10; }}
+    .cap-clip {{
+      left:64px; right:64px; top:{cap_top_px}px; z-index:40;
+      text-align:center; font-size:{38 if vh >= vw else 34}px; font-weight:800; line-height:1.25;
+      color:{sub_fg}; -webkit-text-stroke:4px {sub_stroke}; paint-order:stroke fill;
+    }}
+  </style>
+</head>
+<body>
+  <div id="main" data-composition-id="main" data-no-timeline data-start="0" data-duration="{total_sec:.4f}"
+       data-fps="{fps}" data-width="{vw}" data-height="{vh}">
+{chr(10).join(hf_clips)}
+  </div>
+</body>
+</html>
+"""
+    hf_entry = hf_dir / "index.html"
+    hf_entry.write_text(hf_html, encoding="utf-8")
+    write_json(hf_dir / "hyperframes.json", {
+        "$schema": "https://hyperframes.heygen.com/schema/hyperframes.json",
+        "paths": {"blocks": "compositions", "components": "compositions/components", "assets": "media"},
+        "media": {"autoProxy": True},
+    })
+    attach_hyperframes_launchers(hf_dir)
+    hf_receipt = {
+        "format": "svs-hyperframes-studio-v2",
+        "engine": "opuscar_knowledge_animation",
+        "cli_version": HYPERFRAMES_VERSION,
+        "entry_sha256": sha256_file(hf_entry),
+        "duration_sec": round(total_sec, 4),
+        "fps": fps,
+        "width": vw,
+        "height": vh,
+        "compositor_id": treatment.get("compositor_id"),
+        "counts": {
+            "video": 1,
+            "captions": len(sub_rows),
+            "audio": len(hf_audio_items),
+        },
+        "audio": hf_audio_items,
+    }
+    write_json(hf_dir / "studio_export.json", hf_receipt)
+    (hf_dir / "README_HyperFrames使用说明.txt").write_text(
+        f"《{title_raw}》可编辑 HyperFrames 工程\n\n"
+        "双击启动器或运行 npx hyperframes preview . 即可在时间线里独立调整主画面、原生文字字幕及四条音频分轨。\n",
+        encoding="utf-8",
+    )
+
+    # ── 2) 导出剪映原生草稿（严格对齐 export_jianying_native.py Schema）────
+    jy_parent = od / "jianying_native"
+    jy_draft_dir = jy_parent / draft_slug
+    if jy_draft_dir.exists():
+        shutil.rmtree(jy_draft_dir)
+    (jy_draft_dir / "materials" / "video").mkdir(parents=True, exist_ok=True)
+    (jy_draft_dir / "materials" / "audio").mkdir(parents=True, exist_ok=True)
+
+    root_uuid = _uid()
+    jy_video_dst = jy_draft_dir / "materials" / "video" / "animation_master.mp4"
+    shutil.copy2(vp, jy_video_dst)
+    v_mat, v_speed = build_video_material(jy_video_dst, total_sec, root_uuid, draft_slug)
+    v_mat["width"] = vw
+    v_mat["height"] = vh
+    v_mat["has_audio"] = False
+    v_seg = build_video_segment(v_mat["id"], v_speed["id"], 0.0, total_sec, 0.0, render_index=0, volume=0.0)
+
+    jy_texts: List[Dict[str, Any]] = []
+    jy_text_segs: List[Dict[str, Any]] = []
+    sub_spec = {
+        "source_font_family": "Source Han Serif CN" if surface_tone == "paper" else "Source Han Sans CN",
+        "font_size_jianying_units": 14.0,
+        "primary_color": "#F4F8FF" if surface_tone == "dark" else "#1D1B18",
+        "stroke_color": "#0A101C" if surface_tone == "dark" else "#F5F1E8",
+        "stroke_width": 6,
+        "safe_y_ratio": round(cap_top_px / max(1.0, float(vh)), 4),
+    }
+    for row in sub_rows:
+        st_s = max(0.0, min(total_sec, float(row["start_sec"])))
+        en_s = max(st_s + 0.05, min(total_sec, float(row["end_sec"])))
+        t_mat, t_seg = build_text_material(row["text"], sub_spec, start_sec=st_s, end_sec=en_s)
+        t_seg["render_index"] = 30
+        jy_texts.append(t_mat)
+        jy_text_segs.append(t_seg)
+
+    jy_audios: List[Dict[str, Any]] = []
+    jy_audio_tracks: List[Dict[str, Any]] = []
+    for role, label, cat, src_p in available_stems:
+        dst_a = jy_draft_dir / "materials" / "audio" / src_p.name
+        shutil.copy2(src_p, dst_a)
+        a_mat = build_audio_material(dst_a, total_sec, root_uuid, label, cat)
+        a_seg = build_audio_segment(a_mat["id"], total_sec, 0.0, volume=1.0)
+        jy_audios.append(a_mat)
+        jy_audio_tracks.append({
+            "attribute": 0,
+            "flag": 0,
+            "id": _uid(),
+            "is_default_name": False,
+            "name": f"audio_{role}",
+            "segments": [a_seg],
+            "type": "audio",
+        })
+
+    jy_tracks: List[Dict[str, Any]] = [
+        {
+            "attribute": 0,
+            "flag": 0,
+            "id": _uid(),
+            "is_default_name": True,
+            "name": "main_video",
+            "segments": [v_seg],
+            "type": "video",
+        }
+    ]
+    if jy_text_segs:
+        jy_tracks.append({
+            "attribute": 0,
+            "flag": 0,
+            "id": _uid(),
+            "is_default_name": False,
+            "name": "editable_subtitles",
+            "segments": jy_text_segs,
+            "type": "text",
+        })
+    jy_tracks.extend(jy_audio_tracks)
+
+    now_us = int(time.time() * US)
+    jy_content: Dict[str, Any] = {
+        "canvas_config": {"height": vh, "ratio": "original", "width": vw},
+        "color_space": 0,
+        "config": {
+            "adjust_max_index": 1,
+            "attachment_info": [],
+            "combination_max_index": 1,
+            "export_range": None,
+            "extract_audio_last_index": len(jy_audios),
+            "lyrics_recognition_id": "",
+            "lyrics_sync": True,
+            "lyrics_taskinfo": [],
+            "maintrack_adsorb": True,
+            "material_save_mode": 0,
+            "multi_language_current": "none",
+            "multi_language_list": [],
+            "multi_language_main": "none",
+            "multi_language_mode": "none",
+            "original_sound_last_index": 1,
+            "record_audio_last_index": 1,
+            "sticker_max_index": 1,
+            "subtitle_keywords_config": None,
+            "subtitle_recognition_id": "",
+            "subtitle_sync": True,
+            "subtitle_taskinfo": [],
+            "system_font_list": [],
+            "video_mute": False,
+            "zoom_info_params": None,
+        },
+        "duration": _us(total_sec),
+        "extra_info": None,
+        "fps": float(fps),
+        "function_assistant_info": {"fps": {}},
+        "free_render_index_mode_on": False,
+        "group_container": None,
+        "id": _uid(),
+        "is_minimal_draft": True,
+        "keyframe_graph_list": [],
+        "keyframes": {
+            "adjusts": [], "audios": [], "effects": [], "filters": [],
+            "handwrites": [], "stickers": [], "texts": [], "videos": [],
+        },
+        "last_modified_platform": {"app_id": 3704, "app_source": "lv", "app_version": "11.8.0", "os": _jy_os_value()},
+        "materials": {
+            "audios": jy_audios,
+            "beats": [],
+            "canvases": [],
+            "material_animations": [],
+            "material_colors": [],
+            "placeholder_infos": [],
+            "sound_channel_mappings": [],
+            "speeds": [v_speed],
+            "texts": jy_texts,
+            "transitions": [],
+            "videos": [v_mat],
+            "vocal_separations": [],
+        },
+        "mutable_config": None,
+        "name": draft_slug,
+        "new_version": "125.0.0",
+        "path": "",
+        "platform": {"app_id": 3704, "app_source": "lv", "app_version": "11.8.0", "os": _jy_os_value()},
+        "relationships": [],
+        "render_index_track_mode_on": True,
+        "retouch_cover": None,
+        "smart_ads_info": {},
+        "source": "default",
+        "static_cover_image_path": "",
+        "time_marks": None,
+        "tracks": jy_tracks,
+        "uneven_animation_template_info": {"composition": "none", "content": "", "order": "none", "sub_template_id": ""},
+        "update_time": now_us,
+        "version": 360000,
+    }
+    jy_content_path = jy_draft_dir / "draft_content.json"
+    write_json(jy_content_path, jy_content)
+
+    jy_meta = {
+        "cloud_draft_cover": False,
+        "cloud_draft_sync": False,
+        "draft_cloud_last_action_download": False,
+        "draft_cover": "draft_cover.jpg",
+        "draft_deeplink_url": "",
+        "draft_fold_path": f"./{draft_slug}",
+        "draft_id": _uid(),
+        "draft_is_ae_produce": False,
+        "draft_is_ai_packaging_used": False,
+        "draft_is_ai_shorts": False,
+        "draft_is_article_video_draft": False,
+        "draft_is_cloud_temp_draft": False,
+        "draft_is_invisible": False,
+        "draft_is_web_article_video": False,
+        "draft_materials": [
+            {
+                "type": 0,
+                "value": [
+                    {
+                        "duration": v_mat["duration"],
+                        "extra_info": v_mat["material_name"],
+                        "file_Path": "./materials/video/" + v_mat["material_name"],
+                        "height": vh,
+                        "id": v_mat["local_material_id"],
+                        "metetype": "video",
+                        "roughcut_time_range": {"duration": -1, "start": -1},
+                        "sub_time_range": {"duration": -1, "start": -1},
+                        "type": 0,
+                        "width": vw,
+                    }
+                ],
+            },
+            {"type": 1, "value": []},
+            {"type": 2, "value": []},
+            {"type": 3, "value": []},
+            {"type": 6, "value": []},
+            {"type": 7, "value": []},
+            {"type": 8, "value": []},
+        ],
+        "draft_name": draft_slug,
+        "draft_removable_storage_device": "",
+        "draft_root_path": ".",
+        "draft_timeline_materials_size_": 0,
+        "draft_type": "",
+        "tm_draft_create": now_us,
+        "tm_draft_modified": now_us,
+        "tm_duration": int(jy_content["duration"]),
+    }
+    jy_meta_path = jy_draft_dir / "draft_meta_info.json"
+    write_json(jy_meta_path, jy_meta)
+    (jy_draft_dir / "README_原生草稿使用说明.txt").write_text(
+        f"【{title_raw} 剪映原生可编辑草稿】\n\n"
+        "将本目录放进剪映草稿根目录后打开剪映专业版，即可独立编辑主画面、原生文字字幕及四条音频分轨（人声/配乐/材质拟音/空间底噪）。\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "ok": True,
+        "out_dir": str(od),
+        "hyperframes": {
+            "draft_dir": str(hf_dir),
+            "index_html": str(hf_entry),
+            "hyperframes_json": str(hf_dir / "hyperframes.json"),
+            "studio_export_json": str(hf_dir / "studio_export.json"),
+            "counts": hf_receipt["counts"],
+        },
+        "jianying_native": {
+            "draft_dir": str(jy_draft_dir),
+            "draft_content": str(jy_content_path),
+            "draft_meta_info": str(jy_meta_path),
+            "counts": {
+                "video_tracks": 1,
+                "text_segments": len(jy_text_segs),
+                "audio_tracks": len(jy_audio_tracks),
+            },
+        },
+    }
+
+
+def render_opuscar_animation(
+    project_dir: Union[str, Path],
+    treatment: Union[Dict[str, Any], Path, str],
+    script_segments: Optional[Sequence[Any]] = None,
+    *,
+    ratio: str = "9x16",
+    style_slug: Optional[str] = None,
+    workers: int = 2,
+    film_grain: Union[str, int] = "auto",
+    voice_wav: Optional[Union[str, Path]] = None,
+    out_mp4: Optional[Union[str, Path]] = None,
+    export_editables: bool = True,
+    fps: int = 30,
+) -> Dict[str, Any]:
+    """
+    Opuscar 电影级知识讲解动画一站式端到端渲染闭环：
+    1. 初始化物理材质舞台并生成 00_treatment.json + 00_导演构想单.md；
+    2. 真实 WebGL2 渲染 3 张 Style Frame 预审拼图 `00_style_frames_3up.png`；
+    3. 运行 `capture_html_video.mjs --readcheck` 阅读时长硬门禁 + `audit_treatment_anti_ppt`；
+    4. 多 Worker 并发渲染 BT.709 视频并同步导出 `events.json`；
+    5. 调用物理建模音景引擎产出四分轨 + `-14 LUFS / <= -0.5 dBTP` 母带与无损终片；
+    6. 调用升级版 `audit_animation_video(surface_tone, cadence_fps, readcheck_report)` 全量体检；
+    7. 导出 HyperFrames 可编辑工程与剪映原生草稿。
+    """
+    from director_treatment import audit_treatment_anti_ppt, render_style_frames
+
+    node = find_bin("node") or "node"
+    proj = Path(project_dir).resolve()
+    scaffold = scaffold_opuscar_animation(
+        proj,
+        treatment=treatment,
+        script_segments=script_segments,
+        ratio=ratio,
+        style_slug=style_slug,
+    )
+    tr = read_json(Path(scaffold["treatment_json"]))
+    work_dir = proj / "work"
+    out_dir = proj / "out"
+    comp_id = str(tr.get("compositor_id") or "ink_wash_paper")
+    surface_tone = str(tr.get("surface_tone") or "paper")
+    cadence_fps = int(tr.get("cadence_fps") or 12)
+    dur = float(tr.get("duration_sec") or 8.0)
+
+    vw, vh = _RATIO_TO_SIZE.get(ratio, (1080, 1920))
+    size_str = f"{vw}x{vh}"
+    query_str = f"spec=00_treatment.json&style={comp_id}&ratio={ratio}&subs=1"
+
+    # 1) 先出 3 张实码 Style Frame 预审拼图
+    sf_png = out_dir / "00_style_frames_3up.png"
+    sf_res = render_style_frames(proj, tr, sf_png, page="opuscar_stage.html", size=size_str)
+
+    # 2) 运行 --readcheck 硬门禁
+    rc_json = work_dir / "readcheck.json"
+    rc_proc = subprocess.run(
+        [
+            node, str(CAPTURE_MJS), str(proj),
+            "--readcheck",
+            "--page", "stage/opuscar_stage.html",
+            "--size", size_str,
+            "--dur", f"{dur:.3f}",
+            "--query", query_str,
+            "--readcheck-step", "0.04",
+            "--readcheck-out", str(rc_json),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    rc_report = read_json(rc_json) if rc_json.is_file() else {
+        "status": "ERROR",
+        "passed": False,
+        "exit_code": rc_proc.returncode,
+        "failures": [{"reason": "readcheck_not_written"}],
+        "stderr": rc_proc.stderr[-400:],
+    }
+    anti_ppt = audit_treatment_anti_ppt(tr, readcheck_report=rc_report)
+    if rc_proc.returncode != 0 or not rc_report.get("passed"):
+        raise RuntimeError(
+            f"Opuscar 阅读时长门禁未通过 (exit={rc_proc.returncode}): "
+            f"{json.dumps(rc_report.get('failures', []), ensure_ascii=False)}"
+        )
+
+    # 3) 多 Worker 渲染 BT.709 静音主画面并同步导出 window.EV -> events.json
+    if isinstance(film_grain, str) and film_grain.strip().lower() == "auto":
+        fg_val = _AUTO_FILM_GRAIN_BY_COMPOSITOR.get(comp_id, 2)
+    else:
+        fg_val = max(0, int(film_grain))
+
+    silent_mp4 = work_dir / "opuscar_video_silent.mp4"
+    events_json = work_dir / "events.json"
+    cap_proc = subprocess.run(
+        [
+            node, str(CAPTURE_MJS), str(proj),
+            "--page", "stage/opuscar_stage.html",
+            "--fps", str(int(fps)),
+            "--dur", f"{dur:.3f}",
+            "--size", size_str,
+            "--query", query_str,
+            "--workers", str(max(1, int(workers))),
+            "--film-grain", str(fg_val),
+            "--export-events", str(events_json),
+            "--out", str(silent_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    if cap_proc.returncode != 0 or not silent_mp4.is_file():
+        raise RuntimeError(
+            f"Opuscar 舞台渲染失败 (exit={cap_proc.returncode}):\n"
+            f"STDOUT: {cap_proc.stdout[-500:]}\nSTDERR: {cap_proc.stderr[-500:]}"
+        )
+
+    # 4) 物理音频引擎四分轨混音 + -14 LUFS / <= -0.5 dBTP 母带封装终片
+    final_mp4 = Path(out_mp4).resolve() if out_mp4 else (out_dir / "opuscar_final.mp4")
+    audio_res = mix_opuscar_animation_audio(
+        video_in=silent_mp4,
+        video_out=final_mp4,
+        events_json=events_json,
+        material_id=comp_id,
+        work_dir=work_dir / "audio",
+        duration_sec=dur,
+        voice_wav=voice_wav,
+    )
+
+    # 5) 成片硬伤与亮纸/拍二体检
+    holds: List[Tuple[float, float]] = []
+    cut_ranges: List[Tuple[float, float]] = []
+    for idx, sh in enumerate(tr.get("shots") or []):
+        hr = sh.get("hold_range") or [0.0, 0.0]
+        if isinstance(hr, list) and len(hr) == 2 and float(hr[1]) > float(hr[0]):
+            holds.append((float(hr[0]), float(hr[1])))
+        if idx > 0:
+            ct = float(sh.get("t_start", 0.0))
+            cut_ranges.append((max(0.0, ct - 0.12), min(dur, ct + 0.12)))
+
+    video_audit = audit_animation_video(
+        final_mp4,
+        dead_sec=2.5,
+        holds=holds,
+        cut_ranges=cut_ranges,
+        dark_style=(surface_tone == "dark"),
+        surface_tone=surface_tone,
+        cadence_fps=cadence_fps,
+        readcheck_report=rc_report,
+    )
+    write_json(work_dir / "opuscar_qa_audit.json", {
+        "anti_ppt": anti_ppt,
+        "readcheck": rc_report,
+        "video_audit": video_audit,
+        "audio": audio_res,
+    })
+
+    # 6) 导出 HyperFrames & 剪映原生可编辑工程
+    editables_res: Optional[Dict[str, Any]] = None
+    if export_editables:
+        editables_res = export_knowledge_animation_editables(
+            project_dir=proj,
+            video_path=final_mp4,
+            treatment=tr,
+            stems_dir=Path(audio_res["stems_dir"]),
+            out_dir=out_dir / "editables",
+        )
+
+    return {
+        "ok": bool(video_audit.get("passed") and anti_ppt.get("passed") and audio_res.get("master_passed")),
+        "engine": "opuscar",
+        "project_dir": str(proj),
+        "video_out": str(final_mp4),
+        "style_frames_3up": str(sf_png),
+        "style_frames": sf_res,
+        "events_json": str(events_json),
+        "readcheck": rc_report,
+        "anti_ppt": anti_ppt,
+        "audio": audio_res,
+        "video_audit": video_audit,
+        "editables": editables_res,
+        "scaffold": scaffold,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="零实拍知识讲解动画引擎 CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1296,6 +2369,10 @@ def main() -> None:
     p_init.add_argument("--one-idea", required=True)
     p_init.add_argument("--ratio", choices=["16x9", "9x16", "1x1", "3x4"], default="16x9")
     p_init.add_argument("--font-mode", choices=["sans", "serif"], default="sans")
+    p_init.add_argument("--engine", choices=["legacy", "opuscar"], default="legacy")
+    p_init.add_argument("--style", default="ink-wash", help="Opuscar 风格 slug 或内置材质 ID")
+    p_init.add_argument("--treatment", default=None, help="可选现成 00_treatment.json 路径")
+    p_init.add_argument("--duration", type=float, default=None, help="可选目标时长（秒）")
 
     p_tl = sub.add_parser("timeline", help="编译 lines.json 为 timing.js")
     p_tl.add_argument("--lines-json", required=True)
@@ -1306,6 +2383,9 @@ def main() -> None:
     p_aud = sub.add_parser("audit", help="对成片 MP4 执行 6x6 死区与亮度指纹体检")
     p_aud.add_argument("--video", required=True)
     p_aud.add_argument("--dead-sec", type=float, default=2.5)
+    p_aud.add_argument("--surface-tone", choices=["dark", "light", "paper"], default=None)
+    p_aud.add_argument("--cadence-fps", type=float, default=None)
+    p_aud.add_argument("--readcheck-json", default=None)
     p_aud.add_argument("--out-json")
 
     p_rp = sub.add_parser("review-pack", help="生成 0.1s 转场/运动条带双盲审片包")
@@ -1314,10 +2394,36 @@ def main() -> None:
     p_rp.add_argument("--timing-js")
     p_rp.add_argument("--storyboard-md")
 
+    p_op = sub.add_parser("render-opuscar", help="端到端渲染 Opuscar 电影级物理材质知识动画")
+    p_op.add_argument("--project-dir", required=True)
+    p_op.add_argument("--treatment", required=True, help="00_treatment.json 路径")
+    p_op.add_argument("--ratio", choices=["9x16", "16x9", "1x1", "3x4"], default="9x16")
+    p_op.add_argument("--style", default=None, help="可选覆盖风格 slug")
+    p_op.add_argument("--workers", type=int, default=2)
+    p_op.add_argument("--film-grain", default="auto")
+    p_op.add_argument("--voice-wav", default=None)
+    p_op.add_argument("--out-mp4", default=None)
+    p_op.add_argument("--no-editables", action="store_true")
+
+    p_ed = sub.add_parser("export-editables", help="导出知识动画 HyperFrames 工程与剪映原生草稿")
+    p_ed.add_argument("--project-dir", required=True)
+    p_ed.add_argument("--video", required=True)
+    p_ed.add_argument("--treatment", required=True)
+    p_ed.add_argument("--stems-dir", required=True)
+    p_ed.add_argument("--out-dir", default=None)
+
     args = ap.parse_args()
     if args.cmd == "init":
         res = init_animation_project(
-            Path(args.project_dir), args.title, args.one_idea, ratio=args.ratio, font_mode=args.font_mode
+            Path(args.project_dir),
+            args.title,
+            args.one_idea,
+            ratio=args.ratio,
+            font_mode=args.font_mode,
+            engine=args.engine,
+            style_slug=args.style,
+            treatment=args.treatment,
+            duration_sec=args.duration,
         )
     elif args.cmd == "timeline":
         res = compile_animation_timeline(
@@ -1327,7 +2433,14 @@ def main() -> None:
             ratio=args.ratio,
         )
     elif args.cmd == "audit":
-        res = audit_animation_video(Path(args.video), dead_sec=args.dead_sec)
+        rc_doc = read_json(Path(args.readcheck_json)) if args.readcheck_json else None
+        res = audit_animation_video(
+            Path(args.video),
+            dead_sec=args.dead_sec,
+            surface_tone=args.surface_tone,
+            cadence_fps=args.cadence_fps,
+            readcheck_report=rc_doc,
+        )
         if args.out_json:
             write_json(Path(args.out_json), res)
     elif args.cmd == "review-pack":
@@ -1336,6 +2449,29 @@ def main() -> None:
             Path(args.out_dir),
             timing_js=Path(args.timing_js) if args.timing_js else None,
             storyboard_md=Path(args.storyboard_md) if args.storyboard_md else None,
+        )
+    elif args.cmd == "render-opuscar":
+        fg_arg: Union[str, int] = args.film_grain
+        if str(fg_arg).isdigit():
+            fg_arg = int(fg_arg)
+        res = render_opuscar_animation(
+            project_dir=Path(args.project_dir),
+            treatment=Path(args.treatment),
+            ratio=args.ratio,
+            style_slug=args.style,
+            workers=args.workers,
+            film_grain=fg_arg,
+            voice_wav=Path(args.voice_wav) if args.voice_wav else None,
+            out_mp4=Path(args.out_mp4) if args.out_mp4 else None,
+            export_editables=not args.no_editables,
+        )
+    elif args.cmd == "export-editables":
+        res = export_knowledge_animation_editables(
+            project_dir=Path(args.project_dir),
+            video_path=Path(args.video),
+            treatment=read_json(Path(args.treatment)),
+            stems_dir=Path(args.stems_dir),
+            out_dir=Path(args.out_dir) if args.out_dir else None,
         )
     else:
         raise SystemExit(2)

@@ -31,8 +31,10 @@ from common import (  # noqa: E402
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    ffprobe_media,
     get_wav_duration_sec,
     maybe_reexec_in_venv,
+    media_duration_sec,
     read_json,
     resolve_audio_stems,
     sec_to_frames,
@@ -246,6 +248,109 @@ def _is_behind_person_item(
     if layered_ranges_f and str(item.get("kind") or "") == "center_burst_title":
         return any(min(end_f, le) - max(start_f, ls) > 1 for ls, le in layered_ranges_f)
     return False
+
+
+def _resolve_otio_motion_file(pipeline_dir: Path, raw_path: Any, abs_fallback: Any = None) -> Optional[Path]:
+    for cand in (raw_path, abs_fallback):
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+        rel = Path(pipeline_dir) / s
+        if rel.is_file() and rel.stat().st_size > 0:
+            return rel
+    return None
+
+
+def _collect_otio_motion_overlays(
+    pipeline_dir: Path,
+    edl: Dict[str, Any],
+    pkg: Dict[str, Any],
+    fps: int,
+    total_frames: int,
+) -> List[Dict[str, Any]]:
+    """收集 V11 动效面板与无框物理材质透明 `.mov` 卡片，供 `V2_MotionOverlays` 独立叠加视频轨精准写入。"""
+    raw_items: List[Dict[str, Any]] = []
+    for item in (pkg.get("rendered_motion_assets") or []):
+        if isinstance(item, dict):
+            raw_items.append(dict(item))
+    manifest_p = Path(pipeline_dir) / "motion_assets" / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            m_doc = read_json(manifest_p)
+            for item in (m_doc.get("assets") or []) if isinstance(m_doc, dict) else []:
+                if isinstance(item, dict):
+                    raw_items.append(dict(item))
+        except Exception:
+            pass
+    for idx_c, clip in enumerate(edl.get("clips") or [], start=1):
+        if not isinstance(clip, dict):
+            continue
+        ov = clip.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("clip_id", str(clip.get("clip_id") or f"clip_{idx_c:03d}"))
+            st_c = float(clip.get("timeline_in_sec") or 0.0)
+            en_c = float(clip.get("timeline_out_sec") if clip.get("timeline_out_sec") is not None else (st_c + float(clip.get("duration_sec") or 0.0)))
+            item.setdefault("start_sec", st_c)
+            item.setdefault("end_sec", en_c)
+            raw_items.append(item)
+    for idx_e, el in enumerate(pkg.get("visual_elements") or [], start=1):
+        if not isinstance(el, dict):
+            continue
+        ov = el.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("element_id", str(el.get("id") or f"pkg_{idx_e:03d}"))
+            item.setdefault("start_sec", float(el.get("start_frame") or 0) / float(max(1, fps)))
+            item.setdefault("end_sec", float(el.get("end_frame") or 0) / float(max(1, fps)))
+            raw_items.append(item)
+        elif el.get("rendered_mov"):
+            raw_items.append({
+                "id": f"overlay_{el.get('id') or f'pkg_{idx_e:03d}'}",
+                "element_id": str(el.get("id") or f"pkg_{idx_e:03d}"),
+                "path": str(el["rendered_mov"]),
+                "asset_kind": "opuscar_card" if el.get("opuscar_material") else "kinetic_callout",
+                "material": el.get("opuscar_material"),
+                "start_sec": float(el.get("start_frame") or 0) / float(max(1, fps)),
+                "end_sec": float(el.get("end_frame") or 0) / float(max(1, fps)),
+                "alpha": True,
+                "z_layer": str(el.get("z_layer") or "foreground"),
+            })
+
+    collected: List[Dict[str, Any]] = []
+    seen: set = set()
+    for idx, item in enumerate(raw_items, start=1):
+        src = _resolve_otio_motion_file(pipeline_dir, item.get("path"), item.get("abs_path"))
+        if src is None or src.suffix.lower() not in {".mov", ".mp4", ".webm"}:
+            continue
+        st_f = max(0, min(total_frames, sec_to_frames(float(item.get("start_sec") or 0.0), fps)))
+        en_s = float(item.get("end_sec") if item.get("end_sec") is not None else (float(item.get("start_sec") or 0.0) + float(item.get("duration_sec") or 0.0)))
+        en_f = max(st_f, min(total_frames, sec_to_frames(en_s, fps)))
+        dur_f = en_f - st_f
+        if dur_f <= 0:
+            continue
+        dedup_k = (
+            str(item.get("element_id") or ""),
+            str(item.get("clip_id") or ""),
+            str(src.resolve()),
+            st_f,
+        )
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        collected.append({
+            **item,
+            "id": str(item.get("id") or f"motion_{idx:03d}"),
+            "src_path": src,
+            "in_f": st_f,
+            "out_f": en_f,
+            "dur_f": dur_f,
+        })
+    collected.sort(key=lambda x: (x["in_f"], x["id"]))
+    return collected
 
 
 # --------------------------------------------------------------------------- #
@@ -468,6 +573,92 @@ def build_otio_timeline(
             )
         )
 
+    # 1.5) 独立材质卡片与动效面板叠加视频轨：V2_MotionOverlays（附真实媒体引用与精确 source_range，总长严格对齐 V1）
+    motion_overlays = _collect_otio_motion_overlays(pipeline_dir, edl, pkg, fps, total_frames)
+    motion_overlay_clip_count = 0
+    if motion_overlays:
+        ov_lanes: List[Tuple[List[Dict[str, Any]], int]] = []
+        ov_avail_cache: Dict[str, int] = {}
+        for idx_mo, mo in enumerate(motion_overlays, start=1):
+            src_p = Path(mo["src_path"])
+            src_k = str(src_p.resolve())
+            if src_k not in ov_avail_cache:
+                phys_s = 0.0
+                try:
+                    phys_s = float(media_duration_sec(ffprobe_media(src_p)) or 0.0)
+                except Exception:
+                    phys_s = 0.0
+                ov_avail_cache[src_k] = sec_to_frames(phys_s, fps) if phys_s > 0.0 else int(mo["dur_f"])
+
+            in_f = int(mo["in_f"])
+            out_f = int(mo["out_f"])
+            dur_f = int(mo["dur_f"])
+            chosen_lane = -1
+            for li, (_, cursor_f) in enumerate(ov_lanes):
+                if in_f >= cursor_f:
+                    chosen_lane = li
+                    break
+            if chosen_lane < 0:
+                chosen_lane = len(ov_lanes)
+                ov_lanes.append(([], 0))
+            lane_children, lane_cursor = ov_lanes[chosen_lane]
+            if in_f > lane_cursor:
+                lane_children.append(make_gap(in_f - lane_cursor, rate, name=f"mo_gap_{chosen_lane + 1}_{idx_mo:03d}"))
+                lane_cursor = in_f
+
+            avail_f = max(dur_f, ov_avail_cache[src_k])
+            mo_ref = external_reference(
+                _relative_or_posix_url(src_p, base_dir),
+                avail_f,
+                rate,
+                name=src_p.name,
+                metadata={
+                    "role": "motion_overlay",
+                    "asset_kind": str(mo.get("asset_kind") or "motion_overlay"),
+                    "alpha": bool(mo.get("alpha", src_p.suffix.lower() == ".mov")),
+                    **({"material": str(mo["material"])} if mo.get("material") else {}),
+                },
+            )
+            mo_meta: Dict[str, Any] = {
+                "track_role": "motion_overlays",
+                "layer_role": "motion_overlay",
+                "asset_kind": str(mo.get("asset_kind") or "motion_overlay"),
+                "alpha": bool(mo.get("alpha", src_p.suffix.lower() == ".mov")),
+                "z_order": 25,
+            }
+            for mk in ("clip_id", "element_id", "material", "card_type", "events_json", "renderer", "label"):
+                if mo.get(mk):
+                    mo_meta[mk] = mo[mk]
+            lane_children.append(
+                make_clip(
+                    str(mo.get("id") or f"motion_ov_{idx_mo:03d}"),
+                    mo_ref,
+                    0,
+                    dur_f,
+                    rate,
+                    metadata=mo_meta,
+                )
+            )
+            ov_lanes[chosen_lane] = (lane_children, out_f)
+            motion_overlay_clip_count += 1
+
+        for lane_no, (lane_children, lane_cursor) in enumerate(ov_lanes, start=1):
+            if lane_cursor < total_frames:
+                lane_children.append(make_gap(total_frames - lane_cursor, rate, name=f"mo_tail_gap_{lane_no}"))
+            trk_name = "V2_MotionOverlays" if lane_no == 1 else f"V2_MotionOverlays_{lane_no}"
+            video_tracks.append(
+                make_track(
+                    trk_name,
+                    "Video",
+                    lane_children,
+                    metadata={
+                        "track_role": "motion_overlays",
+                        "z_order": 25,
+                        "motion_overlay_clips": sum(1 for c in lane_children if c.get("OTIO_SCHEMA") == "Clip.2"),
+                    },
+                )
+            )
+
     # 2) 独立音轨：A1_Voice / A2_BGM / A3_NatSound (08_nat_sound.wav) / A4_SFX
     stems = _resolve_otio_audio_stems(pipeline_dir, audio_events, mix_metrics, mix_report, pkg)
     audio_tracks: List[Dict[str, Any]] = []
@@ -626,6 +817,7 @@ def build_otio_timeline(
             "total_frames": int(total_frames),
             "total_duration_sec": round(total_frames / rate, 4),
             "layered_cutout_clips": layered_clip_count,
+            "motion_overlay_clips": motion_overlay_clip_count,
             "markers_summary": {
                 "subtitle_markers": sub_marker_count,
                 "graphics_markers": gfx_marker_count,
@@ -705,6 +897,7 @@ def verify_otio_roundtrip(
     video_durs: Dict[str, float] = {}
     audio_durs: Dict[str, float] = {}
     has_layered_track = False
+    has_motion_overlays_track = False
     has_nat_sound_track = False
     v1_intervals: Dict[str, Tuple[float, float]] = {}
     v2_intervals: Dict[str, Tuple[float, float]] = {}
@@ -721,6 +914,8 @@ def verify_otio_roundtrip(
             continue
         if t_meta.get("track_role") == "layered_cutout_fg" or t_name == "V2_Layered_Cutout_FG":
             has_layered_track = True
+        if t_meta.get("track_role") == "motion_overlays" or t_name.startswith("V2_MotionOverlays"):
+            has_motion_overlays_track = True
         if t_meta.get("audio_role") == "nat_sound" or t_name == "A3_NatSound":
             has_nat_sound_track = True
 
@@ -832,6 +1027,7 @@ def verify_otio_roundtrip(
         "av_sync_drift_frames": round(av_drift_frames, 4),
         "track_durations_sec": {**video_durs, **audio_durs},
         "has_layered_cutout_track": has_layered_track,
+        "has_motion_overlays_track": has_motion_overlays_track,
         "has_nat_sound_track": has_nat_sound_track,
     }
 
@@ -868,6 +1064,7 @@ def export_otio_timeline(
             "markers": rt["marker_count"],
         },
         "has_layered_cutout_track": rt["has_layered_cutout_track"],
+        "has_motion_overlays_track": rt["has_motion_overlays_track"],
         "has_nat_sound_track": rt["has_nat_sound_track"],
         "roundtrip_verification": rt,
         "message": (

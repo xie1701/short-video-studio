@@ -18,7 +18,7 @@
 3. **三入口 + Agent 后台静默备料 + 视觉前置所见即所得阶梯**
    - **入口 1（从零策划实拍）**：默认走**单集聚焦（`--single-episode`）**——先出 3 个具体事件方向（A/B/C）挑 1 个，再只生成该集口播稿与带构图示意的手机拍摄卡（告别开局砸 40 文件）；需要月度排期时再按需生成 4 周日历。
    - **入口 2（带素材进来）**：Agent 在后台一次性静默完成素材盘点 → 多模态看图识镜落库 `00_visual_index.json` → SenseVoice 转写与顺稿去口误落库 `02c_script_final.json`，备妥清爽确认单后再交付用户拍板；口播支持语音岛粗剪、动态讲解窗口 + 平滑圆环人像画中画与词边界 DP 短句字幕（`terms.txt` 保护词）。
-   - **入口 3（纯代码制片 `--mode code-video` / 零实拍知识讲解动画 `--mode knowledge-animation`）**：零实拍直出，支持发光线描动画（16:9 / 9:16 / 1:1 / 3:4）+ 商业字体子集注入 + 15 种动效拟音与配乐混音 + 双比例 4K 代码封面 + 分平台发布文案包。
+   - **入口 3（纯代码制片 `--mode code-video` / 零实拍知识讲解动画 `--mode knowledge-animation`）**：零实拍直出，支持传统动效图解与新一代物理材质引擎（`--visual-engine opuscar --opuscar-style <slug>`：8 要素导演构想单、三帧实码预审 `--style-frames-only`、6 套内置物理材质合成器与 99 款美学契约 BYOL 路由、离线物理建模音景四分轨、HyperFrames + 剪映原生双端可编辑工程导出），以及商业字体子集注入、双比例 4K 代码封面与分平台发布文案包。
    - **视觉前置阶梯与 15+ 一句话增量改片**：**2×2 看图选风格对比卡（`--menu-card`）** → **6~9 格图文分镜故事板（`--mode storyboard`）** → **开头 6 秒 100% 真效果微试样（`--mode hook-sample`）** → 全片交付后附带对照沟通单的《我替你做的决定》，支持按 [interactive-coach-protocol.md](short-video-studio/references/interactive-coach-protocol.md) 执行 15+ 场景一句话最小重算改片（改一处绝不洗全片）。
 4. **「先音后画」+ 真居中字幕 + 真实物理音景**
    - Step 3 锁定纯语音 + CC0 真实录制配乐节拍（支持开场/正文双段配乐切换、真实波形起拍校准、语音岛静音中段切点微调），后续切镜、顺滑转场、特写动作声轻混与音效花字严格绑定音频事件帧。
@@ -31,7 +31,7 @@
 ## 二、 仓库目录结构
 
 - `short-video-studio/SKILL.md`：精简高信噪比 Agent Skill 总控手册（聚焦三档协作、6 锚点沟通单、后台静默备料 SOP 与视觉前置阶梯）。
-- `short-video-studio/references/`：16 篇文档，涵盖精简方法论、小白交互协议与 15+ 改片路由（[interactive-coach-protocol.md](short-video-studio/references/interactive-coach-protocol.md)）、底层 CLI 开关与历史工程排障笔记（[cli-and-engineering-notes.md](short-video-studio/references/cli-and-engineering-notes.md)）、中间文件契约、安全区规范、代码制片/知识动画工艺与商用授权清单。
+- `short-video-studio/references/`：17 篇文档，涵盖精简方法论、小白交互协议与 15+ 改片路由（[interactive-coach-protocol.md](short-video-studio/references/interactive-coach-protocol.md)）、底层 CLI 开关与历史工程排障笔记（[cli-and-engineering-notes.md](short-video-studio/references/cli-and-engineering-notes.md)）、物理材质导演工艺与三帧预审（[opuscar-director-craft.md](short-video-studio/references/opuscar-director-craft.md)）、中间文件契约、安全区规范、代码制片/知识动画工艺与商用授权清单。
 - `short-video-studio/scripts/`：全套端到端制片、知识动画、口播增强、导出、质检与复盘脚本。
 - `short-video-studio/assets/`：5 款随仓开源可商用字体（含毛笔手写体 `MaShanZheng-Regular.ttf`）、CC0 真实录制 BGM & 物理 SFX（`sound_vibe/`）、知识动画 Canvas 运行时（`canvas_runtime/`）、28 套字幕模板与 24/24 全白盒剪映风格模板蓝图与 `17³` LUT（支持逐帧 AI 人像前景抠像、6 大 A/B-roll 切换样式范式与实测频率/关键帧推拉、30fps 动态文字动效与 `xfade` 镜头转场）。
 - `dev_tools/`：离线样本分析与通用 LUT 重建工具（开发维护用，不随 Skill 分发包打包）。

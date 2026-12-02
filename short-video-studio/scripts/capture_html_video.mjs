@@ -1,22 +1,26 @@
 #!/usr/bin/env node
 /**
  * capture_html_video.mjs
- * 确定性 HTML / Canvas / SVG / HyperFrames 无头浏览器逐帧抓取与 FFmpeg H.264/BT.709 编码桥
- * 契约：页面就绪置位 window.READY = true，并暴露 window.seek(t, frameCenterT) 或 window.__timelines.main.seek(t)。
+ * 确定性 HTML / Canvas / SVG / WebGL2 / HyperFrames 无头浏览器逐帧抓取与 FFmpeg H.264/BT.709 编码桥
+ * 契约：页面就绪置位 window.READY = true，并暴露 window.seek(t, frameCenterT) / window.render(t) 或 window.__timelines.main.seek(t)。
  * 模式：
- *   1) 单任务渲染：
+ *   1) 单任务渲染（支持 macOS Metal GPU、WATCH_GL_LOST 硬拦截、多 Worker 分片并发、后置胶片颗粒、超时熔断、事件导出）：
  *      node capture_html_video.mjs <project_dir> [--page index.html] [--fps 30] [--dur 12] [--size 1080x1920]
  *        [--from 0 --to 6] [--blur 1 --shutter 0.5] [--query "ratio=16x9"] [--out out.mp4] [--start 0] [--frames N]
- *        [--alpha] [--jpeg] [--smoke-json smoke.json] [--smoke-checkpoints]
- *   2) 单浏览器实例多幕批处理：
+ *        [--alpha] [--jpeg] [--workers 1] [--film-grain 0] [--timeout-sec 900] [--no-gpu]
+ *        [--export-events events.json] [--smoke-json smoke.json] [--smoke-checkpoints]
+ *   2) 阅读时长硬门禁（基于 window.TEXTS(t) 契约；退出码 0=通过 / 1=失败 / 2=NOT_CHECKED）：
+ *      node capture_html_video.mjs <project_dir> --readcheck [--page index.html] [--size 1080x1920]
+ *        [--readcheck-step 0.04] [--readcheck-out readcheck.json] [--query "..."]
+ *   3) 单浏览器实例多幕批处理：
  *      node capture_html_video.mjs --batch-json <batch_manifest.json>
- *   3) 三拍跳转纯函数校验：
+ *   4) 三拍跳转纯函数校验：
  *      node capture_html_video.mjs <project_dir> --verify [--page anim_starter.html] [--samples 7] [--tol 12] [--query "ratio=16x9"]
- *   4) 静帧与场景联系表：
+ *   5) 静帧与场景联系表：
  *      node capture_html_video.mjs <project_dir> --stills scenes|every|boundaries [--page anim_starter.html] [--out-dir out/stills] [--step 1.0]
- *   5) 多图并排对比：
+ *   6) 多图并排对比：
  *      node capture_html_video.mjs --compare img1.png,img2.png [--labels "A,B"] --out compare.png
- *   6) 单源双比例 4K 代码封面：
+ *   7) 单源双比例 4K 代码封面：
  *      node capture_html_video.mjs <project_dir> --cover-4k [--page cover_4k.html] --out-dir out --name 片名 [--guides] [--check-dir work_checks]
  */
 
@@ -31,6 +35,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const argv = process.argv.slice(2);
+const hasFlag = (key) => argv.includes(`--${key}`);
 const opt = (key, defVal = null) => {
   const idx = argv.indexOf(`--${key}`);
   if (idx < 0) return defVal;
@@ -44,10 +49,17 @@ const compareOpt = opt("compare", null);
 const verifyMode = Boolean(opt("verify", false));
 const stillsMode = opt("stills", null);
 const cover4kMode = Boolean(opt("cover-4k", false));
+const readcheckMode = Boolean(opt("readcheck", false));
+const exportEventsOpt = opt("export-events", null);
+const noGpuFlag = Boolean(opt("no-gpu", false)) || ["1", "true", "yes"].includes(String(process.env.SVS_DISABLE_GPU || "").toLowerCase());
+const timeoutSecRaw = Number(opt("timeout-sec", 900));
+const timeoutSec = Number.isFinite(timeoutSecRaw) && timeoutSecRaw > 0 ? timeoutSecRaw : 900;
 
 if (!batchJsonOpt && !compareOpt && (!argv.length || argv[0].startsWith("-"))) {
   console.error(
     "Usage:\n  node capture_html_video.mjs <project_dir> [--page index.html] [--fps 30] [--dur SEC] [--size 1080x1920] [--out out.mp4]\n" +
+      "    [--workers 1] [--film-grain 0] [--timeout-sec 900] [--no-gpu] [--export-events events.json]\n" +
+      "  node capture_html_video.mjs <project_dir> --readcheck [--readcheck-out rc.json] [--readcheck-step 0.04]\n" +
       "  node capture_html_video.mjs <project_dir> --verify | --stills scenes | --cover-4k --out-dir out --name 片名\n" +
       "  node capture_html_video.mjs --batch-json <batch.json> | --compare a.png,b.png --out cmp.png"
   );
@@ -79,6 +91,105 @@ const MIME_MAP = {
 
 const FONT_ERR_RE = /OTS parsing error|Failed to decode downloaded font/i;
 
+// 注入每个页面的 WebGL 上下文丢失监控：
+// 1. 捕获阶段拦截 HTMLCanvasElement.prototype.getContext，确保离屏/未挂载 DOM 的 canvas 也能触发监听；
+// 2. 捕获阶段监听 window 的 webglcontextlost / webglcontextrestored；
+// 3. 发生非探测画布的上下文丢失立即置位 window.__SVS_GL_LOST = true，绝不静默产出全黑废片。
+const WATCH_GL_LOST = `(() => {
+  if (window.__SVS_WATCH_GL_INSTALLED) return;
+  window.__SVS_WATCH_GL_INSTALLED = true;
+  window.__SVS_GL_LOST = false;
+  window.__SVS_GL_LOST_DETAIL = null;
+  const watched = new WeakSet();
+  const lostSet = new Set();
+  const describe = (cv) => {
+    if (!cv) return "canvas";
+    return cv.id ? ("canvas#" + cv.id) : (cv.tagName ? cv.tagName.toLowerCase() : "canvas");
+  };
+  const markLost = (cv, reason) => {
+    if (cv && (cv.__svsProbeCanvas || cv.__svsIntentionalDispose)) return;
+    if (cv) lostSet.add(cv);
+    window.__SVS_GL_LOST = true;
+    window.__SVS_GL_LOST_DETAIL = describe(cv) + (reason ? (" (" + reason + ")") : "");
+  };
+  const markRestored = (cv) => {
+    if (cv) lostSet.delete(cv);
+    if (lostSet.size === 0) {
+      window.__SVS_GL_LOST = false;
+      window.__SVS_GL_LOST_DETAIL = null;
+    } else {
+      window.__SVS_GL_LOST_DETAIL = describe([...lostSet][0]);
+    }
+  };
+  const attachCanvas = (cv) => {
+    if (!cv || watched.has(cv) || typeof cv.addEventListener !== "function") return;
+    watched.add(cv);
+    cv.addEventListener("webglcontextlost", () => markLost(cv, "canvas_event"), true);
+    cv.addEventListener("webglcontextrestored", () => markRestored(cv), true);
+  };
+  if (typeof HTMLCanvasElement !== "undefined" && HTMLCanvasElement.prototype && HTMLCanvasElement.prototype.getContext) {
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+      if (typeof type === "string" && /webgl/i.test(type)) {
+        attachCanvas(this);
+      }
+      return origGetContext.apply(this, arguments);
+    };
+  }
+  addEventListener("webglcontextlost", (ev) => markLost(ev && ev.target, "capture_event"), true);
+  addEventListener("webglcontextrestored", (ev) => markRestored(ev && ev.target), true);
+})();`;
+
+const activeProcs = new Set();
+const activeBrowsers = new Set();
+const activeServers = new Set();
+const activeTmpDirs = new Set();
+let cleaningUp = false;
+
+function cleanupSyncResources() {
+  for (const proc of activeProcs) {
+    try {
+      proc.stdin?.destroy();
+    } catch {}
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+  }
+  activeProcs.clear();
+  for (const srv of activeServers) {
+    try {
+      srv.close();
+    } catch {}
+  }
+  activeServers.clear();
+  for (const d of activeTmpDirs) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {}
+  }
+  activeTmpDirs.clear();
+}
+
+async function cleanupAllResources() {
+  if (cleaningUp) return;
+  cleaningUp = true;
+  cleanupSyncResources();
+  const browsers = [...activeBrowsers];
+  activeBrowsers.clear();
+  await Promise.race([
+    Promise.all(browsers.map((b) => b.close().catch(() => {}))),
+    new Promise((r) => setTimeout(r, 4000)),
+  ]);
+}
+
+process.on("exit", cleanupSyncResources);
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, async () => {
+    await cleanupAllResources();
+    process.exit(128 + (sig === "SIGINT" ? 2 : 15));
+  });
+}
+
 function findChromeExecutable() {
   const envPath = process.env.SVS_CHROME_PATH;
   if (envPath && fs.existsSync(envPath)) return envPath;
@@ -96,6 +207,80 @@ function findChromeExecutable() {
     if (fs.existsSync(c)) return c;
   }
   return null;
+}
+
+function buildBrowserLaunchOptions(chromeBin, disableGpu) {
+  const baseArgs = [
+    "--no-sandbox",
+    "--font-render-hinting=none",
+    "--disable-lcd-text",
+    "--force-color-profile=srgb",
+  ];
+  const gpuArgs =
+    process.platform === "darwin"
+      ? ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist", ...baseArgs]
+      : ["--enable-gpu", "--ignore-gpu-blocklist", ...baseArgs];
+  const swArgs = [
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--ignore-gpu-blocklist",
+    ...baseArgs,
+  ];
+  const gpuLaunchOpts = { headless: true, args: gpuArgs };
+  const swLaunchOpts = { headless: true, args: swArgs };
+  if (chromeBin) {
+    gpuLaunchOpts.executablePath = chromeBin;
+    swLaunchOpts.executablePath = chromeBin;
+  }
+  return { gpuLaunchOpts, swLaunchOpts, preferGpu: !disableGpu };
+}
+
+let gpuModeLogged = false;
+async function launchChromiumWithFallback(pw, chromeBin, disableGpu) {
+  const { gpuLaunchOpts, swLaunchOpts, preferGpu } = buildBrowserLaunchOptions(chromeBin, disableGpu);
+  let browser = null;
+  let gpuMode = "swiftshader";
+  if (!preferGpu) {
+    browser = await pw.chromium.launch(swLaunchOpts);
+    gpuMode = "swiftshader";
+  } else {
+    try {
+      browser = await pw.chromium.launch(gpuLaunchOpts);
+      gpuMode = process.platform === "darwin" ? "metal" : "gpu";
+    } catch (err) {
+      console.error(`[capture_html] GPU launch failed (${String(err).split("\n")[0]}), falling back to SwiftShader.`);
+      browser = await pw.chromium.launch(swLaunchOpts);
+      gpuMode = "swiftshader_fallback";
+    }
+  }
+  activeBrowsers.add(browser);
+  return { browser, gpuMode };
+}
+
+async function logGpuCapabilitiesOnce(page, gpuMode) {
+  if (gpuModeLogged) return;
+  gpuModeLogged = true;
+  try {
+    const info = await page.evaluate(() => {
+      const c = document.createElement("canvas");
+      c.__svsProbeCanvas = true;
+      const g2 = c.getContext("webgl2");
+      const g = g2 || c.getContext("webgl");
+      if (!g) return { webgl2: false, webgl: false, renderer: "none" };
+      const dbg = g.getExtension("WEBGL_debug_renderer_info");
+      const renderer = dbg ? String(g.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : String(g.getParameter(g.RENDERER) || "");
+      g.getExtension("WEBGL_lose_context")?.loseContext();
+      return { webgl2: Boolean(g2), webgl: true, renderer };
+    });
+    const isSoft = /swiftshader|llvmpipe|software/i.test(info.renderer || "");
+    const effective = isSoft ? "swiftshader" : gpuMode;
+    console.error(
+      `[capture_html] GPU/WebGL2 mode=${effective} (requested=${gpuMode}, webgl2=${info.webgl2}, renderer=${info.renderer || "unknown"})`
+    );
+  } catch {
+    console.error(`[capture_html] GPU/WebGL2 mode=${gpuMode} (probe skipped)`);
+  }
 }
 
 async function loadBrowserLib(seedDir) {
@@ -159,17 +344,22 @@ function startStaticServer(projectDir, defaultPage) {
     res.writeHead(200, { "Content-Type": MIME_MAP[ext] || "application/octet-stream" });
     fs.createReadStream(filePath).pipe(res);
   });
+  activeServers.add(server);
+  server.on("close", () => activeServers.delete(server));
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port }));
   });
 }
 
-async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr = "") {
+async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr = "", { gpuMode = "metal", watchGl = true } = {}) {
   const context = await browser.newContext({
     viewport: { width: W, height: H },
     deviceScaleFactor: scale,
   });
   const page = await context.newPage();
+  if (watchGl) {
+    await page.addInitScript(WATCH_GL_LOST);
+  }
   const errors = [];
   page.on("pageerror", (err) => errors.push(`pageerror: ${String(err)}`));
   page.on("console", (msg) => {
@@ -196,10 +386,13 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
   const expectsCustomReady = await page.evaluate(() => {
     const hasCustomScript = Boolean(
-      document.querySelector('script[src*="stage_clock"], script[src*="visual_kit"], script[src*="gsap"], script[src*="lottie"]')
+      document.querySelector('script[src*="stage_clock"], script[src*="visual_kit"], script[src*="gsap"], script[src*="lottie"], script[src*="stage_contract"]')
     );
     const hasHook =
       typeof window.seek === "function" ||
+      typeof window.render === "function" ||
+      typeof window.TEXTS === "function" ||
+      Boolean(window.OPUSCAR_META) ||
       Boolean(window.__timelines && window.__timelines.main) ||
       window.READY === true;
     return hasCustomScript || hasHook;
@@ -210,6 +403,7 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
       () => {
         const hasSeek =
           typeof window.seek === "function" ||
+          typeof window.render === "function" ||
           (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
         return Boolean(hasSeek && window.READY === true);
       },
@@ -223,6 +417,7 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
         () => {
           const hasSeek =
             typeof window.seek === "function" ||
+            typeof window.render === "function" ||
             (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
           return Boolean(hasSeek && window.READY === true);
         },
@@ -233,6 +428,7 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
       await page.evaluate(() => {
         const hasSeek =
           typeof window.seek === "function" ||
+          typeof window.render === "function" ||
           (window.__timelines && window.__timelines.main && typeof window.__timelines.main.seek === "function");
         if (!hasSeek || window.READY !== true) {
           window.__SVS_PLAIN_SHIM = true;
@@ -246,7 +442,7 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
             duration: shimDur,
             scenes: [],
           };
-          const userSeek = typeof window.seek === "function" ? window.seek : null;
+          const userSeek = typeof window.seek === "function" ? window.seek : typeof window.render === "function" ? window.render : null;
           window.seek = async function (tSec, ft) {
             const tVal = Math.max(0, Number(tSec) || 0);
             const tMs = tVal * 1000;
@@ -277,8 +473,11 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
     }
   }
 
+  await logGpuCapabilitiesOnce(page, gpuMode);
+
   const pageMeta = await page.evaluate(() => {
     const m = window.__SVS_STAGE_META || {};
+    const om = window.OPUSCAR_META && typeof window.OPUSCAR_META === "object" ? window.OPUSCAR_META : null;
     return {
       width: Number(m.width || window.innerWidth || 1080),
       height: Number(m.height || window.innerHeight || 1920),
@@ -286,6 +485,9 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
       duration: Number(m.duration || window.DUR || 3),
       scenes: Array.isArray(m.scenes) ? m.scenes : [],
       plainShim: Boolean(window.__SVS_PLAIN_SHIM),
+      opuscarMeta: om,
+      glLost: Boolean(window.__SVS_GL_LOST),
+      glLostDetail: window.__SVS_GL_LOST_DETAIL || null,
     };
   });
   const plainShim = Boolean(pageMeta.plainShim);
@@ -295,18 +497,36 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
     fps: pageMeta.fps,
     duration: pageMeta.duration,
     scenes: pageMeta.scenes,
+    opuscar_meta: pageMeta.opuscarMeta,
   };
-  return { context, page, errors, meta, plainShim };
+  return {
+    context,
+    page,
+    errors,
+    meta,
+    plainShim,
+    glLost: pageMeta.glLost,
+    glLostDetail: pageMeta.glLostDetail,
+  };
+}
+
+async function checkGlLost(page) {
+  return await page.evaluate(() => ({
+    glLost: Boolean(window.__SVS_GL_LOST),
+    glLostDetail: window.__SVS_GL_LOST_DETAIL || null,
+  }));
 }
 
 async function seekPage(page, t, frameCenterT = null) {
-  await page.evaluate(
+  return await page.evaluate(
     async ([curT, ft]) => {
       if (document.fonts && document.fonts.ready) {
         await document.fonts.ready.catch(() => {});
       }
       if (typeof window.seek === "function") {
         await window.seek(curT, ft);
+      } else if (typeof window.render === "function") {
+        await window.render(curT);
       } else if (window.__timelines && window.__timelines.main) {
         window.__timelines.main.seek(curT);
       }
@@ -314,9 +534,58 @@ async function seekPage(page, t, frameCenterT = null) {
       await Promise.all(imgs.map((im) => (im.complete ? Promise.resolve() : im.decode().catch(() => {}))));
       void (document.body && document.body.offsetHeight);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {
+        glLost: Boolean(window.__SVS_GL_LOST),
+        glLostDetail: window.__SVS_GL_LOST_DETAIL || null,
+      };
     },
     [t, frameCenterT === null ? t : frameCenterT]
   );
+}
+
+async function readAndWritePageEvents(page, outJsonPath, effDur, meta, { scanIfEmpty = false } = {}) {
+  const readEv = async () =>
+    await page.evaluate(() => {
+      const raw = Array.isArray(window.EV) ? window.EV : [];
+      const durVal = Number(window.DUR || 0) || null;
+      const om = window.OPUSCAR_META && typeof window.OPUSCAR_META === "object" ? window.OPUSCAR_META : null;
+      return {
+        events: raw.map((item) => (item && typeof item === "object" ? { ...item } : item)),
+        dur: durVal,
+        opuscar_meta: om,
+      };
+    });
+
+  let payload = await readEv();
+  if (scanIfEmpty && payload.events.length === 0 && effDur > 0) {
+    const steps = Math.min(60, Math.max(4, Math.ceil(effDur / 0.1)));
+    for (let i = 0; i <= steps; i++) {
+      const t = Number(((i / steps) * effDur).toFixed(4));
+      await seekPage(page, t, t);
+    }
+    payload = await readEv();
+  }
+
+  const sortedEvents = [...payload.events].sort((a, b) => {
+    const ta = a && typeof a.t === "number" ? a.t : 0;
+    const tb = b && typeof b.t === "number" ? b.t : 0;
+    return ta - tb;
+  });
+
+  const doc = {
+    events: sortedEvents,
+    dur: Number(payload.dur || effDur || meta.duration || 0),
+    meta: {
+      width: meta.width,
+      height: meta.height,
+      fps: meta.fps,
+      duration: Number(payload.dur || effDur || meta.duration || 0),
+      ...(payload.opuscar_meta || meta.opuscar_meta || {}),
+    },
+  };
+  fs.mkdirSync(path.dirname(outJsonPath), { recursive: true });
+  fs.writeFileSync(outJsonPath, JSON.stringify(doc, null, 2), "utf-8");
+  return doc;
 }
 
 let _diffCtx = null;
@@ -408,6 +677,44 @@ function measureSmokePixels(mp4File, frameCount) {
   return { nonBlackFrames, meanLumas };
 }
 
+function buildFfmpegArgs({ fps, blurN, smokeCheckpoints, alpha, filmGrain, outPath }) {
+  const vfList = [];
+  if (blurN > 1 && !smokeCheckpoints) {
+    vfList.push(`tmix=frames=${blurN}`, `select='eq(mod(n\\,${blurN})\\,${blurN - 1})'`, `setpts=N/${fps}/TB`);
+  }
+  if (alpha) {
+    vfList.push("format=argb");
+  } else {
+    // 严格锁定 BT.709 TV Range（避免 MJPEG 解码默认 Full Range 污染色彩空间）
+    vfList.push("scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p");
+    if (filmGrain > 0) {
+      vfList.push(`noise=c0s=${filmGrain}:allf=t`, "format=yuv420p");
+    }
+    vfList.push("setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709");
+  }
+  const codecArgs = alpha
+    ? ["-c:v", "qtrle", "-pix_fmt", "argb"]
+    : [
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-color_range", "tv",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+      ];
+
+  return [
+    "-v", "error", "-y",
+    "-f", "image2pipe", "-framerate", String(smokeCheckpoints ? fps : fps * blurN), "-i", "-",
+    "-vf", vfList.join(","),
+    "-fps_mode", "cfr",
+    "-r", String(fps),
+    ...codecArgs,
+    "-movflags", "+faststart", "-an",
+    outPath,
+  ];
+}
+
 function normalizeTask(raw) {
   const projectDir = path.resolve(String(raw.projectDir || raw.project_dir));
   const pageName = String(raw.page || "index.html");
@@ -431,6 +738,16 @@ function normalizeTask(raw) {
   const shutter = Math.max(0.1, Math.min(1.0, Number(raw.shutter || 0.5) || 0.5));
   const queryStr = String(raw.query || "");
   const useJpeg = Boolean(raw.jpeg);
+  const workersRaw = Number(raw.workers || 1);
+  const workers = Number.isFinite(workersRaw) ? Math.max(1, Math.floor(workersRaw)) : 1;
+  const filmGrainRaw = Number(raw.filmGrain ?? raw.film_grain ?? 0);
+  const filmGrain = Number.isFinite(filmGrainRaw) && filmGrainRaw > 0 ? Math.min(30, filmGrainRaw) : 0;
+  const exportEventsRaw = raw.exportEvents || raw.export_events || null;
+  const exportEventsPath = exportEventsRaw
+    ? path.isAbsolute(String(exportEventsRaw))
+      ? String(exportEventsRaw)
+      : path.resolve(process.cwd(), String(exportEventsRaw))
+    : null;
   const smokeOpt = raw.smokeJson || raw.smoke_json || null;
   const smokePath = smokeOpt
     ? path.isAbsolute(String(smokeOpt))
@@ -454,12 +771,164 @@ function normalizeTask(raw) {
     queryStr,
     alpha,
     useJpeg,
+    workers,
+    filmGrain,
+    exportEventsPath,
     smokePath,
     smokeCheckpoints: Boolean(raw.smokeCheckpoints),
   };
 }
 
-async function captureSingleTask(browser, task, chromeBin) {
+async function captureFrameSlice({
+  browser,
+  port,
+  pageName,
+  W,
+  H,
+  queryStr,
+  gpuMode,
+  fps,
+  effDur,
+  sliceStartFrame,
+  sliceCount,
+  blurN,
+  shutter,
+  alpha,
+  useJpeg,
+  jpegQuality,
+  filmGrain,
+  outPath,
+  abortState,
+  checkpoints = null,
+  smokeCheckpoints = false,
+  exportEventsPath = null,
+}) {
+  const errors = [];
+  let ff = null;
+  let ffClosed = false;
+  let context = null;
+  let framesRendered = 0;
+
+  try {
+    const opened = await openReadyPage(browser, port, pageName, W, H, 1, queryStr, { gpuMode, watchGl: true });
+    context = opened.context;
+    const page = opened.page;
+    errors.push(...opened.errors);
+    if (opened.glLost) {
+      const msg = `webgl_context_lost: before first frame (${opened.glLostDetail || "canvas"})`;
+      errors.push(msg);
+      if (abortState) abortState.reason ??= msg;
+      return { ok: false, framesRendered: 0, errors };
+    }
+
+    const ffmpegBin = resolveFfmpegBin();
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const ffArgs = buildFfmpegArgs({ fps, blurN, smokeCheckpoints, alpha, filmGrain, outPath });
+    ff = spawn(ffmpegBin, ffArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    activeProcs.add(ff);
+
+    let ffStderr = "";
+    const ffClosePromise = new Promise((res) => {
+      ff.on("close", (code) => {
+        ffClosed = true;
+        activeProcs.delete(ff);
+        res(code);
+      });
+    });
+    ff.on("error", (err) => {
+      ffClosed = true;
+      activeProcs.delete(ff);
+      errors.push(`ffmpeg_spawn_error: ${String(err)}`);
+    });
+    ff.stdin.on("error", (err) => {
+      if (err && err.code !== "EPIPE") errors.push(`ffmpeg_stdin_error: ${String(err)}`);
+    });
+    ff.stderr.on("data", (d) => {
+      ffStderr += d.toString();
+    });
+
+    const animMode = opened.plainShim ? "allow" : "disabled";
+    const shotOpts =
+      useJpeg && !alpha
+        ? { type: "jpeg", quality: jpegQuality, animations: animMode }
+        : { type: "png", animations: animMode, omitBackground: alpha };
+    const effectiveBlur = smokeCheckpoints ? 1 : blurN;
+
+    for (let idx = 0; idx < sliceCount; idx++) {
+      if (ffClosed || errors.length > 0 || (abortState && abortState.reason)) break;
+      const frameCenterT = checkpoints ? checkpoints[idx] : (sliceStartFrame + idx) / fps;
+      for (let sub = 0; sub < effectiveBlur; sub++) {
+        const subOff = effectiveBlur > 1 ? ((sub + 0.5) / effectiveBlur - 0.5) * (shutter / fps) : 0;
+        const subT = Math.max(0, Math.min(effDur, frameCenterT + subOff));
+        const seekRes = await seekPage(page, subT, frameCenterT);
+        if (seekRes && seekRes.glLost) {
+          const msg = `webgl_context_lost: at t=${subT.toFixed(3)}s (${seekRes.glLostDetail || "canvas"})`;
+          errors.push(msg);
+          if (abortState) abortState.reason ??= msg;
+          break;
+        }
+        if (ffClosed) break;
+        const buf = await page.screenshot(shotOpts);
+        if (ffClosed) break;
+        if (!ff.stdin.write(buf)) {
+          await new Promise((res) => {
+            const onDrain = () => {
+              ff.off("close", onClose);
+              res();
+            };
+            const onClose = () => {
+              ff.stdin.off("drain", onDrain);
+              res();
+            };
+            ff.stdin.once("drain", onDrain);
+            ff.once("close", onClose);
+          });
+        }
+      }
+      if (errors.length > 0 || (abortState && abortState.reason)) break;
+      framesRendered += 1;
+      if (opened.errors.length > 0) errors.push(...opened.errors.splice(0));
+    }
+
+    if (errors.length === 0 && !(abortState && abortState.reason)) {
+      const postGl = await checkGlLost(page);
+      if (postGl.glLost) {
+        const msg = `webgl_context_lost: after last frame (${postGl.glLostDetail || "canvas"})`;
+        errors.push(msg);
+        if (abortState) abortState.reason ??= msg;
+      }
+    }
+
+    if (exportEventsPath && errors.length === 0 && !(abortState && abortState.reason)) {
+      await readAndWritePageEvents(page, exportEventsPath, effDur, opened.meta, { scanIfEmpty: false });
+    }
+
+    if (!ffClosed && ff.stdin.writable) ff.stdin.end();
+    const ffExit = await ffClosePromise;
+    if (ffExit !== 0 && !(abortState && abortState.reason)) {
+      errors.push(`ffmpeg exit=${ffExit}: ${ffStderr.slice(-400)}`);
+    }
+  } catch (exc) {
+    const msg = `capture_exception: ${String(exc)}`;
+    errors.push(msg);
+    if (abortState) abortState.reason ??= msg;
+  } finally {
+    if (ff && !ffClosed) {
+      try {
+        ff.stdin.destroy();
+      } catch {}
+      try {
+        ff.kill("SIGKILL");
+      } catch {}
+      activeProcs.delete(ff);
+    }
+    if (context) await context.close().catch(() => {});
+  }
+
+  return { ok: errors.length === 0 && framesRendered === sliceCount, framesRendered, errors };
+}
+
+async function captureSingleTask(browser, task, chromeBin, gpuMode) {
   const {
     projectDir,
     pageName,
@@ -477,117 +946,257 @@ async function captureSingleTask(browser, task, chromeBin) {
     queryStr,
     alpha,
     useJpeg,
+    workers,
+    filmGrain,
+    exportEventsPath,
     smokePath,
     smokeCheckpoints,
   } = task;
   const { server, port } = await startStaticServer(projectDir, pageName);
-  let ff = null;
-  let ffClosed = false;
-  let context = null;
+  const errors = [];
   let framesRendered = 0;
   let totalFrames = 0;
   let checkpoints = null;
-  const errors = [];
+  let segDir = null;
   const tStart = Date.now();
 
   try {
-    const opened = await openReadyPage(browser, port, pageName, W, H, 1, queryStr);
-    context = opened.context;
-    const page = opened.page;
-    errors.push(...opened.errors);
+    let effWorkers = workers;
+    if (alpha && workers > 1) {
+      console.error("[capture_html] --alpha requires PNG/qtrle argb; falling back to single worker (--workers 1).");
+      effWorkers = 1;
+    }
 
-    const effDur = Number(durOpt || opened.meta.duration || 3.0);
+    // 探测页面时长与元信息（多 Worker 时顺便做首帧 GL 预检与 events 导出）
+    const probeOpened = await openReadyPage(browser, port, pageName, W, H, 1, queryStr, { gpuMode, watchGl: true });
+    let probeMeta = probeOpened.meta;
+    errors.push(...probeOpened.errors);
+    const probeGlLost = probeOpened.glLost;
+    const probeGlDetail = probeOpened.glLostDetail;
+
+    const effDur = Number(durOpt || probeMeta.duration || 3.0);
     const segStartFrame = fromSec !== null ? Math.round(fromSec * fps) : startFrame;
-    const segEndFrame = toSec !== null ? Math.min(Math.round(effDur * fps), Math.round(toSec * fps)) : Math.round(effDur * fps);
+    const segEndFrame =
+      toSec !== null ? Math.min(Math.round(effDur * fps), Math.round(toSec * fps)) : Math.round(effDur * fps);
     totalFrames = framesOpt ? Math.max(1, Number(framesOpt)) : Math.max(1, segEndFrame - segStartFrame);
 
     if (smokeCheckpoints) {
       const lastFrame = Math.max(0, Math.round(effDur * fps) - 1);
       checkpoints = [...new Set([0, Math.floor(lastFrame / 2), lastFrame])].map((f) => f / fps);
       totalFrames = checkpoints.length;
+      effWorkers = 1;
     }
 
-    const ffmpegBin = resolveFfmpegBin();
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    const vfList = [];
-    if (blurN > 1 && !smokeCheckpoints) {
-      vfList.push(`tmix=frames=${blurN}`, `select='eq(mod(n\\,${blurN})\\,${blurN - 1})'`, `setpts=N/${fps}/TB`);
-    }
-    vfList.push(alpha ? "format=argb" : "format=yuv420p");
-    const codecArgs = alpha
-      ? ["-c:v", "qtrle", "-pix_fmt", "argb"]
-      : ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
-         "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
-
-    const ffArgs = [
-      "-v", "error", "-y",
-      "-f", "image2pipe", "-framerate", String(smokeCheckpoints ? fps : fps * blurN), "-i", "-",
-      "-vf", vfList.join(","),
-      "-r", String(fps),
-      ...codecArgs,
-      "-movflags", "+faststart", "-an",
-      outPath,
-    ];
-    ff = spawn(ffmpegBin, ffArgs, { stdio: ["pipe", "pipe", "pipe"] });
-
-    let ffStderr = "";
-    const ffClosePromise = new Promise((res) => {
-      ff.on("close", (code) => {
-        ffClosed = true;
-        res(code);
-      });
-    });
-    ff.on("error", (err) => {
-      ffClosed = true;
-      errors.push(`ffmpeg_spawn_error: ${String(err)}`);
-    });
-    ff.stdin.on("error", (err) => {
-      if (err && err.code !== "EPIPE") errors.push(`ffmpeg_stdin_error: ${String(err)}`);
-    });
-    ff.stderr.on("data", (d) => {
-      ffStderr += d.toString();
-    });
-
-    const animMode = opened.plainShim ? "allow" : "disabled";
-    const shotOpts = useJpeg && !alpha
-      ? { type: "jpeg", quality: 96, animations: animMode }
-      : { type: "png", animations: animMode, omitBackground: alpha };
-    const effectiveBlur = smokeCheckpoints ? 1 : blurN;
-    for (let idx = 0; idx < totalFrames; idx++) {
-      if (ffClosed || errors.length > 0) break;
-      const frameCenterT = checkpoints ? checkpoints[idx] : (segStartFrame + idx) / fps;
-      for (let sub = 0; sub < effectiveBlur; sub++) {
-        const subOff = effectiveBlur > 1 ? ((sub + 0.5) / effectiveBlur - 0.5) * (shutter / fps) : 0;
-        const subT = Math.max(0, Math.min(effDur, frameCenterT + subOff));
-        await seekPage(page, subT, frameCenterT);
-        if (ffClosed) break;
-        const buf = await page.screenshot(shotOpts);
-        if (ffClosed) break;
-        if (!ff.stdin.write(buf)) {
-          await new Promise((res) => {
-            const onDrain = () => { ff.off("close", onClose); res(); };
-            const onClose = () => { ff.stdin.off("drain", onDrain); res(); };
-            ff.stdin.once("drain", onDrain);
-            ff.once("close", onClose);
-          });
+    if (probeGlLost) {
+      errors.push(`webgl_context_lost: before render start (${probeGlDetail || "canvas"})`);
+      await probeOpened.context.close().catch(() => {});
+    } else if (effWorkers > 1 && totalFrames >= 2 && !alpha) {
+      // 多 Worker 分片并行渲染路径
+      if (exportEventsPath) {
+        const s0 = await seekPage(probeOpened.page, 0, 0);
+        if (s0 && s0.glLost) {
+          errors.push(`webgl_context_lost: during events probe (${s0.glLostDetail || "canvas"})`);
+        } else {
+          await readAndWritePageEvents(probeOpened.page, exportEventsPath, effDur, probeMeta, { scanIfEmpty: true });
         }
       }
-      framesRendered += 1;
-      if (opened.errors.length > 0) errors.push(...opened.errors.splice(0));
-    }
+      await probeOpened.context.close().catch(() => {});
 
-    if (!ffClosed && ff.stdin.writable) ff.stdin.end();
-    const ffExit = await ffClosePromise;
-    if (ffExit !== 0) errors.push(`ffmpeg exit=${ffExit}: ${ffStderr.slice(-400)}`);
+      if (errors.length === 0) {
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        segDir = fs.mkdtempSync(path.join(path.dirname(outPath), ".svs_segs_"));
+        activeTmpDirs.add(segDir);
+
+        const actualWorkers = Math.min(effWorkers, totalFrames);
+        const perWorker = Math.ceil(totalFrames / actualWorkers);
+        const slices = [];
+        for (let w = 0; w < actualWorkers; w++) {
+          const offset = w * perWorker;
+          const end = Math.min(totalFrames, offset + perWorker);
+          if (offset < end) {
+            slices.push({
+              idx: w,
+              sliceStartFrame: segStartFrame + offset,
+              sliceCount: end - offset,
+              segPath: path.join(segDir, `seg_${String(w).padStart(3, "0")}.mp4`),
+            });
+          }
+        }
+
+        const abortState = { reason: null };
+        const sliceResults = await Promise.all(
+          slices.map((sl) =>
+            captureFrameSlice({
+              browser,
+              port,
+              pageName,
+              W,
+              H,
+              queryStr,
+              gpuMode,
+              fps,
+              effDur,
+              sliceStartFrame: sl.sliceStartFrame,
+              sliceCount: sl.sliceCount,
+              blurN,
+              shutter,
+              alpha: false,
+              useJpeg: true,
+              jpegQuality: 95,
+              filmGrain,
+              outPath: sl.segPath,
+              abortState,
+              smokeCheckpoints: false,
+            })
+          )
+        );
+
+        for (const r of sliceResults) {
+          framesRendered += r.framesRendered;
+          if (r.errors.length > 0) errors.push(...r.errors);
+        }
+        if (abortState.reason && !errors.includes(abortState.reason)) {
+          errors.push(abortState.reason);
+        }
+
+        if (errors.length === 0 && framesRendered === totalFrames) {
+          const listPath = path.join(segDir, "list.txt");
+          const listBody = slices.map((sl) => `file '${path.basename(sl.segPath)}'`).join("\n") + "\n";
+          fs.writeFileSync(listPath, listBody, "utf-8");
+          const mergedTmp = path.join(segDir, "merged.mp4");
+          const ffmpegBin = resolveFfmpegBin();
+          const cat = spawnSync(
+            ffmpegBin,
+            ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", mergedTmp],
+            { cwd: segDir, encoding: "utf-8" }
+          );
+          if (cat.status !== 0 || !fs.existsSync(mergedTmp)) {
+            errors.push(`ffmpeg_concat_failed: exit=${cat.status} ${(cat.stderr || "").slice(-400)}`);
+          } else {
+            fs.copyFileSync(mergedTmp, outPath);
+          }
+        }
+      }
+    } else {
+      // 单 Worker 经典路径（直接复用探测页避免重复加载）
+      const page = probeOpened.page;
+      const context = probeOpened.context;
+      let ff = null;
+      let ffClosed = false;
+      try {
+        if (errors.length === 0) {
+          const ffmpegBin = resolveFfmpegBin();
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          const ffArgs = buildFfmpegArgs({ fps, blurN, smokeCheckpoints, alpha, filmGrain, outPath });
+          ff = spawn(ffmpegBin, ffArgs, { stdio: ["pipe", "pipe", "pipe"] });
+          activeProcs.add(ff);
+
+          let ffStderr = "";
+          const ffClosePromise = new Promise((res) => {
+            ff.on("close", (code) => {
+              ffClosed = true;
+              activeProcs.delete(ff);
+              res(code);
+            });
+          });
+          ff.on("error", (err) => {
+            ffClosed = true;
+            activeProcs.delete(ff);
+            errors.push(`ffmpeg_spawn_error: ${String(err)}`);
+          });
+          ff.stdin.on("error", (err) => {
+            if (err && err.code !== "EPIPE") errors.push(`ffmpeg_stdin_error: ${String(err)}`);
+          });
+          ff.stderr.on("data", (d) => {
+            ffStderr += d.toString();
+          });
+
+          const animMode = probeOpened.plainShim ? "allow" : "disabled";
+          const shotOpts =
+            useJpeg && !alpha
+              ? { type: "jpeg", quality: 96, animations: animMode }
+              : { type: "png", animations: animMode, omitBackground: alpha };
+          const effectiveBlur = smokeCheckpoints ? 1 : blurN;
+
+          for (let idx = 0; idx < totalFrames; idx++) {
+            if (ffClosed || errors.length > 0) break;
+            const frameCenterT = checkpoints ? checkpoints[idx] : (segStartFrame + idx) / fps;
+            for (let sub = 0; sub < effectiveBlur; sub++) {
+              const subOff = effectiveBlur > 1 ? ((sub + 0.5) / effectiveBlur - 0.5) * (shutter / fps) : 0;
+              const subT = Math.max(0, Math.min(effDur, frameCenterT + subOff));
+              const seekRes = await seekPage(page, subT, frameCenterT);
+              if (seekRes && seekRes.glLost) {
+                errors.push(`webgl_context_lost: at t=${subT.toFixed(3)}s (${seekRes.glLostDetail || "canvas"})`);
+                break;
+              }
+              if (ffClosed) break;
+              const buf = await page.screenshot(shotOpts);
+              if (ffClosed) break;
+              if (!ff.stdin.write(buf)) {
+                await new Promise((res) => {
+                  const onDrain = () => {
+                    ff.off("close", onClose);
+                    res();
+                  };
+                  const onClose = () => {
+                    ff.stdin.off("drain", onDrain);
+                    res();
+                  };
+                  ff.stdin.once("drain", onDrain);
+                  ff.once("close", onClose);
+                });
+              }
+            }
+            if (errors.length > 0) break;
+            framesRendered += 1;
+            if (probeOpened.errors.length > 0) errors.push(...probeOpened.errors.splice(0));
+          }
+
+          if (errors.length === 0) {
+            const postGl = await checkGlLost(page);
+            if (postGl.glLost) {
+              errors.push(`webgl_context_lost: after last frame (${postGl.glLostDetail || "canvas"})`);
+            }
+          }
+
+          if (exportEventsPath && errors.length === 0) {
+            await readAndWritePageEvents(page, exportEventsPath, effDur, probeMeta, { scanIfEmpty: false });
+          }
+
+          if (!ffClosed && ff.stdin.writable) ff.stdin.end();
+          const ffExit = await ffClosePromise;
+          if (ffExit !== 0) errors.push(`ffmpeg exit=${ffExit}: ${ffStderr.slice(-400)}`);
+        }
+      } finally {
+        if (ff && !ffClosed) {
+          try {
+            ff.stdin.destroy();
+          } catch {}
+          try {
+            ff.kill("SIGKILL");
+          } catch {}
+          activeProcs.delete(ff);
+        }
+        await context.close().catch(() => {});
+      }
+    }
   } catch (exc) {
     errors.push(`capture_exception: ${String(exc)}`);
   } finally {
-    if (ff && !ffClosed) {
-      try { ff.stdin.destroy(); } catch {}
-      try { ff.kill("SIGKILL"); } catch {}
+    if (segDir) {
+      try {
+        fs.rmSync(segDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {}
+      activeTmpDirs.delete(segDir);
     }
-    if (context) await context.close().catch(() => {});
     server.close();
+  }
+
+  // 若因 WebGL 上下文丢失失败，删除可能残留的黑屏废片
+  if (errors.some((e) => e.startsWith("webgl_context_lost")) && fs.existsSync(outPath)) {
+    try {
+      fs.unlinkSync(outPath);
+    } catch {}
   }
 
   const elapsedMs = Date.now() - tStart;
@@ -609,16 +1218,261 @@ async function captureSingleTask(browser, task, chromeBin) {
     fs.mkdirSync(path.dirname(smokePath), { recursive: true });
     fs.writeFileSync(smokePath, JSON.stringify(smokeReport, null, 2), "utf-8");
   }
-  return { ok: errors.length === 0 && framesRendered === totalFrames && totalFrames > 0, framesRendered, totalFrames, avgMsPerFrame, outPath, errors };
+  return {
+    ok: errors.length === 0 && framesRendered === totalFrames && totalFrames > 0,
+    framesRendered,
+    totalFrames,
+    avgMsPerFrame,
+    outPath,
+    errors,
+  };
 }
 
-async function runVerifyPureFunction(browser, projectDir, pageName, W, H, queryStr, samples = 7, tol = 12) {
+async function runExportEventsOnly(browser, projectDir, pageName, W, H, queryStr, durOpt, outJsonPath, gpuMode) {
   const { server, port } = await startStaticServer(projectDir, pageName);
   let context = null;
   try {
-    const opened = await openReadyPage(browser, port, pageName, W, H, 0.5, queryStr);
+    const opened = await openReadyPage(browser, port, pageName, W, H, 1, queryStr, { gpuMode, watchGl: true });
+    context = opened.context;
+    const effDur = Number(durOpt || opened.meta.duration || 3.0);
+    if (opened.glLost) {
+      console.error(`[capture_html] webgl_context_lost: before events export (${opened.glLostDetail || "canvas"})`);
+      return false;
+    }
+    const seekRes = await seekPage(opened.page, 0, 0);
+    if (seekRes && seekRes.glLost) {
+      console.error(`[capture_html] webgl_context_lost: during events export (${seekRes.glLostDetail || "canvas"})`);
+      return false;
+    }
+    const doc = await readAndWritePageEvents(opened.page, outJsonPath, effDur, opened.meta, { scanIfEmpty: true });
+    if (opened.errors.length > 0) {
+      console.error(`[capture_html] export-events page errors: ${JSON.stringify(opened.errors)}`);
+      return false;
+    }
+    console.log(JSON.stringify({ ok: true, out: outJsonPath, count: doc.events.length, dur: doc.dur }, null, 2));
+    return true;
+  } finally {
+    if (context) await context.close().catch(() => {});
+    server.close();
+  }
+}
+
+async function runReadcheck(
+  browser,
+  projectDir,
+  pageName,
+  W,
+  H,
+  queryStr,
+  { stepSec = 0.04, cjkCps = 4.5, latinCps = 15.0, padSec = 1.5, minSec = 1.5, durOpt = null, outJsonPath = null, gpuMode = "metal" } = {}
+) {
+  if (![stepSec, cjkCps, latinCps, padSec, minSec].every(Number.isFinite) || stepSec <= 0 || cjkCps <= 0 || latinCps <= 0) {
+    console.error("[readcheck] invalid numeric option (step, cjk-cps, latin-cps must be > 0)");
+    return { exitCode: 2, report: { status: "NOT_CHECKED", passed: false, exit_code: 2, reason: "invalid_options" } };
+  }
+  const { server, port } = await startStaticServer(projectDir, pageName);
+  let context = null;
+  try {
+    const opened = await openReadyPage(browser, port, pageName, W, H, 1, queryStr, { gpuMode, watchGl: false });
+    context = opened.context;
+    const { page, errors, meta } = opened;
+    const effDur = durOpt !== null && Number.isFinite(durOpt) && durOpt > 0 ? durOpt : null;
+
+    const raw = await page.evaluate(
+      async ({ step, overrideDur }) => {
+        if (typeof window.TEXTS !== "function") return { noTexts: true };
+        const dur = Number(overrideDur || window.DUR || (window.__SVS_STAGE_META && window.__SVS_STAGE_META.duration) || 0);
+        if (!(dur > 0)) return { noDur: true, dur };
+        const Wv = window.innerWidth;
+        const Hv = window.innerHeight;
+        const seen = Object.create(null);
+        const partial = Object.create(null);
+        const passing = Object.create(null);
+
+        for (let stepIdx = 0; ; stepIdx++) {
+          const t = stepIdx * step;
+          if (t > dur + 1e-9) break;
+          const clampedT = Math.min(t, dur);
+          if (typeof window.seek === "function") {
+            await window.seek(clampedT, clampedT);
+          } else if (typeof window.render === "function") {
+            await window.render(clampedT);
+          } else if (window.__timelines && window.__timelines.main) {
+            window.__timelines.main.seek(clampedT);
+          }
+          const boxes = window.TEXTS(clampedT) || [];
+          const vis = new Set();
+          for (const b of boxes) {
+            if (!b) continue;
+            const id = String(b.id);
+            const text = String(b.text ?? "");
+            const key = id + "\u0000" + text;
+            if (b.pass) {
+              if (!passing[key]) passing[key] = { id, text, t0: clampedT };
+              continue;
+            }
+            const inFrame =
+              Number.isFinite(b.x0) &&
+              Number.isFinite(b.y0) &&
+              Number.isFinite(b.x1) &&
+              Number.isFinite(b.y1) &&
+              b.x0 >= 0 &&
+              b.y0 >= 0 &&
+              b.x1 <= Wv &&
+              b.y1 <= Hv;
+            if (!inFrame) {
+              if (!partial[key]) {
+                partial[key] = {
+                  id,
+                  text,
+                  t0: clampedT,
+                  sample_box: [b.x0, b.y0, b.x1, b.y1],
+                };
+              }
+              continue;
+            }
+            vis.add(key);
+            if (!seen[key]) {
+              seen[key] = { id, text, t0: clampedT, run: 0, done: false };
+            }
+            if (!seen[key].done) {
+              seen[key].run = Math.min(clampedT + step, dur) - seen[key].t0;
+            }
+          }
+          for (const k of Object.keys(seen)) {
+            if (!vis.has(k)) seen[k].done = true;
+          }
+        }
+        for (const k of Object.keys(partial)) {
+          if (seen[k]) delete partial[k];
+        }
+        return {
+          dur,
+          width: Wv,
+          height: Hv,
+          seen: Object.values(seen),
+          partial: Object.values(partial),
+          passing: Object.values(passing),
+        };
+      },
+      { step: stepSec, overrideDur: effDur }
+    );
+
+    const writeReport = (rep) => {
+      if (outJsonPath) {
+        fs.mkdirSync(path.dirname(outJsonPath), { recursive: true });
+        fs.writeFileSync(outJsonPath, JSON.stringify(rep, null, 2), "utf-8");
+      }
+      console.log(JSON.stringify(rep, null, 2));
+    };
+
+    if (raw.noTexts || raw.noDur || (!raw.seen.length && !raw.partial.length && !raw.passing.length)) {
+      const reason = raw.noTexts ? "no_window_texts" : raw.noDur ? "invalid_duration" : "no_texts_returned";
+      const report = {
+        status: "NOT_CHECKED",
+        passed: false,
+        exit_code: 2,
+        reason,
+        duration_sec: Number(raw.dur || effDur || meta.duration || 0),
+        step_sec: stepSec,
+        viewport: { width: W, height: H },
+        checked_count: 0,
+        failed_count: 0,
+        passing_count: 0,
+        items: [],
+        failures: [],
+        passing: [],
+        errors,
+      };
+      console.error(`[readcheck] NOT_CHECKED (${reason}): does not count as pass.`);
+      writeReport(report);
+      return { exitCode: 2, report };
+    }
+
+    const isCjk = (ch) => /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch);
+    const calcNeed = (text) => {
+      let cjkChars = 0;
+      let otherChars = 0;
+      for (const ch of text) {
+        if (/\s/.test(ch)) continue;
+        if (isCjk(ch)) cjkChars += 1;
+        else otherChars += 1;
+      }
+      const need = Math.max(minSec, cjkChars / cjkCps + otherChars / latinCps + padSec);
+      return { cjkChars, otherChars, need };
+    };
+
+    const items = [];
+    const failures = [];
+    for (const s of raw.seen) {
+      const { cjkChars, otherChars, need } = calcNeed(s.text);
+      const ok = s.run >= need - 1e-6;
+      const entry = {
+        id: s.id,
+        text: s.text,
+        t0_sec: Number(s.t0.toFixed(3)),
+        visible_sec: Number(s.run.toFixed(3)),
+        required_sec: Number(need.toFixed(3)),
+        cjk_chars: cjkChars,
+        other_chars: otherChars,
+        passed: ok,
+        reason: ok ? "ok" : "too_short",
+      };
+      items.push(entry);
+      if (!ok) failures.push(entry);
+    }
+    for (const p of raw.partial) {
+      const { cjkChars, otherChars, need } = calcNeed(p.text);
+      const entry = {
+        id: p.id,
+        text: p.text,
+        t0_sec: Number(p.t0.toFixed(3)),
+        visible_sec: 0,
+        required_sec: Number(need.toFixed(3)),
+        cjk_chars: cjkChars,
+        other_chars: otherChars,
+        sample_box: p.sample_box,
+        passed: false,
+        reason: "never_fully_visible",
+      };
+      items.push(entry);
+      failures.push(entry);
+    }
+
+    const passed = failures.length === 0 && errors.length === 0;
+    const exitCode = passed ? 0 : 1;
+    const report = {
+      status: passed ? "PASS" : "FAIL",
+      passed,
+      exit_code: exitCode,
+      reason: passed ? null : failures.length > 0 ? "readcheck_failed" : "page_errors",
+      duration_sec: Number(raw.dur.toFixed(3)),
+      step_sec: stepSec,
+      viewport: { width: raw.width, height: raw.height },
+      checked_count: items.length,
+      failed_count: failures.length,
+      passing_count: raw.passing.length,
+      items,
+      failures,
+      passing: raw.passing.map((x) => ({ id: x.id, text: x.text, t0_sec: Number(x.t0.toFixed(3)), pass: true })),
+      errors,
+    };
+    writeReport(report);
+    return { exitCode, report };
+  } finally {
+    if (context) await context.close().catch(() => {});
+    server.close();
+  }
+}
+
+async function runVerifyPureFunction(browser, projectDir, pageName, W, H, queryStr, samples = 7, tol = 12, gpuMode = "metal") {
+  const { server, port } = await startStaticServer(projectDir, pageName);
+  let context = null;
+  try {
+    const opened = await openReadyPage(browser, port, pageName, W, H, 0.5, queryStr, { gpuMode, watchGl: true });
     context = opened.context;
     const { page, meta, errors } = opened;
+    if (opened.glLost) errors.push(`webgl_context_lost: (${opened.glLostDetail || "canvas"})`);
     const dur = Math.max(1.0, meta.duration);
     const ts = Array.from({ length: samples }, (_, i) => Number((((i + 0.5) / samples) * dur).toFixed(4)));
     for (const sc of meta.scenes || []) {
@@ -643,7 +1497,8 @@ async function runVerifyPureFunction(browser, projectDir, pageName, W, H, queryS
       const jumpT = Number(((t + dur * 0.5) % dur).toFixed(4));
       await seekPage(page, jumpT, jumpT);
       await page.screenshot({ type: "png", animations: animMode });
-      await seekPage(page, t, t);
+      const sRes = await seekPage(page, t, t);
+      if (sRes && sRes.glLost) errors.push(`webgl_context_lost: at t=${t}s (${sRes.glLostDetail || "canvas"})`);
       const a3 = await page.screenshot({ type: "png", animations: animMode });
 
       const d12 = await diffPngBuffers(browser, a1, a2);
@@ -670,14 +1525,15 @@ async function runVerifyPureFunction(browser, projectDir, pageName, W, H, queryS
   }
 }
 
-async function runStillsSheet(browser, projectDir, pageName, W, H, queryStr, mode, outDir, stepSec = 1.0) {
+async function runStillsSheet(browser, projectDir, pageName, W, H, queryStr, mode, outDir, stepSec = 1.0, gpuMode = "metal") {
   const { server, port } = await startStaticServer(projectDir, pageName);
   let context = null;
   try {
     fs.mkdirSync(outDir, { recursive: true });
-    const opened = await openReadyPage(browser, port, pageName, W, H, 0.5, queryStr);
+    const opened = await openReadyPage(browser, port, pageName, W, H, 0.5, queryStr, { gpuMode, watchGl: true });
     context = opened.context;
     const { page, meta, errors } = opened;
+    if (opened.glLost) errors.push(`webgl_context_lost: (${opened.glLostDetail || "canvas"})`);
     const dur = Math.max(0.5, meta.duration);
     const fps = meta.fps || 30;
     const times = [];
@@ -698,7 +1554,11 @@ async function runStillsSheet(browser, projectDir, pageName, W, H, queryStr, mod
     const items = [];
     for (const [t, label] of times) {
       const tt = Math.max(0, Math.min(dur - 0.001, t));
-      await seekPage(page, tt, tt);
+      const sRes = await seekPage(page, tt, tt);
+      if (sRes && sRes.glLost) {
+        errors.push(`webgl_context_lost: at t=${tt}s (${sRes.glLostDetail || "canvas"})`);
+        break;
+      }
       const fp = path.join(outDir, `still_${tt.toFixed(3).replace(".", "_")}s.png`);
       const buf = await page.screenshot({ type: "png", animations: animMode });
       fs.writeFileSync(fp, buf);
@@ -765,7 +1625,7 @@ async function runCompareImages(browser, csvPaths, labelsCsv, outPath) {
   return true;
 }
 
-async function runCover4k(browser, projectDir, pageName, outDir, baseName, withGuides, checkDir) {
+async function runCover4k(browser, projectDir, pageName, outDir, baseName, withGuides, checkDir, gpuMode = "metal") {
   const { server, port } = await startStaticServer(projectDir, pageName);
   fs.mkdirSync(outDir, { recursive: true });
   if (withGuides) fs.mkdirSync(checkDir, { recursive: true });
@@ -782,8 +1642,10 @@ async function runCover4k(browser, projectDir, pageName, outDir, baseName, withG
         jobs.push({ q: `ratio=${sp.key}&guides=1`, dest: path.join(checkDir, `${baseName}_${sp.suffix}_safe_check.png`), isGuide: true });
       }
       for (const jb of jobs) {
-        const opened = await openReadyPage(browser, port, pageName, sp.W, sp.H, 2, jb.q);
-        await seekPage(opened.page, 0, 0);
+        const opened = await openReadyPage(browser, port, pageName, sp.W, sp.H, 2, jb.q, { gpuMode, watchGl: true });
+        if (opened.glLost) allErrors.push(`webgl_context_lost: (${opened.glLostDetail || "canvas"})`);
+        const sRes = await seekPage(opened.page, 0, 0);
+        if (sRes && sRes.glLost) allErrors.push(`webgl_context_lost: (${sRes.glLostDetail || "canvas"})`);
         const buf = await opened.page.screenshot({ type: "png", animations: "disabled" });
         fs.writeFileSync(jb.dest, buf);
         allErrors.push(...opened.errors);
@@ -805,51 +1667,68 @@ async function runCover4k(browser, projectDir, pageName, outDir, baseName, withG
   }
 }
 
+// 全局超时熔断定时器（默认 900s）
+const timeoutTimer = setTimeout(async () => {
+  console.error(`[capture_html] TIMEOUT after ${timeoutSec}s — aborting browser/ffmpeg processes and exiting.`);
+  await cleanupAllResources();
+  process.exit(124);
+}, Math.round(timeoutSec * 1000));
+if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
 const seedDir = compareOpt ? process.cwd() : batchJsonOpt ? path.dirname(path.resolve(String(batchJsonOpt))) : path.resolve(argv[0]);
 const pw = await loadBrowserLib(seedDir);
 if (!pw || !pw.chromium) {
+  clearTimeout(timeoutTimer);
   console.error("[capture_html] 未安装 playwright-core/playwright。请运行 `python3 scripts/check_and_setup.py --init-browser`。");
   process.exit(3);
 }
 
 const chromeBin = findChromeExecutable();
-const commonArgs = ["--ignore-gpu-blocklist", "--no-sandbox", "--font-render-hinting=none", "--disable-lcd-text"];
-const gpuLaunchOpts = { headless: true, args: commonArgs };
-const swLaunchOpts = {
-  headless: true,
-  args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", ...commonArgs],
-};
-if (chromeBin) {
-  gpuLaunchOpts.executablePath = chromeBin;
-  swLaunchOpts.executablePath = chromeBin;
-}
-
 let browser = null;
+let gpuMode = "metal";
 try {
-  try {
-    browser = await pw.chromium.launch(gpuLaunchOpts);
-  } catch {
-    browser = await pw.chromium.launch(swLaunchOpts);
-  }
+  const launched = await launchChromiumWithFallback(pw, chromeBin, noGpuFlag);
+  browser = launched.browser;
+  gpuMode = launched.gpuMode;
 
   if (compareOpt) {
     const outP = path.resolve(String(opt("out", "compare.png")));
     const ok = await runCompareImages(browser, compareOpt, opt("labels", ""), outP);
-    process.exit(ok ? 0 : 1);
-  }
-
-  if (cover4kMode) {
+    process.exitCode = ok ? 0 : 1;
+  } else if (cover4kMode) {
     const pDir = path.resolve(argv[0]);
     const pageName = String(opt("page", "cover_4k.html"));
     const outDir = path.resolve(String(opt("out-dir", path.join(pDir, "out"))));
     const baseName = String(opt("name", "09_cover"));
     const withGuides = Boolean(opt("guides", false));
     const checkDir = path.resolve(String(opt("check-dir", path.join(outDir, "work_checks"))));
-    const ok = await runCover4k(browser, pDir, pageName, outDir, baseName, withGuides, checkDir);
-    process.exit(ok ? 0 : 1);
-  }
-
-  if (verifyMode) {
+    const ok = await runCover4k(browser, pDir, pageName, outDir, baseName, withGuides, checkDir, gpuMode);
+    process.exitCode = ok ? 0 : 1;
+  } else if (readcheckMode) {
+    const pDir = path.resolve(argv[0]);
+    const pageName = String(opt("page", "index.html"));
+    const [W, H] = String(opt("size", "1080x1920")).split("x").map(Number);
+    const stepVal = Number(opt("readcheck-step", opt("step", 0.04)));
+    const outRc = opt("readcheck-out", null);
+    const outJsonPath = outRc
+      ? path.isAbsolute(String(outRc))
+        ? String(outRc)
+        : path.resolve(process.cwd(), String(outRc))
+      : null;
+    const durRaw = opt("dur", null);
+    const durVal = durRaw !== null ? Number(durRaw) : null;
+    const rc = await runReadcheck(browser, pDir, pageName, W, H, String(opt("query", "")), {
+      stepSec: stepVal,
+      cjkCps: Number(opt("cjk-cps", 4.5)),
+      latinCps: Number(opt("latin-cps", 15.0)),
+      padSec: Number(opt("readcheck-pad", 1.5)),
+      minSec: Number(opt("readcheck-min", 1.5)),
+      durOpt: durVal,
+      outJsonPath,
+      gpuMode,
+    });
+    process.exitCode = rc.exitCode;
+  } else if (verifyMode) {
     const pDir = path.resolve(argv[0]);
     const pageName = String(opt("page", "anim_starter.html"));
     const [W, H] = String(opt("size", "1920x1080")).split("x").map(Number);
@@ -861,12 +1740,11 @@ try {
       H,
       String(opt("query", "")),
       Number(opt("samples", 7)),
-      Number(opt("tol", 12))
+      Number(opt("tol", 12)),
+      gpuMode
     );
-    process.exit(ok ? 0 : 1);
-  }
-
-  if (stillsMode) {
+    process.exitCode = ok ? 0 : 1;
+  } else if (stillsMode) {
     const pDir = path.resolve(argv[0]);
     const pageName = String(opt("page", "anim_starter.html"));
     const [W, H] = String(opt("size", "1920x1080")).split("x").map(Number);
@@ -880,65 +1758,94 @@ try {
       String(opt("query", "")),
       String(stillsMode),
       outDir,
-      Number(opt("step", 1.0))
+      Number(opt("step", 1.0)),
+      gpuMode
     );
-    process.exit(ok ? 0 : 1);
-  }
-
-  let tasks = [];
-  if (batchJsonOpt) {
-    const bPath = path.isAbsolute(String(batchJsonOpt)) ? String(batchJsonOpt) : path.resolve(process.cwd(), String(batchJsonOpt));
-    const rawJson = JSON.parse(fs.readFileSync(bPath, "utf-8"));
-    const arr = Array.isArray(rawJson) ? rawJson : rawJson.tasks || [];
-    tasks = arr.map(normalizeTask);
+    process.exitCode = ok ? 0 : 1;
+  } else if (
+    exportEventsOpt &&
+    !batchJsonOpt &&
+    !hasFlag("out") &&
+    !hasFlag("frames") &&
+    !hasFlag("from") &&
+    !hasFlag("to") &&
+    !hasFlag("workers") &&
+    !hasFlag("film-grain") &&
+    !hasFlag("alpha") &&
+    !hasFlag("smoke-json") &&
+    !hasFlag("smoke-checkpoints")
+  ) {
+    // 轻量独立导出 window.EV 模式（未指定渲染输出标志时直接导出 events JSON）
+    const pDir = path.resolve(argv[0]);
+    const pageName = String(opt("page", "index.html"));
+    const [W, H] = String(opt("size", "1080x1920")).split("x").map(Number);
+    const durRaw = opt("dur", null);
+    const durVal = durRaw !== null ? Number(durRaw) : null;
+    const outJsonPath = path.isAbsolute(String(exportEventsOpt))
+      ? String(exportEventsOpt)
+      : path.resolve(process.cwd(), String(exportEventsOpt));
+    const ok = await runExportEventsOnly(browser, pDir, pageName, W, H, String(opt("query", "")), durVal, outJsonPath, gpuMode);
+    process.exitCode = ok ? 0 : 1;
   } else {
-    tasks = [
-      normalizeTask({
-        projectDir: argv[0],
-        page: opt("page", "index.html"),
-        fps: opt("fps", 30),
-        size: opt("size", "1080x1920"),
-        alpha: Boolean(opt("alpha", false)),
-        out: opt("out", null),
-        dur: opt("dur", null),
-        from: opt("from", null),
-        to: opt("to", null),
-        start: opt("start", 0),
-        frames: opt("frames", null),
-        blur: opt("blur", 1),
-        shutter: opt("shutter", 0.5),
-        query: opt("query", ""),
-        jpeg: Boolean(opt("jpeg", false)),
-        smokeJson: opt("smoke-json", null),
-        smokeCheckpoints: Boolean(opt("smoke-checkpoints", false)),
-      }),
-    ];
-  }
+    let tasks = [];
+    if (batchJsonOpt) {
+      const bPath = path.isAbsolute(String(batchJsonOpt)) ? String(batchJsonOpt) : path.resolve(process.cwd(), String(batchJsonOpt));
+      const rawJson = JSON.parse(fs.readFileSync(bPath, "utf-8"));
+      const arr = Array.isArray(rawJson) ? rawJson : rawJson.tasks || [];
+      tasks = arr.map(normalizeTask);
+    } else {
+      tasks = [
+        normalizeTask({
+          projectDir: argv[0],
+          page: opt("page", "index.html"),
+          fps: opt("fps", 30),
+          size: opt("size", "1080x1920"),
+          alpha: Boolean(opt("alpha", false)),
+          out: opt("out", null),
+          dur: opt("dur", null),
+          from: opt("from", null),
+          to: opt("to", null),
+          start: opt("start", 0),
+          frames: opt("frames", null),
+          blur: opt("blur", 1),
+          shutter: opt("shutter", 0.5),
+          query: opt("query", ""),
+          jpeg: Boolean(opt("jpeg", false)),
+          workers: opt("workers", 1),
+          filmGrain: opt("film-grain", 0),
+          exportEvents: exportEventsOpt,
+          smokeJson: opt("smoke-json", null),
+          smokeCheckpoints: Boolean(opt("smoke-checkpoints", false)),
+        }),
+      ];
+    }
 
-  if (!tasks.length) {
-    console.error("[capture_html] Empty task list");
-    process.exit(2);
-  }
+    if (!tasks.length) {
+      console.error("[capture_html] Empty task list");
+      process.exitCode = 2;
+    } else {
+      const results = [];
+      const concurrency = Math.min(2, tasks.length);
+      let cursor = 0;
+      async function worker() {
+        while (cursor < tasks.length) {
+          const myIdx = cursor++;
+          results[myIdx] = await captureSingleTask(browser, tasks[myIdx], chromeBin, gpuMode);
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
-  const results = [];
-  const concurrency = Math.min(2, tasks.length);
-  let cursor = 0;
-  async function worker() {
-    while (cursor < tasks.length) {
-      const myIdx = cursor++;
-      results[myIdx] = await captureSingleTask(browser, tasks[myIdx], chromeBin);
+      const failed = results.filter((r) => !r || !r.ok);
+      if (failed.length > 0) {
+        const f0 = failed[0];
+        console.error(`[capture_html] FAILED: frames=${f0.framesRendered}/${f0.totalFrames}, errors=${JSON.stringify(f0.errors)}`);
+        process.exitCode = 1;
+      } else {
+        for (const r of results) console.log(`[capture_html] OK: ${r.framesRendered} frames (${r.avgMsPerFrame} ms/f) -> ${r.outPath}`);
+      }
     }
   }
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  const failed = results.filter((r) => !r || !r.ok);
-  if (failed.length > 0) {
-    const f0 = failed[0];
-    console.error(`[capture_html] FAILED: frames=${f0.framesRendered}/${f0.totalFrames}, errors=${JSON.stringify(f0.errors)}`);
-    process.exitCode = 1;
-  } else {
-    for (const r of results) console.log(`[capture_html] OK: ${r.framesRendered} frames (${r.avgMsPerFrame} ms/f) -> ${r.outPath}`);
-  }
 } finally {
-  if (browser) await browser.close().catch(() => {});
+  clearTimeout(timeoutTimer);
+  await cleanupAllResources();
 }

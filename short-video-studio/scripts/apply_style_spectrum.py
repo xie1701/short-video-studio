@@ -11,10 +11,14 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
@@ -22,6 +26,8 @@ from common import (
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    detect_browser_renderer,
+    find_bin,
     find_commercial_font,
     fit_text_line,
     get_cached_font,
@@ -811,6 +817,594 @@ def render_style_menu_card(
     }
 
 
+# 6 套仓内物理材质的 100% 大白话卡片文案（零黑话、零第三方落款，让新手 10 秒看图盲选）
+_OPUSCAR_MATERIAL_CARD_COPY: Dict[str, Dict[str, Any]] = {
+    "ink_wash_paper": {
+        "title_cn": "宣纸水墨",
+        "tags": ["暖纸留白", "手工逐格感", "古琴原声"],
+        "fit_for": "适合：国风文化、手艺故事、茶饮非遗、慢节奏观点",
+        "feel_cn": "温润宣纸底配湿墨晕染与朱砂落印，留白高级耐看",
+        "sound_cn": "声音氛围：安静书房底声配古琴轻拨，落墨翻纸留呼吸",
+        "sample_topic": "留白藏着高级感",
+        "palette": [(244, 238, 224), (36, 33, 30), (190, 52, 42)],
+    },
+    "risograph_print": {
+        "title_cn": "孔版印刷",
+        "tags": ["复古套印", "明快弹跳", "轻快吉他"],
+        "fit_for": "适合：独立品牌、探店种草、生活趣味、轻快科普",
+        "feel_cn": "暖米纸纹配蓝粉油墨错版套印，明快又有设计感",
+        "sound_cn": "声音氛围：轻快木吉他配拇指琴点缀，印刷滚筒利落切拍",
+        "sample_topic": "好店藏在细节里",
+        "palette": [(248, 242, 228), (34, 98, 186), (235, 86, 118)],
+    },
+    "blueprint_draft": {
+        "title_cn": "工程蓝图",
+        "tags": ["深蓝精密", "顺滑推镜", "清透八音盒"],
+        "fit_for": "适合：原理解构、产品拆解、步骤图解、科技硬核",
+        "feel_cn": "深蓝晒图网格配清爽白线与暖金标注，逻辑一眼看清",
+        "sound_cn": "声音氛围：清透八音盒配沉稳低音，直尺绘图微响贴拍",
+        "sample_topic": "三步看透底层结构",
+        "palette": [(15, 42, 84), (232, 244, 255), (245, 184, 72)],
+    },
+    "archive_lighttable": {
+        "title_cn": "档案看片台",
+        "tags": ["纪实灯箱", "稳健叙事", "低音提琴"],
+        "fit_for": "适合：商业复盘、案例调查、品牌故事、数据真相",
+        "feel_cn": "暖白灯箱配胶片投影与红笔圈注，纪实可信度拉满",
+        "sound_cn": "声音氛围：低音提琴轻拨配竖琴点题，幻灯片推进自然顺滑",
+        "sample_topic": "复盘背后的真实账",
+        "palette": [(240, 236, 226), (38, 42, 48), (212, 58, 52)],
+    },
+    "watercolor_journal": {
+        "title_cn": "水彩手账",
+        "tags": ["绘本晕染", "温柔呼吸", "尼龙吉他"],
+        "fit_for": "适合：旅行美食、生活日记、成长故事、温柔治愈",
+        "feel_cn": "冷压水彩纸配清透水痕与细笔手绘，亲切放松好读",
+        "sound_cn": "声音氛围：温润尼龙吉他配竖琴轻弹，画笔蘸水与翻页轻响",
+        "sample_topic": "把日常过成手账",
+        "palette": [(248, 244, 236), (76, 134, 168), (218, 128, 96)],
+    },
+    "crt_phosphor": {
+        "title_cn": "复古荧光屏",
+        "tags": ["暗夜微光", "电子律动", "清脆拨弦"],
+        "fit_for": "适合：数码新品、游戏怀旧、先锋科技、强冲击观点",
+        "feel_cn": "暗夜荧光屏配扫描微光与暖琥珀亮点，辨识度十足",
+        "sound_cn": "声音氛围：清脆拨弦配脉冲轻响，暗夜沉浸感一秒到位",
+        "sample_topic": "一眼看穿关键信号",
+        "palette": [(12, 18, 22), (72, 236, 152), (248, 186, 74)],
+    },
+}
+
+
+def _wrap_cn_text_clean(draw: Any, text: str, font: Any, max_width: int, max_lines: int = 3) -> List[str]:
+    """中文换行且避免标点孤零零落在行首。"""
+    lines = _wrap_cn_text(draw, text, font, max_width, max_lines=max_lines)
+    punct = set("，。、；：！？）】》")
+    for idx in range(1, len(lines)):
+        if lines[idx] and lines[idx][0] in punct:
+            ch = lines[idx][0]
+            if draw.textlength(lines[idx - 1] + ch, font=font) <= max_width + 6:
+                lines[idx - 1] = lines[idx - 1] + ch
+                lines[idx] = lines[idx][1:].lstrip()
+    return [ln for ln in lines if ln]
+
+
+def _resolve_opuscar_menu_items(
+    topic: str = "",
+    brief_doc: Optional[Dict[str, Any]] = None,
+    styles: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
+    limit: int = 4,
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """解析 2×2 物理材质对比卡的 4 款推荐材质，确保差异化（兼顾浅纸感与深底质感）且不重样。"""
+    from opuscar_bridge import COMPOSITOR_PROFILES, recommend_styles, resolve_style_contract
+
+    eff_topic = str(topic or "").strip()
+    if not eff_topic and isinstance(brief_doc, dict):
+        eff_topic = str(brief_doc.get("topic") or brief_doc.get("offer") or "").strip()
+    tone_raw = str((brief_doc or {}).get("tone") or "").strip().lower()
+    tone_cn = TONE_LABELS_CN.get(tone_raw, tone_raw)
+
+    resolved: List[Dict[str, Any]] = []
+    if styles:
+        seen_slugs: set[str] = set()
+        for item in styles:
+            if len(resolved) >= limit:
+                break
+            if isinstance(item, str):
+                c = resolve_style_contract(item)
+                slug = str(c["slug"])
+                if slug in seen_slugs:
+                    continue
+                seen_slugs.add(slug)
+                resolved.append(c)
+            elif isinstance(item, dict):
+                raw_slug = str(item.get("slug") or item.get("builtin_compositor") or item.get("compositor_id") or "").strip()
+                if not raw_slug:
+                    continue
+                try:
+                    c = resolve_style_contract(raw_slug)
+                except KeyError:
+                    comp_id = str(item.get("builtin_compositor") or "ink_wash_paper")
+                    prof = COMPOSITOR_PROFILES.get(comp_id, COMPOSITOR_PROFILES["ink_wash_paper"])
+                    c = {
+                        "slug": raw_slug,
+                        "cn": str(item.get("cn") or prof["label_cn"]),
+                        "en": str(item.get("en") or raw_slug),
+                        "builtin_compositor": comp_id,
+                        "compositor_label_cn": str(prof["label_cn"]),
+                        "surface_tone": str(item.get("surface_tone") or prof["surface_tone"]),
+                        "cadence_fps": int(prof["cadence_fps"]),
+                        "sound_family": str(prof["sound_family"]),
+                    }
+                if c["slug"] in seen_slugs:
+                    continue
+                seen_slugs.add(c["slug"])
+                resolved.append(c)
+
+    if len(resolved) < limit:
+        recs = recommend_styles(topic=eff_topic, tone=tone_cn, limit=max(limit, 6))
+        used_slugs = {str(x.get("slug") or "") for x in resolved}
+        used_comps = {str(x.get("builtin_compositor") or "") for x in resolved}
+        for r in recs:
+            if len(resolved) >= limit:
+                break
+            comp = str(r.get("builtin_compositor") or "")
+            if r["slug"] not in used_slugs and comp not in used_comps:
+                resolved.append(r)
+                used_slugs.add(r["slug"])
+                used_comps.add(comp)
+        for r in recs:
+            if len(resolved) >= limit:
+                break
+            if r["slug"] not in used_slugs:
+                resolved.append(r)
+                used_slugs.add(r["slug"])
+        # 自动选款时确保 4 格同时涵盖浅纸/暖底与深底质感，让新手一眼看出反差
+        if not styles and len(resolved) >= 4:
+            has_dark = any(str(x.get("surface_tone") or "") == "dark" for x in resolved[:4])
+            has_light = any(str(x.get("surface_tone") or "") != "dark" for x in resolved[:4])
+            if not has_dark:
+                dark_cand = next(
+                    (r for r in recs if str(r.get("surface_tone") or "") == "dark" and r["slug"] not in used_slugs),
+                    None,
+                )
+                if dark_cand is not None:
+                    resolved[3] = dark_cand
+            elif not has_light:
+                light_cand = next(
+                    (r for r in recs if str(r.get("surface_tone") or "") != "dark" and r["slug"] not in used_slugs),
+                    None,
+                )
+                if light_cand is not None:
+                    resolved[3] = light_cand
+
+    return resolved[:limit], eff_topic, tone_cn
+
+
+def _render_opuscar_tiles_via_chrome(
+    items: Sequence[Dict[str, Any]],
+    topic: str,
+    tile_size: str = "540x960",
+) -> Optional[List[Any]]:
+    """通过单次 Headless Chrome batch 渲染 4 款真实 WebGL2 物理材质代表帧（4 格差异化构图原型）。"""
+    from PIL import Image
+
+    br = detect_browser_renderer()
+    ffmpeg = find_bin("ffmpeg")
+    if not br.get("available") or not ffmpeg:
+        return None
+    capture_mjs = Path(__file__).resolve().parent / "capture_html_video.mjs"
+    stage_src = ASSETS_DIR / "canvas_runtime" / "opuscar_stage.html"
+    runtime_src = ASSETS_DIR / "opuscar_runtime"
+    if not capture_mjs.is_file() or not stage_src.is_file() or not runtime_src.is_dir():
+        return None
+
+    from director_treatment import build_treatment
+    from knowledge_animator import inject_stage_commercial_fonts
+    from text_utils import semantic_trim
+
+    parts = str(tile_size).lower().split("x")
+    vw, vh = int(parts[0]), int(parts[1])
+    ratio_str = "16x9" if vw > vh else ("1x1" if vw == vh else "9x16")
+    archetype_cycle = ("hero_metaphor", "comparison_split", "data_reveal", "seal_payoff")
+
+    with tempfile.TemporaryDirectory(prefix="svs_opuscar_menu_") as td:
+        td_p = Path(td)
+        stage_dir = td_p / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(stage_src, stage_dir / "opuscar_stage.html")
+        shutil.copytree(runtime_src, td_p / "opuscar_runtime", dirs_exist_ok=True)
+
+        extra_chars: List[str] = [topic or "", "道印图档记讯数核心拆解留白呼吸对照结论重点"]
+        batch_tasks: List[Dict[str, Any]] = []
+        mp4_paths: List[Path] = []
+
+        for idx, item in enumerate(items):
+            comp_id = str(item.get("builtin_compositor") or "ink_wash_paper")
+            copy_meta = _OPUSCAR_MATERIAL_CARD_COPY.get(comp_id, _OPUSCAR_MATERIAL_CARD_COPY["ink_wash_paper"])
+            mat_title = str(copy_meta["title_cn"])
+            sample_topic = (
+                semantic_trim(topic, max_chars=7, min_chars=2, fallback=str(copy_meta["sample_topic"]))
+                if topic
+                else str(copy_meta["sample_topic"])
+            )
+            arch = archetype_cycle[idx % len(archetype_cycle)]
+
+            # 每镜给足 4.0s（总 12.0s），保证主标题完整呈现 4-6 字不截断，且 4 格视觉原型各不相同
+            seg_mid: Dict[str, Any] = {
+                "text": mat_title if idx % 2 == 1 else sample_topic,
+                "subline": str(copy_meta["feel_cn"])[:16],
+                "visual_archetype": arch,
+                "elements": (
+                    ["常见直觉", "真实关键"] if arch == "comparison_split"
+                    else (["3倍", "效率提升", "核心规律"] if arch == "data_reveal" else [mat_title, "留白聚焦"])
+                ),
+            }
+            tr = build_treatment(
+                topic=sample_topic,
+                script_segments=[
+                    {"text": sample_topic, "visual_archetype": "hero_metaphor", "elements": [mat_title, "主视觉"]},
+                    seg_mid,
+                    {"text": mat_title, "visual_archetype": "seal_payoff", "elements": [mat_title]},
+                ],
+                style_slug=str(item.get("slug") or comp_id),
+                duration_sec=12.0,
+            )
+            # 按不同格位挑选最富视觉表现力的幕时间点（开场意象 / 正反对比 / 数字展开 / 落印收尾）
+            shot_pick_idx = 0 if arch == "hero_metaphor" else (2 if arch == "seal_payoff" else 1)
+            sh_ref = tr["shots"][min(shot_pick_idx, len(tr["shots"]) - 1)]
+            pick_t = round((float(sh_ref["t_start"]) + float(sh_ref["t_end"])) * 0.54, 2)
+
+            spec_name = f"tr_{idx}.json"
+            write_json(stage_dir / spec_name, tr)
+            extra_chars.append(str(tr.get("title") or ""))
+            for sh in tr.get("shots") or []:
+                extra_chars.append(str(sh.get("headline") or ""))
+                extra_chars.append(str(sh.get("subline") or ""))
+                for el in sh.get("elements") or []:
+                    extra_chars.append(str(el))
+
+            mp4_i = td_p / f"tile_{idx}.mp4"
+            mp4_paths.append(mp4_i)
+            batch_tasks.append({
+                "projectDir": str(td_p),
+                "page": "stage/opuscar_stage.html",
+                "fps": 30,
+                "size": f"{vw}x{vh}",
+                "dur": float(tr.get("duration_sec") or 12.0),
+                "from": pick_t,
+                "frames": 1,
+                "query": f"spec={spec_name}&style={comp_id}&ratio={ratio_str}&subs=0",
+                "out": str(mp4_i),
+                "workers": 1,
+            })
+
+        inject_stage_commercial_fonts(
+            stage_dir,
+            extra_text="".join(extra_chars),
+            html_files=("opuscar_stage.html",),
+        )
+        batch_json = td_p / "menu_batch.json"
+        write_json(batch_json, {"tasks": batch_tasks})
+
+        cap_env = dict(os.environ)
+        cap_env["FFMPEG_BIN"] = ffmpeg
+        res = subprocess.run(
+            [str(br["node_bin"]), str(capture_mjs), "--batch-json", str(batch_json)],
+            capture_output=True,
+            text=True,
+            timeout=150,
+            env=cap_env,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+
+        imgs: List[Any] = []
+        for idx, mp4_i in enumerate(mp4_paths):
+            if not mp4_i.is_file() or mp4_i.stat().st_size < 1024:
+                return None
+            png_i = td_p / f"tile_{idx}.png"
+            r_ext = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(mp4_i), "-frames:v", "1", str(png_i)],
+                capture_output=True,
+                check=False,
+            )
+            if r_ext.returncode != 0 or not png_i.is_file():
+                return None
+            with Image.open(png_i) as im:
+                imgs.append(im.convert("RGB"))
+        return imgs
+
+
+def _draw_opuscar_pillow_tile(
+    comp_id: str,
+    width: int,
+    height: int,
+    headline: str,
+    ui_font_path: Optional[str],
+) -> Any:
+    """无浏览器环境时的优雅降级：绘制 6 套物理材质专属高质感 Pillow 样卡（绝不报错、零黑话）。"""
+    from PIL import Image, ImageDraw
+
+    copy_meta = _OPUSCAR_MATERIAL_CARD_COPY.get(comp_id, _OPUSCAR_MATERIAL_CARD_COPY["ink_wash_paper"])
+    pal = copy_meta["palette"]
+    c_bg, c_fg, c_acc = pal[0], pal[1], pal[2]
+
+    tile = Image.new("RGB", (width, height), c_bg)
+    top_c = _mix_rgb(c_bg, (255, 255, 255), 0.08)
+    bot_c = _mix_rgb(c_bg, c_fg, 0.12)
+    _draw_vertical_gradient(tile, (0, 0, width, height), top_c, bot_c)
+    draw = ImageDraw.Draw(tile, "RGBA")
+
+    if comp_id == "blueprint_draft":
+        for gx in range(0, width, 24):
+            draw.line([(gx, 0), (gx, height)], fill=(120, 178, 240, 42), width=1)
+        for gy in range(0, height, 24):
+            draw.line([(0, gy), (width, gy)], fill=(120, 178, 240, 42), width=1)
+        draw.rectangle((18, 24, width - 18, height - 24), outline=(*c_fg, 165), width=2)
+        draw.ellipse((width // 2 - 58, int(height * 0.42), width // 2 + 58, int(height * 0.42) + 116), outline=(*c_acc, 220), width=3)
+        draw.line([(28, int(height * 0.56)), (width - 28, int(height * 0.56))], fill=(*c_acc, 190), width=2)
+    elif comp_id == "crt_phosphor":
+        for gy in range(0, height, 6):
+            draw.line([(0, gy), (width, gy)], fill=(0, 0, 0, 80), width=2)
+        draw.rounded_rectangle((16, 22, width - 16, height - 22), radius=18, outline=(*c_fg, 150), width=2)
+        pts = [(26 + i * 16, int(height * 0.56 + ((i % 4) - 1.5) * 26)) for i in range(max(4, (width - 52) // 16))]
+        draw.line(pts, fill=(*c_fg, 225), width=3)
+        draw.line([(26, int(height * 0.72)), (width - 26, int(height * 0.72))], fill=(*c_acc, 210), width=2)
+    elif comp_id == "risograph_print":
+        draw.ellipse((width // 2 - 64, int(height * 0.36), width // 2 + 44, int(height * 0.36) + 108), fill=(*c_fg, 125))
+        draw.ellipse((width // 2 - 36, int(height * 0.40), width // 2 + 72, int(height * 0.40) + 108), fill=(*c_acc, 130))
+        draw.rectangle((24, int(height * 0.70), width - 24, int(height * 0.70) + 12), fill=(242, 196, 54, 210))
+    elif comp_id == "archive_lighttable":
+        draw.rounded_rectangle((22, int(height * 0.34), width - 22, int(height * 0.68)), radius=8, fill=(255, 253, 248, 245), outline=(140, 136, 128, 220), width=2)
+        draw.rectangle((36, int(height * 0.39), width - 36, int(height * 0.57)), fill=(72, 78, 88, 220))
+        draw.ellipse((width - 82, int(height * 0.50), width - 26, int(height * 0.50) + 46), outline=(*c_acc, 235), width=3)
+    elif comp_id == "watercolor_journal":
+        draw.ellipse((24, int(height * 0.34), width - 40, int(height * 0.58)), fill=(*c_fg, 68))
+        draw.ellipse((54, int(height * 0.46), width - 18, int(height * 0.68)), fill=(*c_acc, 72))
+        draw.line([(28, int(height * 0.74)), (width - 28, int(height * 0.74))], fill=(92, 74, 58, 180), width=2)
+    else:  # ink_wash_paper
+        draw.ellipse((20, int(height * 0.36), width - 24, int(height * 0.62)), fill=(48, 44, 40, 52))
+        draw.ellipse((46, int(height * 0.42), width - 48, int(height * 0.58)), fill=(32, 30, 28, 72))
+        draw.rounded_rectangle((width - 62, int(height * 0.66), width - 24, int(height * 0.66) + 38), radius=4, fill=(*c_acc, 235))
+
+    serif_p = find_commercial_font(["SourceHanSerifCN-Heavy.otf", "SourceHanSerifCN-Bold.otf"], verified_only=True) or ui_font_path
+    use_font = serif_p if comp_id in ("ink_wash_paper", "watercolor_journal", "archive_lighttable") else ui_font_path
+    f_hl, fit_hl = fit_text_line(draw, headline[:8] or str(copy_meta["title_cn"]), use_font, max_width=width - 32, max_size=26, min_size=15)
+    draw.text((width // 2, int(height * 0.22)), fit_hl, font=f_hl, fill=(*c_fg, 245), anchor="mm")
+    return tile
+
+
+def render_opuscar_material_menu_card(
+    out_path: Union[str, Path],
+    topic: str = "",
+    brief: Optional[Union[Dict[str, Any], Path, str]] = None,
+    styles: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
+    *,
+    use_browser: bool = True,
+) -> Dict[str, Any]:
+    """生成高清 2×2 物理材质选风对比卡（优先真实 Headless Chrome WebGL2 渲染，无浏览器自动降级 Pillow 质感样卡）。"""
+    from PIL import Image, ImageDraw
+
+    brief_doc = _load_brief_obj(brief)
+    picked, eff_topic, tone_cn = _resolve_opuscar_menu_items(topic=topic, brief_doc=brief_doc, styles=styles, limit=4)
+
+    ui_font_path = find_commercial_font(
+        ["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "SourceHanSerifCN-Bold.otf"],
+        verified_only=True,
+    )
+
+    real_tiles: Optional[List[Any]] = None
+    render_backend = "pillow_fallback"
+    if use_browser:
+        try:
+            real_tiles = _render_opuscar_tiles_via_chrome(picked, topic=eff_topic, tile_size="540x960")
+            if real_tiles and len(real_tiles) == len(picked):
+                render_backend = "webgl2_chrome"
+        except Exception as exc:
+            print(f"[apply-style] [WARN] 无头浏览器实渲材质样卡降级为 Pillow 质感卡：{exc}")
+            real_tiles = None
+
+    W, H = 1080, 1440
+    img = Image.new("RGB", (W, H), (16, 20, 28))
+    draw = ImageDraw.Draw(img)
+
+    title_text = "看图选一种顺眼的画面材质 · 10 秒挑定画风"
+    if eff_topic:
+        sub_text = f"已围绕「{eff_topic[:18]}」挑出 4 款差异质感 · 直接回复 A / B / C / D 即可定下"
+    elif tone_cn:
+        sub_text = f"已按「{tone_cn}」把最搭的材质放在 A 位 · 直接回复 A / B / C / D 即可定下"
+    else:
+        sub_text = "4 款截然不同的真实材质与配乐氛围 · 直接回复 A / B / C / D 即可，随时可换"
+
+    rendered_texts: List[str] = [title_text, sub_text]
+
+    # 顶部标题区
+    draw.rectangle((0, 0, W, 136), fill=(22, 27, 38))
+    draw.line([(0, 136), (W, 136)], fill=(52, 64, 88), width=2)
+    f_title, title_fit = fit_text_line(draw, title_text, ui_font_path, max_width=W - 64, max_size=36, min_size=24)
+    f_sub, sub_fit = fit_text_line(draw, sub_text, ui_font_path, max_width=W - 64, max_size=21, min_size=14)
+    draw.text((32, 34), title_fit, font=f_title, fill=(248, 250, 252))
+    draw.text((32, 88), sub_fit, font=f_sub, fill=(178, 194, 216))
+
+    margin_x, margin_y = 28, 160
+    gap_x, gap_y = 24, 24
+    cell_w = (W - margin_x * 2 - gap_x) // 2
+    cell_h = (H - margin_y - 36 - gap_y) // 2
+
+    badge_colors = [
+        (245, 197, 66),   # A：暖金
+        (96, 165, 250),   # B：清蓝
+        (52, 211, 153),   # C：青绿
+        (244, 114, 182),  # D：柔粉
+    ]
+
+    styles_meta: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(picked[:4]):
+        row, col = divmod(idx, 2)
+        cx0 = margin_x + col * (cell_w + gap_x)
+        cy0 = margin_y + row * (cell_h + gap_y)
+        cx1 = cx0 + cell_w
+        cy1 = cy0 + cell_h
+        opt_letter = chr(65 + idx)
+        comp_id = str(entry.get("builtin_compositor") or "ink_wash_paper")
+        copy_meta = _OPUSCAR_MATERIAL_CARD_COPY.get(comp_id, _OPUSCAR_MATERIAL_CARD_COPY["ink_wash_paper"])
+        is_top = idx == 0
+
+        border_col = (245, 197, 66) if is_top else (54, 66, 90)
+        draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=22, fill=(25, 31, 44), outline=border_col, width=3 if is_top else 2)
+
+        # 顶部 A/B/C/D 徽章
+        b_col = badge_colors[idx % len(badge_colors)]
+        bx0, by0 = cx0 + 18, cy0 + 16
+        draw.rounded_rectangle((bx0, by0, bx0 + 54, by0 + 42), radius=12, fill=b_col)
+        f_badge = get_cached_font(ui_font_path, 28)
+        draw.text((bx0 + 27, by0 + 21), opt_letter, font=f_badge, fill=(18, 22, 30), anchor="mm")
+
+        if is_top:
+            rec_txt = "最搭你这次主题"
+            rendered_texts.append(rec_txt)
+            f_rec = get_cached_font(ui_font_path, 17)
+            rw = int(draw.textlength(rec_txt, font=f_rec)) + 24
+            draw.rounded_rectangle((bx0 + 66, by0 + 5, bx0 + 66 + rw, by0 + 37), radius=16, fill=(245, 197, 66))
+            draw.text((bx0 + 66 + rw // 2, by0 + 21), rec_txt, font=f_rec, fill=(22, 24, 30), anchor="mm")
+        else:
+            opt_lbl = f"方案 {opt_letter}"
+            rendered_texts.append(opt_lbl)
+            f_rec = get_cached_font(ui_font_path, 18)
+            draw.text((bx0 + 68, by0 + 21), opt_lbl, font=f_rec, fill=(162, 178, 200), anchor="lm")
+
+        # 左侧 9:16 实渲物理材质样帧（226×402）
+        pw, ph = 226, 402
+        px0, py0 = cx0 + 18, cy0 + 68
+        if real_tiles is not None and idx < len(real_tiles):
+            tile_img = real_tiles[idx].resize((pw, ph), Image.Resampling.LANCZOS)
+        else:
+            tile_img = _draw_opuscar_pillow_tile(
+                comp_id,
+                pw,
+                ph,
+                headline=eff_topic[:8] if eff_topic else str(copy_meta["sample_topic"]),
+                ui_font_path=ui_font_path,
+            )
+
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=16, fill=255)
+        img.paste(tile_img.convert("RGB"), (px0, py0), mask)
+        draw.rounded_rectangle((px0, py0, px0 + pw - 1, py0 + ph - 1), radius=16, outline=(102, 118, 144), width=2)
+
+        # 右侧大白话特点与体感说明
+        rx0 = px0 + pw + 16
+        rx1 = cx1 - 18
+        rw_avail = max(80, rx1 - rx0)
+        ry = py0 + 4
+
+        mat_title = str(copy_meta["title_cn"])
+        rendered_texts.append(mat_title)
+        f_mname, mname_fit = fit_text_line(draw, mat_title, ui_font_path, max_width=rw_avail, max_size=26, min_size=18)
+        draw.text((rx0, ry), mname_fit, font=f_mname, fill=(250, 251, 253))
+        ry += 40
+
+        f_tag = get_cached_font(ui_font_path, 16)
+        for tg in copy_meta["tags"]:
+            rendered_texts.append(tg)
+            tw = min(rw_avail, int(draw.textlength(tg, font=f_tag)) + 20)
+            draw.rounded_rectangle((rx0, ry, rx0 + tw, ry + 30), radius=10, fill=(38, 48, 68), outline=(74, 92, 122), width=1)
+            draw.text((rx0 + 10, ry + 15), tg, font=f_tag, fill=(228, 236, 248), anchor="lm")
+            ry += 38
+
+        ry += 8
+        feel_txt = str(copy_meta["feel_cn"])
+        rendered_texts.append(feel_txt)
+        f_feel = get_cached_font(ui_font_path, 16)
+        for ln in _wrap_cn_text_clean(draw, feel_txt, f_feel, rw_avail, max_lines=5):
+            draw.text((rx0, ry), ln, font=f_feel, fill=(196, 210, 228))
+            ry += 26
+
+        # 卡片底部：适合什么内容 + 声音氛围（填满空间且大白话清晰可读）
+        fit_txt = str(copy_meta["fit_for"])
+        sound_txt = str(copy_meta.get("sound_cn") or "")
+        rendered_texts.extend([fit_txt, sound_txt])
+        ny = py0 + ph + 16
+        f_fit = get_cached_font(ui_font_path, 18)
+        for ln in _wrap_cn_text_clean(draw, fit_txt, f_fit, cell_w - 36, max_lines=2):
+            draw.text((cx0 + 18, ny), ln, font=f_fit, fill=(242, 246, 252))
+            ny += 28
+        if sound_txt and ny < cy1 - 22:
+            ny += 4
+            f_snd = get_cached_font(ui_font_path, 15)
+            for ln in _wrap_cn_text_clean(draw, sound_txt, f_snd, cell_w - 36, max_lines=2):
+                draw.text((cx0 + 18, ny), ln, font=f_snd, fill=(154, 172, 196))
+                ny += 22
+
+        styles_meta.append({
+            "option": opt_letter,
+            "slug": str(entry.get("slug") or comp_id),
+            "compositor_id": comp_id,
+            "title_cn": mat_title,
+            "tags": list(copy_meta["tags"]),
+            "fit_for": fit_txt,
+            "feel_cn": feel_txt,
+            "recommended_top": is_top,
+        })
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_p, format="JPEG", quality=92, optimize=True)
+    print(
+        f"[apply-style] 2×2 物理材质对比卡已生成 ({W}x{H}, {len(styles_meta)} 款, {render_backend}) -> {out_p}"
+    )
+    return {
+        "ok": True,
+        "output_jpg": str(out_p),
+        "width": W,
+        "height": H,
+        "render_backend": render_backend,
+        "topic": eff_topic,
+        "brief_tone": tone_cn or None,
+        "styles": styles_meta,
+        "rendered_texts": rendered_texts,
+    }
+
+
+def search_opuscar_catalog(
+    query: str,
+    *,
+    limit: int = 10,
+    my_styles_override: Optional[Union[str, Path]] = None,
+    byol_home_override: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """检索全部 99 款美学契约离线索引及本机 ~/lemo-my-styles/ 自建风格。"""
+    from opuscar_bridge import COMPOSITOR_PROFILES, detect_byol_library, search_styles
+
+    byol = detect_byol_library(
+        home_override=byol_home_override,
+        my_styles_override=my_styles_override,
+    )
+    hits = search_styles(
+        query,
+        limit=limit,
+        include_my_styles=True,
+        my_styles_override=my_styles_override,
+    )
+    enriched: List[Dict[str, Any]] = []
+    for item in hits:
+        comp_id = str(item.get("builtin_compositor") or "archive_lighttable")
+        prof = COMPOSITOR_PROFILES.get(comp_id, COMPOSITOR_PROFILES["archive_lighttable"])
+        enriched.append({
+            **item,
+            "compositor_label_cn": str(prof["label_cn"]),
+            "cadence_fps": int(prof["cadence_fps"]),
+        })
+    return {
+        "query": str(query),
+        "count": len(enriched),
+        "byol": byol,
+        "styles": enriched,
+    }
+
+
 def bg_slab_hex(bp: Dict[str, Any]) -> str:
     """把蓝图里的 rgba 底条色换成色相相近的实色，供样本 CSS 用。"""
     raw = str(bp.get("bg_slab") or "")
@@ -1126,10 +1720,16 @@ def apply_full_visual_refresh(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="应用「风格谱」至流水线或导出 HyperFrames 样板")
+    parser = argparse.ArgumentParser(description="应用「风格谱」至流水线、生成 2×2 物理材质对比卡或导出 HyperFrames 样板")
     parser.add_argument("--list", action="store_true", help="列出全部风格谱")
     parser.add_argument("--menu", choices=["store", "creator"], help="按人群与出镜条件现算 4 款大白话点单菜单")
     parser.add_argument("--menu-card", help="输出纯 Pillow 2×2「看图选风格」高清对比卡 JPEG 路径")
+    parser.add_argument("--opuscar-menu-card", help="输出 2×2 真渲染物理材质选风对比卡 JPEG 路径（无浏览器自动优雅降级）")
+    parser.add_argument("--topic", default="", help="搭配 --opuscar-menu-card 传入视频话题关键词以智能推荐 4 款材质")
+    parser.add_argument("--opuscar-search", default=None, metavar="QUERY", help="检索全部 99 款美学契约离线索引及本机自建风格")
+    parser.add_argument("--my-styles", default=None, help="可选覆盖本机自建风格目录（默认 ~/lemo-my-styles）")
+    parser.add_argument("--limit", type=int, default=10, help="搭配 --opuscar-search 返回条数上限（默认 10）")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="搭配 --opuscar-search / --opuscar-menu-card 输出 JSON")
     parser.add_argument("--brief", help="可选：00_creative_brief.json 路径，按语气把最契合款置顶为选 A")
     parser.add_argument("--has-aroll", choices=["auto", "yes", "no"], default="auto", help="按有无出镜素材过滤推荐模板")
     parser.add_argument("--style-id", help="风格 ID（如 style_01）")
@@ -1143,8 +1743,44 @@ def main() -> None:
     parser.add_argument("--print-config", action="store_true", help="打印运行时 JSON 配置")
     args = parser.parse_args()
 
-    lib = load_library()
     brief_doc = _load_brief_obj(args.brief)
+    if args.opuscar_search is not None:
+        res_s = search_opuscar_catalog(
+            args.opuscar_search,
+            limit=max(1, int(args.limit)),
+            my_styles_override=args.my_styles,
+        )
+        if args.as_json:
+            print(json.dumps(res_s, ensure_ascii=False, indent=2))
+        else:
+            byol = res_s["byol"]
+            print(
+                f"[物理材质检索] 关键词「{args.opuscar_search}」共命中 {res_s['count']} 款美学契约"
+                f"（本地自建风格 {byol['my_styles_count']} 款 · 外部 BYOL {'已连接' if byol['available'] else '未安装，自动走仓内 6 套物理材质直出'}）"
+            )
+            for idx, item in enumerate(res_s["styles"], 1):
+                src_cn = "本地自建" if item.get("source") == "my_styles" else f"索引 #{item.get('num', '-')}"
+                print(
+                    f"  {idx}. {item.get('cn')} ({item.get('slug')}) [{src_cn}] "
+                    f"-> 内置材质：{item.get('compositor_label_cn')} ({item.get('builtin_compositor')})"
+                )
+        return
+
+    if args.opuscar_menu_card:
+        res_m = render_opuscar_material_menu_card(
+            Path(args.opuscar_menu_card),
+            topic=args.topic,
+            brief=brief_doc,
+        )
+        if args.as_json:
+            print(json.dumps(res_m, ensure_ascii=False, indent=2))
+        else:
+            for item in res_m["styles"]:
+                tag_str = " · ".join(item["tags"])
+                print(f"  选 {item['option']} · {item['title_cn']} ({item['slug']}) [{tag_str}] — {item['fit_for']}")
+        return
+
+    lib = load_library()
     brief_face_mode = str(((brief_doc or {}).get("duration_and_face") or {}).get("face_mode") or "").strip().lower()
     if args.has_aroll == "no":
         eff_has_aroll = False
