@@ -1,0 +1,1334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1080, height=1920, initial-scale=1">
+<title>Frameless Physical Material Overlay Cards</title>
+<style>
+  @font-face {
+    font-family: "OpusSerif";
+    src: url("fonts/SourceHanSerifCN-Bold.otf") format("opentype");
+    font-weight: 700;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpusSerif";
+    src: url("fonts/SourceHanSerifCN-Heavy.otf") format("opentype");
+    font-weight: 900;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpusSans";
+    src: url("fonts/AlimamaShuHeiTi-Bold.otf") format("opentype");
+    font-weight: 700;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpusOblique";
+    src: url("fonts/SmileySans-Oblique.ttf") format("truetype");
+    font-weight: 400;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "OpusBrush";
+    src: url("fonts/MaShanZheng-Regular.ttf") format("truetype");
+    font-weight: 400;
+    font-display: block;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1080px;
+    height: 1920px;
+    overflow: hidden;
+    background: transparent !important;
+  }
+  #stage {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 1080px;
+    height: 1920px;
+    display: block;
+    background: transparent !important;
+  }
+</style>
+<script src="opuscar_runtime/stage_contract.js"></script>
+<script src="opuscar_runtime/cadence.js"></script>
+<script src="opuscar_runtime/camera_rig.js"></script>
+<script src="opuscar_runtime/compositors/registry.js"></script>
+<script src="opuscar_runtime/compositors/ink_wash_paper.js"></script>
+<script src="opuscar_runtime/compositors/risograph_print.js"></script>
+<script src="opuscar_runtime/compositors/blueprint_draft.js"></script>
+<script src="opuscar_runtime/compositors/archive_lighttable.js"></script>
+<script src="opuscar_runtime/compositors/watercolor_journal.js"></script>
+<script src="opuscar_runtime/compositors/crt_phosphor.js"></script>
+</head>
+<body>
+<canvas id="stage" width="1080" height="1920"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  const W = 1080;
+  const H = 1920;
+  const SUBTITLE_SAFE_Y_MAX = 1152;
+  const EDGE_PAD_X = 56;
+  const MIN_TOP_Y = 176;
+
+  const Runtime = window.OpuscarRuntime || {};
+  const Cadence = Runtime.Cadence;
+  const Compositors = Runtime.Compositors;
+  const StageContract = Runtime.StageContract;
+
+  const MATERIAL_ALIASES = {
+    ink_wash_paper: "ink_wash_paper",
+    ink_wash: "ink_wash_paper",
+    xuan_paper: "ink_wash_paper",
+    risograph_print: "risograph_print",
+    risograph: "risograph_print",
+    riso: "risograph_print",
+    swiss_motion: "risograph_print",
+    blueprint_draft: "blueprint_draft",
+    blueprint: "blueprint_draft",
+    cyanotype: "blueprint_draft",
+    archive_lighttable: "archive_lighttable",
+    lighttable: "archive_lighttable",
+    briefing_board: "archive_lighttable",
+    watercolor_journal: "watercolor_journal",
+    watercolor: "watercolor_journal",
+    sketchnote: "watercolor_journal",
+    crt_phosphor: "crt_phosphor",
+    crt: "crt_phosphor",
+    dataviz_card: "crt_phosphor",
+  };
+
+  const CARD_TYPES = [
+    "core_point",
+    "compare",
+    "checklist",
+    "metric",
+    "process",
+    "quote_seal",
+  ];
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function smoothstep(e0, e1, x) {
+    const u = clamp((x - e0) / Math.max(1e-6, e1 - e0), 0, 1);
+    return u * u * (3 - 2 * u);
+  }
+
+  function normMaterial(raw) {
+    const k = String(raw || "ink_wash_paper").trim().toLowerCase().replace(/-/g, "_");
+    return MATERIAL_ALIASES[k] || "ink_wash_paper";
+  }
+
+  function normCardType(raw) {
+    const k = String(raw || "core_point").trim().toLowerCase().replace(/-/g, "_");
+    return CARD_TYPES.includes(k) ? k : "core_point";
+  }
+
+  function strHash(str) {
+    let h = 2166136261 >>> 0;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function buildFont(role, sizePx, weight) {
+    const sz = Math.round(sizePx);
+    if (role === "serif_heavy") return `900 ${sz}px "OpusSerif", "Songti SC", serif`;
+    if (role === "serif") return `${weight || 700} ${sz}px "OpusSerif", "Songti SC", serif`;
+    if (role === "brush") return `400 ${sz}px "OpusBrush", "OpusSerif", serif`;
+    if (role === "oblique") return `400 ${sz}px "OpusOblique", "OpusSans", sans-serif`;
+    return `${weight || 700} ${sz}px "OpusSans", "PingFang SC", sans-serif`;
+  }
+
+  function wrapTextByPx(ctx, text, maxWidth, maxLines) {
+    const raw = String(text || "").trim();
+    if (!raw) return [];
+    const lines = [];
+    const paragraphs = raw.split(/\n+/);
+    for (const para of paragraphs) {
+      let cur = "";
+      for (const ch of para) {
+        const next = cur + ch;
+        if (cur && ctx.measureText(next).width > maxWidth) {
+          lines.push(cur);
+          cur = ch;
+          if (lines.length >= maxLines) break;
+        } else {
+          cur = next;
+        }
+      }
+      if (cur && lines.length < maxLines) lines.push(cur);
+      if (lines.length >= maxLines) break;
+    }
+    return lines.slice(0, maxLines);
+  }
+
+  function parseMetric(spec) {
+    if (spec.metric_value !== undefined && spec.metric_value !== null && String(spec.metric_value).trim() !== "") {
+      const valStr = String(spec.metric_value).trim();
+      const numMatch = valStr.match(/-?\d+(?:\.\d+)?/);
+      return {
+        raw: valStr,
+        num: numMatch ? Number(numMatch[0]) : null,
+        prefix: numMatch ? valStr.slice(0, numMatch.index) : "",
+        suffix: numMatch ? valStr.slice(numMatch.index + numMatch[0].length) : "",
+        unit: String(spec.metric_unit || "").trim(),
+      };
+    }
+    const probe = [spec.title, spec.subtitle, ...(spec.lines || [])].join(" ");
+    const m = probe.match(/([+-]?\d+(?:\.\d+)?)\s*(%|倍|万|亿|天|年|小时|分钟|元|元\/平|件|步|次|万\+|ms|fps|px)?/i);
+    if (m) {
+      return {
+        raw: m[1] + (m[2] || ""),
+        num: Number(m[1]),
+        prefix: "",
+        suffix: "",
+        unit: m[2] || "",
+      };
+    }
+    return { raw: "100%", num: 100, prefix: "", suffix: "", unit: "%" };
+  }
+
+  function normalizeItems(spec, cardType) {
+    const rawItems = Array.isArray(spec.items) ? spec.items : [];
+    const rawLines = Array.isArray(spec.lines) ? spec.lines.map((s) => String(s || "").trim()).filter(Boolean) : [];
+    if (rawItems.length > 0) {
+      return rawItems.slice(0, 4).map((it, i) => {
+        if (typeof it === "string") {
+          return { ord: String(i + 1).padStart(2, "0"), label: it, desc: "", positive: i > 0 };
+        }
+        return {
+          ord: String(it.ord || String(i + 1).padStart(2, "0")),
+          label: String(it.label || it.text || it.title || "").trim(),
+          desc: String(it.desc || it.subtitle || (Array.isArray(it.points) ? it.points.join(" · ") : "") || "").trim(),
+          positive: it.positive !== undefined ? Boolean(it.positive) : i > 0,
+        };
+      }).filter((it) => it.label || it.desc);
+    }
+    if (cardType === "compare") {
+      const a = rawLines[0] || "旧习惯做法";
+      const b = rawLines[1] || "更稳妥方案";
+      return [
+        { ord: "A", label: a, desc: rawLines[2] || "", positive: false },
+        { ord: "B", label: b, desc: rawLines[3] || "", positive: true },
+      ];
+    }
+    if (cardType === "process") {
+      const src = rawLines.length >= 2 ? rawLines.slice(0, 3) : [spec.title || "先定基准", spec.subtitle || "再做核验", "最后落位"];
+      return src.map((ln, i) => ({
+        ord: String(i + 1).padStart(2, "0"),
+        label: ln,
+        desc: "",
+        positive: i === src.length - 1,
+      }));
+    }
+    if (cardType === "checklist") {
+      const src = rawLines.length ? rawLines.slice(0, 4) : [spec.subtitle || "聚焦关键动作", "逐项落实验证"];
+      return src.map((ln, i) => ({
+        ord: String(i + 1).padStart(2, "0"),
+        label: ln,
+        desc: "",
+        positive: true,
+      }));
+    }
+    return rawLines.slice(0, 3).map((ln, i) => ({
+      ord: String(i + 1).padStart(2, "0"),
+      label: ln,
+      desc: "",
+      positive: true,
+    }));
+  }
+
+  /**
+   * 构造有机手撕纸边多边形（绝非居中圆角矩形 CSS 盒子）
+   */
+  function tornStripPoints(x, y, w, h, seed, jaggedAmp, segStep) {
+    const amp = jaggedAmp === undefined ? 4.2 : jaggedAmp;
+    const step = Math.max(12, segStep || 22);
+    const pts = [];
+    const nx = Math.max(3, Math.round(w / step));
+    const ny = Math.max(2, Math.round(h / step));
+    // 顶边（左->右）
+    for (let i = 0; i <= nx; i++) {
+      const u = i / nx;
+      const j = (Cadence.vnoise(seed * 3.1 + i * 1.9) - 0.5) * 2 * amp;
+      pts.push([x + w * u, y + j]);
+    }
+    // 右边（上->下，手撕毛边更明显）
+    for (let i = 1; i <= ny; i++) {
+      const u = i / ny;
+      const j = (Cadence.vnoise(seed * 7.3 + 41 + i * 2.4) - 0.5) * 2 * (amp * 1.8);
+      pts.push([x + w + j, y + h * u]);
+    }
+    // 底边（右->左）
+    for (let i = nx - 1; i >= 0; i--) {
+      const u = i / nx;
+      const j = (Cadence.vnoise(seed * 5.7 + 89 + i * 2.1) - 0.5) * 2 * amp;
+      pts.push([x + w * u, y + h + j]);
+    }
+    // 左边（下->上）
+    for (let i = ny - 1; i >= 1; i--) {
+      const u = i / ny;
+      const j = (Cadence.vnoise(seed * 9.1 + 137 + i * 2.3) - 0.5) * 2 * (amp * 1.4);
+      pts.push([x + j, y + h * u]);
+    }
+    return pts;
+  }
+
+  /**
+   * 构造斜切锯齿胶带条多边形（孔版印刷胶贴风）
+   */
+  function tapeStripPoints(x, y, w, h, teeth) {
+    const n = Math.max(4, teeth || 7);
+    const pts = [[x, y], [x + w, y]];
+    const toothW = 9;
+    for (let i = 0; i < n; i++) {
+      const yMid = y + ((i + 0.5) / n) * h;
+      const yEnd = y + ((i + 1) / n) * h;
+      pts.push([x + w - toothW, yMid]);
+      pts.push([x + w, yEnd]);
+    }
+    pts.push([x, y + h]);
+    for (let i = n - 1; i >= 0; i--) {
+      const yMid = y + ((i + 0.5) / n) * h;
+      const yTop = y + (i / n) * h;
+      pts.push([x + toothW, yMid]);
+      pts.push([x, yTop]);
+    }
+    return pts;
+  }
+
+  /**
+   * 构造切斜角工程信息片多边形（蓝晒/CRT 无圆角硬切工业语言）
+   */
+  function chamferPoints(x, y, w, h, cutTL, cutBR) {
+    const c1 = Math.max(0, cutTL || 0);
+    const c2 = Math.max(0, cutBR || 0);
+    return [
+      [x + c1, y],
+      [x + w, y],
+      [x + w, y + h - c2],
+      [x + w - c2, y + h],
+      [x, y + h],
+      [x, y + c1],
+    ];
+  }
+
+  function fillPoly(ctx, pts, style) {
+    if (!pts || pts.length < 3) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    if (style) ctx.fillStyle = style;
+    ctx.fill();
+  }
+
+  function strokePoly(ctx, pts, style, width) {
+    if (!pts || pts.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath();
+    if (style) ctx.strokeStyle = style;
+    if (width) ctx.lineWidth = width;
+    ctx.stroke();
+  }
+
+  function strokeProgressivePath(ctx, pts, progress) {
+    const p = clamp(progress, 0, 1);
+    if (p <= 0.001 || pts.length < 2) return;
+    let totalLen = 0;
+    const segLens = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const d = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+      segLens.push(d);
+      totalLen += d;
+    }
+    let remain = totalLen * p;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 0; i < segLens.length; i++) {
+      const sl = segLens[i];
+      if (remain >= sl) {
+        ctx.lineTo(pts[i + 1][0], pts[i + 1][1]);
+        remain -= sl;
+      } else {
+        const u = sl > 1e-6 ? remain / sl : 0;
+        ctx.lineTo(lerp(pts[i][0], pts[i + 1][0], u), lerp(pts[i][1], pts[i + 1][1], u));
+        break;
+      }
+    }
+    ctx.stroke();
+  }
+
+  function drawHandEllipse(ctx, cx, cy, rx, ry, progress, boilIdx, seed, color, lineWidth) {
+    const p = clamp(progress, 0, 1);
+    if (p <= 0.01) return;
+    const segs = 36;
+    const pts = [];
+    const totalAngle = Math.PI * 2.14 * p;
+    const startAng = -Math.PI * 0.72;
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      const ang = startAng + totalAngle * u;
+      const rScale = 1.0 + 0.05 * Math.sin(ang * 2.0 + seed) + 0.04 * (u - 0.5);
+      pts.push([cx + Math.cos(ang) * rx * rScale, cy + Math.sin(ang) * ry * rScale]);
+    }
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth || 6;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    Cadence.wobblePath(ctx, pts, boilIdx, 2.2, { seed: seed, segLen: 18, stroke: true });
+    ctx.restore();
+  }
+
+  /**
+   * 卡片布局计算器：严格落在 y: [topSafeY+18, 1148]，非对称无框布局
+   */
+  function computeCardRegion(spec, cardType, itemsCount) {
+    const topSafe = clamp(Number(spec.top_safe_y || MIN_TOP_Y), MIN_TOP_Y, 460);
+    const pos = String(spec.position || "").trim().toLowerCase();
+    const maxAvailH = SUBTITLE_SAFE_Y_MAX - (topSafe + 24);
+    let w = 860;
+    let h = 340;
+    if (cardType === "core_point") {
+      w = 840;
+      h = 285 + Math.min(2, itemsCount) * 52;
+    } else if (cardType === "compare") {
+      w = 900;
+      h = 376;
+    } else if (cardType === "checklist") {
+      w = 840;
+      h = 188 + clamp(itemsCount, 2, 4) * 76;
+    } else if (cardType === "metric") {
+      w = 780;
+      h = 345;
+    } else if (cardType === "process") {
+      w = 910;
+      h = 352;
+    } else if (cardType === "quote_seal") {
+      w = 820;
+      h = 346;
+    }
+    h = Math.min(h, maxAvailH);
+
+    // 非对称构图默认偏左或偏右，打破居中盒子感
+    let x = EDGE_PAD_X + 18;
+    let y = topSafe + 34;
+    if (pos === "top_right" || pos === "mid_right") {
+      x = W - EDGE_PAD_X - w - 12;
+      y = pos === "mid_right" ? clamp(topSafe + 120, topSafe + 24, SUBTITLE_SAFE_Y_MAX - h) : topSafe + 32;
+    } else if (pos === "mid_left") {
+      x = EDGE_PAD_X + 12;
+      y = clamp(topSafe + 128, topSafe + 24, SUBTITLE_SAFE_Y_MAX - h);
+    } else if (pos === "upper_band") {
+      x = Math.round((W - w) * 0.44);
+      y = topSafe + 28;
+    } else {
+      // 按材质天然视觉重心错位
+      const mat = normMaterial(spec.material);
+      if (mat === "blueprint_draft" || mat === "crt_phosphor") {
+        x = W - EDGE_PAD_X - w - 16;
+        y = topSafe + 36;
+      } else if (mat === "risograph_print" || mat === "archive_lighttable") {
+        x = EDGE_PAD_X + 20;
+        y = topSafe + 42;
+      } else {
+        x = EDGE_PAD_X + 14;
+        y = topSafe + 30;
+      }
+    }
+
+    x = clamp(Math.round(x), EDGE_PAD_X, W - EDGE_PAD_X - w);
+    y = clamp(Math.round(y), topSafe + 16, SUBTITLE_SAFE_Y_MAX - h);
+    return { x, y, w, h, topSafe };
+  }
+
+  /**
+   * 为 6 种语义卡片统一规划内部排版锚点，并驱动物理材质层 + 清晰文字层绘制
+   */
+  function createCardRenderer(spec) {
+    const material = normMaterial(spec.material || spec.opuscar_material || spec.opus_style);
+    const cardType = normCardType(spec.card_type || spec.diagram_mode || "core_point");
+    const dur = clamp(Number(spec.dur || 3.4), 1.0, 12.0);
+    const fps = Math.max(12, Math.round(Number(spec.fps || 30)));
+    const seed = strHash([material, cardType, spec.title, spec.subtitle].join("|")) % 9973;
+
+    const title = String(spec.title || "核心要点").trim();
+    const subtitle = String(spec.subtitle || "").trim();
+    const citation = String(spec.citation || "").trim();
+    const stampText = String(spec.stamp_text || (cardType === "quote_seal" ? "印记" : "")).trim();
+    const items = normalizeItems(spec, cardType);
+    const metric = parseMetric(spec);
+    const region = computeCardRegion(spec, cardType, items.length);
+
+    const canvas = document.getElementById("stage");
+    const compMeta = Compositors.getCompositorMeta(material) || { default_cadence_fps: 12, surface_tone: "paper" };
+    const cadenceFps = Number(spec.cadence_fps || compMeta.default_cadence_fps || 12);
+
+    const compositor = Compositors.createCompositor(material, canvas, {
+      width: W,
+      height: H,
+      cadenceFps: cadenceFps,
+    });
+    compositor.init();
+
+    const subsCv = document.createElement("canvas");
+    subsCv.width = W;
+    subsCv.height = H;
+    const subsCtx = subsCv.getContext("2d");
+
+    const contract = StageContract.createStageContract({
+      dur: dur,
+      width: W,
+      height: H,
+      fps: fps,
+      compositorId: material,
+      surfaceTone: compMeta.surface_tone || "paper",
+      cadenceFps: cadenceFps,
+      scenes: [{ id: "card_main", start: 0, end: dur, card_type: cardType, material: material }],
+    });
+
+    // 预注册精确 0ms 物理拟音事件总线（供 capture_html_video --export-events & step6 消费）
+    const entryEventT = 0.04;
+    const itemTimes = [];
+    const maxEventItems = Math.min(3, Math.max(1, items.length));
+    for (let i = 0; i < maxEventItems; i++) {
+      const tIt = Number((0.28 + i * 0.24).toFixed(4));
+      if (tIt < dur - 0.55) {
+        itemTimes.push(tIt);
+      }
+    }
+    const stampT = Number(Math.min(dur - 0.55, 0.42 + maxEventItems * 0.22).toFixed(4));
+    const exitT = Number(Math.max(dur - 0.30, stampT + 0.25).toFixed(4));
+
+    const panBias = region.x + region.w * 0.5 < W * 0.48 ? -0.18 : region.x + region.w * 0.5 > W * 0.52 ? 0.18 : 0.0;
+    contract.emitEvent(entryEventT, "reveal", {
+      id: "card_enter",
+      material: material,
+      card_type: cardType,
+      intensity: 0.92,
+      pan: panBias,
+    });
+    itemTimes.forEach((ti, idx) => {
+      contract.emitEvent(ti, idx === 0 ? "accent" : "text", {
+        id: `card_item_${idx + 1}`,
+        material: material,
+        card_type: cardType,
+        intensity: idx === 0 ? 0.85 : 0.68,
+        pan: panBias * 0.6,
+      });
+    });
+    if (stampT > entryEventT + 0.15 && stampT < dur - 0.32) {
+      contract.emitEvent(stampT, "stamp", {
+        id: "card_stamp",
+        material: material,
+        card_type: cardType,
+        intensity: 1.0,
+        pan: -panBias * 0.5,
+      });
+    }
+    if (exitT < dur - 0.04) {
+      contract.emitEvent(exitT, "transition", {
+        id: "card_exit",
+        material: material,
+        card_type: cardType,
+        intensity: 0.55,
+        pan: 0.0,
+      });
+    }
+
+    function computeBeatKick(t) {
+      const evs = contract.getEvents();
+      let kick = 0;
+      for (let i = 0; i < evs.length; i++) {
+        const dt = t - evs[i].t;
+        if (dt >= 0 && dt < 0.26) {
+          kick = Math.max(kick, Math.exp(-dt * 14.0) * (evs[i].intensity || 0.8));
+        }
+      }
+      return clamp(kick, 0, 1.0);
+    }
+
+    function registerBox(id, txt, x0, y0, x1, y1) {
+      if (!txt || !String(txt).trim()) return;
+      contract.registerText(id, String(txt).trim(), clamp(x0, 0, W), clamp(y0, 0, SUBTITLE_SAFE_Y_MAX), clamp(x1, 0, W), clamp(y1, 0, SUBTITLE_SAFE_Y_MAX));
+    }
+
+    /**
+     * 物理材质底层装饰（各合成器原生通道绘制）+ 清晰文字内容层（subsCtx）
+     */
+    function drawMaterialBackdrop(layers, tMotion, boilIdx, enterP, exitAlpha, reg, accentP) {
+      const x = reg.x;
+      const y = reg.y;
+      const w = reg.w;
+      const h = reg.h;
+      const slideDx = (1 - enterP) * (x < W * 0.25 ? -72 : 72);
+      const slideDy = (1 - enterP) * 26;
+      const cx = x + slideDx;
+      const cy = y + slideDy;
+
+      if (material === "ink_wash_paper") {
+        const gWet = layers.ctx.wet;
+        const gDry = layers.ctx.dry;
+        const gSeal = layers.ctx.seal;
+        // 1) 湿墨层：标题侧与底缘有机墨晕扫笔（经 WebGL2 生成积墨水痕）
+        gWet.save();
+        gWet.globalAlpha = exitAlpha * clamp(enterP * 1.15, 0, 1);
+        gWet.fillStyle = "rgba(20, 18, 16, 0.82)";
+        const brushPts = [
+          [cx - 18, cy + 16],
+          [cx + w * (0.28 + 0.72 * clamp(enterP, 0, 1)), cy + 4],
+          [cx + w * (0.25 + 0.70 * clamp(enterP, 0, 1)), cy + 36],
+          [cx - 12, cy + 44],
+        ];
+        Cadence.wobblePath(gWet, brushPts, boilIdx, 3.2, { seed: seed + 1, segLen: 26, close: true, fill: true });
+        // 墨滴飞溅点
+        for (let k = 0; k < 5; k++) {
+          const rx = cx + w * (0.12 + Cadence.hash1(seed + k * 13) * 0.82);
+          const ry = cy + h - 8 + (Cadence.hash1(seed + k * 29) - 0.5) * 26;
+          const rr = 3.5 + Cadence.hash1(seed + k * 41) * 6.0;
+          if (ry + rr < SUBTITLE_SAFE_Y_MAX) {
+            gWet.beginPath();
+            gWet.arc(rx, ry, rr * clamp(enterP, 0, 1), 0, Math.PI * 2);
+            gWet.fill();
+          }
+        }
+        gWet.restore();
+
+        // 2) 设色宣纸条：手撕纤维毛边生宣批注纸片（绝非圆角盒子）
+        gSeal.save();
+        gSeal.globalAlpha = exitAlpha * clamp(enterP * 1.1, 0, 1);
+        const paperPoly = tornStripPoints(cx, cy + 12, w, h - 18, seed + 11, 5.2, 24);
+        fillPoly(gSeal, paperPoly, "rgba(243, 237, 224, 0.94)");
+        // 顶部一丝淡赭墨边线
+        gSeal.strokeStyle = "rgba(143, 107, 71, 0.42)";
+        gSeal.lineWidth = 2.5;
+        Cadence.wobblePath(gSeal, [[cx + 18, cy + 26], [cx + w - 26, cy + 22]], boilIdx, 1.2, { seed: seed + 5, segLen: 28, stroke: true });
+        gSeal.restore();
+
+        // 3) 干笔飞白层：左侧立笔破锋括弧 + 标题下枯笔飞白横扫（自适应避开金句/大数字正文）
+        gDry.save();
+        gDry.globalAlpha = exitAlpha * clamp(enterP, 0, 1);
+        gDry.strokeStyle = "#161412";
+        gDry.lineCap = "round";
+        gDry.lineWidth = 10;
+        const brace = [
+          [cx + 14, cy + 28],
+          [cx - 4, cy + 46],
+          [cx - 6, cy + h - 36],
+          [cx + 18, cy + h - 22],
+        ];
+        Cadence.wobblePath(gDry, brace, boilIdx, 2.2, { seed: seed + 17, segLen: 22, stroke: true });
+        gDry.lineWidth = 7;
+        const underY = cardType === "quote_seal" ? (cy + h - 42) : (cardType === "metric" ? (cy + 168) : (cy + 114));
+        const underX1 = cx + 38 + (w - 165) * clamp(accentP * 1.1, 0, 1);
+        Cadence.wobblePath(gDry, [[cx + 38, underY], [underX1, underY - 3]], boilIdx, 2.4, { seed: seed + 23, segLen: 18, stroke: true });
+        gDry.restore();
+
+        return { cx, cy, padX: 46, padY: 36, inkPrimary: "#151311", inkSecondary: "#453d34", inkAccent: "#b8332a", isDark: false };
+      }
+
+      if (material === "risograph_print") {
+        const gPlates = layers.ctx.plates;
+        const gAcc = layers.ctx.accent;
+        // R=蓝版, G=黄版, B=荧光粉版：斜切锯齿胶贴条 + 错印块
+        gPlates.save();
+        gPlates.globalAlpha = exitAlpha * clamp(enterP * 1.15, 0, 1);
+        gPlates.translate(cx + w * 0.5, cy + h * 0.5);
+        gPlates.rotate(-0.022);
+        gPlates.translate(-(cx + w * 0.5), -(cy + h * 0.5));
+
+        // 荧光黄胶贴主条（G 通道）
+        const tapeMain = tapeStripPoints(cx, cy, w, h, 8);
+        fillPoly(gPlates, tapeMain, "rgba(0, 245, 0, 0.96)");
+
+        // 顶部蓝版色带（R 通道错位叠印出绿/蓝孔版质感）
+        const topBand = tapeStripPoints(cx + 10, cy - 10, Math.min(w * 0.62, 520), 62, 4);
+        fillPoly(gPlates, topBand, "rgba(240, 0, 0, 0.94)");
+
+        // 右下荧光粉角标块（B 通道）
+        const pinkTab = chamferPoints(cx + w - 168, cy + h - 62, 162, 54, 14, 0);
+        fillPoly(gPlates, pinkTab, "rgba(0, 0, 245, 0.94)");
+        gPlates.restore();
+
+        // 额外在 subsCanvas 垫一层微暖半透明亮纸底提升孔版文字对比度（保留外缘三色油墨错位）
+        subsCtx.save();
+        subsCtx.globalAlpha = exitAlpha * clamp(enterP * 1.1, 0, 1);
+        subsCtx.translate(cx + w * 0.5, cy + h * 0.5);
+        subsCtx.rotate(-0.022);
+        subsCtx.translate(-(cx + w * 0.5), -(cy + h * 0.5));
+        const innerStrip = tapeStripPoints(cx + 14, cy + 52, w - 28, h - 68, 6);
+        fillPoly(subsCtx, innerStrip, "rgba(248, 243, 232, 0.92)");
+        // 孔版粗切边线（metric 模式落在超大数字下方分隔标题，绝不横穿数字腰部）
+        const risoRuleY = cardType === "metric" ? (cy + 186) : (cy + 126);
+        subsCtx.strokeStyle = "#0078bf";
+        subsCtx.lineWidth = 4;
+        subsCtx.beginPath();
+        subsCtx.moveTo(cx + 32, risoRuleY);
+        subsCtx.lineTo(cx + 32 + (w - 84) * clamp(accentP, 0, 1), risoRuleY);
+        subsCtx.stroke();
+        subsCtx.restore();
+
+        // 右侧点阵标尺装饰画在 accent 层让 shader 分色
+        gAcc.save();
+        gAcc.globalAlpha = exitAlpha * clamp(accentP, 0, 1);
+        gAcc.fillStyle = "#ff48b0";
+        for (let k = 0; k < 6; k++) {
+          gAcc.fillRect(cx + w - 28, cy + 72 + k * 24, 14, 7);
+        }
+        gAcc.restore();
+
+        return { cx, cy, padX: 44, padY: 60, inkPrimary: "#162033", inkSecondary: "#2c3c56", inkAccent: "#ff2e92", isDark: false };
+      }
+
+      if (material === "blueprint_draft") {
+        const gLines = layers.ctx.lines;
+        const gAcc = layers.ctx.accent;
+        // 1) 深普鲁士蓝斜切半透明工程数据片（画在 accent 层保持深蓝本色，无圆角）
+        gAcc.save();
+        gAcc.globalAlpha = exitAlpha * clamp(enterP * 1.12, 0, 1);
+        const plate = chamferPoints(cx, cy, w, h, 26, 26);
+        fillPoly(gAcc, plate, "rgba(10, 32, 64, 0.89)");
+        // 左上琥珀角标条
+        fillPoly(gAcc, chamferPoints(cx, cy, 12, 92, 0, 8), "rgba(255, 184, 77, 0.96)");
+        gAcc.restore();
+
+        // 2) 氰白精密引线、45° 标注靶点、顶部精密游标标尺（画在 lines 层获 UV 晒印微晕）
+        gLines.save();
+        gLines.globalAlpha = exitAlpha * clamp(enterP, 0, 1);
+        gLines.strokeStyle = "#dff6ff";
+        gLines.lineWidth = 2.6;
+        // 切角半开放工程外框线（仅画左上与右下双L角，绝非闭合盒子）
+        const cornerA = [[cx + 26, cy], [cx + w * 0.72, cy]];
+        const cornerB = [[cx, cy + 26], [cx, cy + h * 0.78]];
+        const cornerC = [[cx + w, cy + h * 0.25], [cx + w, cy + h - 26], [cx + w - 26, cy + h], [cx + w * 0.24, cy + h]];
+        strokeProgressivePath(gLines, cornerA, clamp(enterP * 1.2, 0, 1));
+        strokeProgressivePath(gLines, cornerB, clamp(enterP * 1.2, 0, 1));
+        strokeProgressivePath(gLines, cornerC, clamp(accentP * 1.15, 0, 1));
+
+        // 顶部精密毫米刻度标尺
+        const rulerY = cy - 18;
+        const rulerLen = (w - 40) * clamp(accentP * 1.1, 0, 1);
+        gLines.lineWidth = 2;
+        gLines.beginPath();
+        gLines.moveTo(cx + 20, rulerY);
+        gLines.lineTo(cx + 20 + rulerLen, rulerY);
+        for (let rx = 0; rx <= rulerLen; rx += 18) {
+          const tickH = rx % 90 === 0 ? 14 : 7;
+          gLines.moveTo(cx + 20 + rx, rulerY);
+          gLines.lineTo(cx + 20 + rx, rulerY - tickH);
+        }
+        gLines.stroke();
+
+        // 底部引线靶点（严格位于安全区内 <= 1140）
+        const leadStartX = cx + 48;
+        const leadStartY = cy + h;
+        const leadEndY = Math.min(SUBTITLE_SAFE_Y_MAX - 10, cy + h + 38);
+        if (leadEndY - leadStartY >= 14) {
+          const leadPts = [
+            [leadStartX, leadStartY],
+            [leadStartX - 24, leadEndY],
+            [leadStartX - 24 - 18, leadEndY],
+          ];
+          gLines.lineWidth = 2.5;
+          strokeProgressivePath(gLines, leadPts, clamp(accentP, 0, 1));
+          if (accentP > 0.5) {
+            gLines.beginPath();
+            gLines.arc(leadStartX - 42, leadEndY, 6, 0, Math.PI * 2);
+            gLines.stroke();
+          }
+        }
+        gLines.restore();
+
+        return { cx, cy, padX: 44, padY: 36, inkPrimary: "#ecfbff", inkSecondary: "#a7dbf2", inkAccent: "#ffb84d", isDark: true };
+      }
+
+      if (material === "archive_lighttable") {
+        const gSlide = layers.ctx.slide;
+        const gAcc = layers.ctx.accent;
+        // 1) 35mm 胶片齿孔黑边条 + 磨砂档案白纸芯（画在 slide 层，自动获实体投射阴影）
+        gSlide.save();
+        gSlide.globalAlpha = exitAlpha * clamp(enterP * 1.12, 0, 1);
+        const filmStripH = 34;
+        // 顶部与底部 35mm 暗色胶片齿孔带
+        gSlide.fillStyle = "#202226";
+        gSlide.fillRect(cx, cy, w, filmStripH);
+        gSlide.fillRect(cx, cy + h - filmStripH, w, filmStripH);
+        // 挖空真实胶片齿孔（destination-out 实现真正透明镂空！）
+        gSlide.globalCompositeOperation = "destination-out";
+        for (let sx = cx + 22; sx < cx + w - 30; sx += 46) {
+          gSlide.fillRect(sx, cy + 8, 22, 16);
+          gSlide.fillRect(sx, cy + h - filmStripH + 10, 22, 16);
+        }
+        gSlide.globalCompositeOperation = "source-over";
+        // 中段磨砂档案纸片（与齿孔带无缝贴合）
+        gSlide.fillStyle = "rgba(244, 239, 230, 0.95)";
+        gSlide.fillRect(cx + 4, cy + filmStripH, w - 8, h - filmStripH * 2);
+        // 左侧档案折线索引细栏
+        gSlide.fillStyle = "rgba(32, 34, 38, 0.10)";
+        gSlide.fillRect(cx + 4, cy + filmStripH, 16, h - filmStripH * 2);
+        gSlide.restore();
+
+        // 2) 红笔手绘边线与高亮标记（画在 accent 层）
+        gAcc.save();
+        gAcc.globalAlpha = exitAlpha * clamp(accentP, 0, 1);
+        gAcc.strokeStyle = "#c84b31";
+        gAcc.lineWidth = 4.5;
+        gAcc.lineCap = "round";
+        const redLine = [[cx + 44, cy + filmStripH + 86], [cx + 44 + (w - 120) * clamp(accentP, 0, 1), cy + filmStripH + 84]];
+        Cadence.wobblePath(gAcc, redLine, boilIdx, 1.8, { seed: seed + 31, segLen: 20, stroke: true });
+        gAcc.restore();
+
+        return { cx, cy: cy + filmStripH, hInner: h - filmStripH * 2, padX: 46, padY: 22, inkPrimary: "#191b1e", inkSecondary: "#4b4e54", inkAccent: "#c84b31", isDark: false };
+      }
+
+      if (material === "watercolor_journal") {
+        const gWash = layers.ctx.wash;
+        const gInk = layers.ctx.ink;
+        // 1) 水彩湿画颜料晕染层（WebGL2 自动生成干涸积水暗圈 backrunRing + 冷压纸沉淀）
+        gWash.save();
+        gWash.globalAlpha = exitAlpha * clamp(enterP * 1.15, 0, 1);
+        const washPolys = [
+          { col: "rgba(50, 100, 150, 0.78)", pts: tornStripPoints(cx - 26, cy - 22, w * 0.66, 134, seed + 2, 12, 26) },
+          { col: "rgba(77, 124, 102, 0.72)", pts: tornStripPoints(cx + w * 0.30, cy + h - 114, w * 0.74, 132, seed + 5, 13, 26) },
+          { col: "rgba(201, 133, 59, 0.68)", pts: tornStripPoints(cx + w * 0.54, cy + 4, w * 0.50, 112, seed + 9, 11, 24) },
+        ];
+        for (const wp of washPolys) {
+          fillPoly(gWash, wp.pts, wp.col);
+        }
+        gWash.restore();
+
+        // 2) 手撕 300g 水彩暖白便签芯（画在 subsCanvas，外围露出真实水彩晕染水痕）
+        subsCtx.save();
+        subsCtx.globalAlpha = exitAlpha * clamp(enterP * 1.1, 0, 1);
+        const notePts = tornStripPoints(cx + 12, cy + 14, w - 24, h - 26, seed + 19, 6.2, 22);
+        fillPoly(subsCtx, notePts, "rgba(250, 246, 237, 0.95)");
+        // 便签内微妙水彩高光色条
+        subsCtx.fillStyle = "rgba(201, 133, 59, 0.22)";
+        subsCtx.fillRect(cx + 42, cy + 92, (w - 120) * clamp(accentP, 0, 1), 16);
+        subsCtx.restore();
+
+        // 3) 针管笔手绘轮廓与波浪下划线（画在 ink 层，12fps 微沸腾）
+        gInk.save();
+        gInk.globalAlpha = exitAlpha * clamp(enterP, 0, 1);
+        gInk.strokeStyle = "#2b2825";
+        gInk.lineWidth = 3.2;
+        gInk.lineCap = "round";
+        Cadence.wobblePath(gInk, tornStripPoints(cx + 12, cy + 14, w - 24, h - 26, seed + 19, 6.2, 22), boilIdx, 1.5, {
+          seed: seed + 29, segLen: 24, close: true, stroke: true,
+        });
+        gInk.strokeStyle = "#b8555e";
+        gInk.lineWidth = 4;
+        const wavePts = [];
+        const waveW = (w - 110) * clamp(accentP, 0, 1);
+        for (let wx = 0; wx <= waveW; wx += 18) {
+          wavePts.push([cx + 44 + wx, cy + 112 + Math.sin(wx * 0.14) * 4.5]);
+        }
+        if (wavePts.length >= 2) {
+          Cadence.wobblePath(gInk, wavePts, boilIdx, 1.1, { seed: seed + 37, segLen: 16, stroke: true });
+        }
+        gInk.restore();
+
+        return { cx, cy: cy + 12, padX: 48, padY: 30, inkPrimary: "#262320", inkSecondary: "#575049", inkAccent: "#326496", isDark: false };
+      }
+
+      // 6) crt_phosphor（显像管荧光数据条 + 扫描线高光）
+      const gScene = layers.ctx.scene;
+      const gGlow = layers.ctx.glow;
+      gScene.save();
+      gScene.globalAlpha = exitAlpha * clamp(enterP * 1.12, 0, 1);
+      const barPts = chamferPoints(cx, cy, w, h, 20, 20);
+      fillPoly(gScene, barPts, "rgba(10, 16, 24, 0.90)");
+      // 顶部暗青状态槽
+      gScene.fillStyle = "rgba(30, 62, 74, 0.55)";
+      gScene.fillRect(cx + 22, cy + 12, w - 44, 6);
+      // 底部数据刻度微柱（确定性信号波形）
+      const barCount = 24;
+      const barBaseY = cy + h - 18;
+      for (let b = 0; b < barCount; b++) {
+        const amp = 8 + Math.round(18 * (0.35 + 0.65 * Cadence.vnoise(b * 0.9 + tMotion * 2.2 + seed)));
+        gScene.fillStyle = b % 5 === 0 ? "rgba(255, 174, 66, 0.85)" : "rgba(94, 242, 168, 0.62)";
+        gScene.fillRect(cx + 40 + b * 24, barBaseY - amp, 12, amp);
+      }
+      gScene.restore();
+
+      gGlow.save();
+      gGlow.globalAlpha = exitAlpha * clamp(enterP, 0, 1);
+      gGlow.fillStyle = "#5ef2a8";
+      gGlow.fillRect(cx, cy + 20, 9, h - 40);
+      // 荧光发光顶条与扫光游标
+      gGlow.fillStyle = "#55d6ff";
+      gGlow.fillRect(cx + 24, cy + 12, (w - 48) * clamp(accentP, 0, 1), 5);
+      gGlow.strokeStyle = "#ffae42";
+      gGlow.lineWidth = 3;
+      gGlow.beginPath();
+      gGlow.moveTo(cx + w - 46, cy + 20);
+      gGlow.lineTo(cx + w - 18, cy + 20);
+      gGlow.lineTo(cx + w - 18, cy + 48);
+      gGlow.stroke();
+      gGlow.restore();
+
+      return { cx, cy, padX: 44, padY: 32, inkPrimary: "#e8fff3", inkSecondary: "#9fd6c2", inkAccent: "#5ef2a8", isDark: true };
+    }
+
+    function drawStampBadge(layers, t, boilIdx, stampP, exitAlpha, reg, theme) {
+      if (!stampText && cardType !== "quote_seal") return;
+      const label = (stampText || "定版").slice(0, 4);
+      if (stampP <= 0.01) return;
+      const sc = lerp(1.55, 1.0, clamp(stampP, 0, 1));
+      // 落印定位：金句落印在右下角经典落款位；对比/流程/数值/核心观点置于右上角标题同行空位，彻底杜绝压盖底部正文
+      const useTopRight = cardType === "process" || cardType === "compare" || cardType === "metric" || cardType === "core_point";
+      const bx = reg.cx + reg.w - (material === "ink_wash_paper" ? 96 : 108);
+      const by = useTopRight
+        ? Math.max(MIN_TOP_Y + 46, reg.cy + (material === "risograph_print" ? 86 : 54))
+        : Math.min(SUBTITLE_SAFE_Y_MAX - 62, reg.cy + reg.h - 68);
+
+      if (material === "ink_wash_paper") {
+        const gSeal = layers.ctx.seal;
+        gSeal.save();
+        gSeal.globalAlpha = exitAlpha * clamp(stampP * 1.25, 0, 1);
+        gSeal.translate(bx, by);
+        gSeal.rotate(-0.08);
+        gSeal.scale(sc, sc);
+        const sPts = tornStripPoints(-48, -48, 96, 96, seed + 77, 2.2, 24);
+        fillPoly(gSeal, sPts, "#b8332a");
+        gSeal.restore();
+
+        subsCtx.save();
+        subsCtx.globalAlpha = exitAlpha * clamp(stampP * 1.25, 0, 1);
+        subsCtx.translate(bx, by);
+        subsCtx.rotate(-0.08);
+        subsCtx.scale(sc, sc);
+        subsCtx.strokeStyle = "rgba(248, 240, 224, 0.85)";
+        subsCtx.lineWidth = 3;
+        subsCtx.strokeRect(-40, -40, 80, 80);
+        subsCtx.fillStyle = "#faf3e6";
+        subsCtx.textAlign = "center";
+        subsCtx.textBaseline = "middle";
+        if (label.length <= 2) {
+          subsCtx.font = buildFont("brush", 34);
+          subsCtx.fillText(label, 0, 2);
+        } else {
+          subsCtx.font = buildFont("brush", 28);
+          subsCtx.fillText(label.slice(0, 2), 0, -16);
+          subsCtx.fillText(label.slice(2, 4), 0, 18);
+        }
+        subsCtx.restore();
+        registerBox("card_stamp", label, bx - 48, by - 48, bx + 48, by + 48);
+        return;
+      }
+
+      // 其余材质采用各自原生徽章/圈注章
+      subsCtx.save();
+      subsCtx.globalAlpha = exitAlpha * clamp(stampP * 1.2, 0, 1);
+      subsCtx.translate(bx - 16, by);
+      subsCtx.rotate(material === "risograph_print" ? 0.05 : -0.04);
+      subsCtx.scale(sc, sc);
+      const bw = Math.max(108, label.length * 30 + 30);
+      const bh = 52;
+      const fillCol = material === "blueprint_draft"
+        ? "rgba(255, 184, 77, 0.94)"
+        : material === "crt_phosphor"
+          ? "rgba(94, 242, 168, 0.92)"
+          : material === "risograph_print"
+            ? "#ff48b0"
+            : "#c84b31";
+      const txtCol = (material === "blueprint_draft" || material === "crt_phosphor") ? "#0b141f" : "#fffaf2";
+      fillPoly(subsCtx, chamferPoints(-bw * 0.5, -bh * 0.5, bw, bh, 10, 10), fillCol);
+      subsCtx.font = buildFont(material === "risograph_print" ? "oblique" : "sans", 28, 700);
+      subsCtx.fillStyle = txtCol;
+      subsCtx.textAlign = "center";
+      subsCtx.textBaseline = "middle";
+      subsCtx.fillText(label, 0, 1);
+      subsCtx.restore();
+      registerBox("card_stamp", label, bx - bw * 0.5 - 16, by - bh * 0.5, bx + bw * 0.5 - 16, by + bh * 0.5);
+    }
+
+    function drawContent(layers, t, tMotion, boilIdx, enterP, exitAlpha, reg, theme) {
+      const x0 = theme.cx + theme.padX;
+      const y0 = theme.cy + theme.padY;
+      const innerW = reg.w - theme.padX * 2;
+      const headFontRole = (material === "ink_wash_paper" || material === "archive_lighttable" || material === "watercolor_journal")
+        ? "serif_heavy"
+        : (material === "risograph_print" ? "oblique" : "sans");
+      const bodyFontRole = (material === "ink_wash_paper" || material === "watercolor_journal") ? "serif" : "sans";
+
+      subsCtx.save();
+      subsCtx.globalAlpha = exitAlpha;
+      subsCtx.textBaseline = "top";
+      subsCtx.textAlign = "left";
+
+      // ── 1) 核心观点 core_point ──
+      if (cardType === "core_point") {
+        subsCtx.font = buildFont(headFontRole, 54, 900);
+        const titleLines = wrapTextByPx(subsCtx, title, innerW - 32, 2);
+        let curY = y0;
+        subsCtx.fillStyle = theme.inkPrimary;
+        titleLines.forEach((ln, idx) => {
+          const lp = Cadence.springSettle(t, 0.06 + idx * 0.12, 8.2, 0.45);
+          const dy = (1 - lp) * 18;
+          subsCtx.fillText(ln, x0, curY + dy);
+          registerBox(`title_${idx}`, ln, x0, curY, x0 + innerW, curY + 62);
+          curY += 66;
+        });
+
+        // 档案灯箱：红笔圈注核心标题尾段
+        if (material === "archive_lighttable") {
+          const circP = smoothstep(0.45, 0.92, t);
+          drawHandEllipse(layers.ctx.accent, x0 + Math.min(innerW * 0.42, 260), y0 + 30, 170, 38, circP, boilIdx, seed + 55, "#c84b31", 5);
+        }
+
+        curY += 18;
+        const bodySrc = items.length ? items.map((i) => i.label) : (subtitle ? [subtitle] : []);
+        subsCtx.font = buildFont(bodyFontRole, 36, 700);
+        subsCtx.fillStyle = theme.inkSecondary;
+        bodySrc.slice(0, 2).forEach((ln, idx) => {
+          const ip = Cadence.springSettle(t, 0.28 + idx * 0.22, 7.6, 0.42);
+          const dx = (1 - ip) * 28;
+          const wrapped = wrapTextByPx(subsCtx, ln, innerW - 44, 1)[0] || ln;
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * clamp(ip, 0, 1);
+          // 材质原生项目符号
+          subsCtx.fillStyle = theme.inkAccent;
+          subsCtx.fillRect(x0 + dx, curY + 14, 14, 14);
+          subsCtx.fillStyle = theme.inkSecondary;
+          subsCtx.fillText(wrapped, x0 + 28 + dx, curY);
+          subsCtx.restore();
+          registerBox(`body_${idx}`, wrapped, x0 + 28, curY, x0 + innerW, curY + 44);
+          curY += 54;
+        });
+      }
+
+      // ── 2) 对比数据 compare ──
+      else if (cardType === "compare") {
+        subsCtx.font = buildFont(headFontRole, 48, 900);
+        subsCtx.fillStyle = theme.inkPrimary;
+        const tLine = wrapTextByPx(subsCtx, title, innerW, 1)[0] || title;
+        subsCtx.fillText(tLine, x0, y0);
+        registerBox("cmp_title", tLine, x0, y0, x0 + innerW, y0 + 56);
+
+        const colGap = 28;
+        const colW = Math.floor((innerW - colGap) / 2);
+        const colY = y0 + 84;
+        const colH = Math.max(170, reg.h - 165);
+        const pair = items.slice(0, 2);
+
+        pair.forEach((it, idx) => {
+          const px = x0 + idx * (colW + colGap);
+          const ip = Cadence.springSettle(t, 0.24 + idx * 0.24, 7.8, 0.42);
+          const dy = (1 - ip) * 26;
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * clamp(ip, 0, 1);
+          const isPos = idx === 1 || it.positive;
+          const barCol = isPos ? theme.inkAccent : (theme.isDark ? "rgba(180,200,220,0.45)" : "rgba(70,74,80,0.38)");
+          // 仅用左侧粗竖色条与轻微底雾，不做圆角盒子
+          subsCtx.fillStyle = theme.isDark
+            ? (isPos ? "rgba(255,255,255,0.09)" : "rgba(255,255,255,0.04)")
+            : (isPos ? "rgba(20,18,16,0.07)" : "rgba(20,18,16,0.035)");
+          subsCtx.fillRect(px, colY + dy, colW, colH);
+          subsCtx.fillStyle = barCol;
+          subsCtx.fillRect(px, colY + dy, 8, colH);
+
+          subsCtx.font = buildFont("sans", 28, 700);
+          subsCtx.fillStyle = isPos ? theme.inkAccent : theme.inkSecondary;
+          subsCtx.fillText(isPos ? "✓ 推荐做法" : "✕ 常见误区", px + 24, colY + 18 + dy);
+
+          subsCtx.font = buildFont(headFontRole, 38, 900);
+          subsCtx.fillStyle = theme.inkPrimary;
+          const lblLines = wrapTextByPx(subsCtx, it.label, colW - 36, 2);
+          lblLines.forEach((ll, li) => {
+            subsCtx.fillText(ll, px + 24, colY + 62 + li * 44 + dy);
+          });
+          registerBox(`cmp_${idx}_lbl`, it.label, px + 24, colY + 62, px + colW - 12, colY + 150);
+
+          if (it.desc) {
+            subsCtx.font = buildFont(bodyFontRole, 27, 700);
+            subsCtx.fillStyle = theme.inkSecondary;
+            const dLines = wrapTextByPx(subsCtx, it.desc, colW - 36, 2);
+            dLines.forEach((dl, di) => {
+              subsCtx.fillText(dl, px + 24, colY + 152 + di * 34 + dy);
+            });
+            registerBox(`cmp_${idx}_desc`, it.desc, px + 24, colY + 152, px + colW - 12, colY + 216);
+          }
+          subsCtx.restore();
+        });
+      }
+
+      // ── 3) 要点清单 checklist ──
+      else if (cardType === "checklist") {
+        subsCtx.font = buildFont(headFontRole, 48, 900);
+        subsCtx.fillStyle = theme.inkPrimary;
+        const tLine = wrapTextByPx(subsCtx, title, innerW, 1)[0] || title;
+        subsCtx.fillText(tLine, x0, y0);
+        registerBox("chk_title", tLine, x0, y0, x0 + innerW, y0 + 56);
+
+        let curY = y0 + 82;
+        items.slice(0, 4).forEach((it, idx) => {
+          const ip = Cadence.springSettle(t, 0.24 + idx * 0.22, 8.0, 0.42);
+          const dx = (1 - ip) * 38;
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * clamp(ip, 0, 1);
+          // 序号徽标（切角无圆角）
+          fillPoly(subsCtx, chamferPoints(x0 + dx, curY + 4, 56, 46, 8, 8), theme.inkAccent);
+          subsCtx.font = buildFont("oblique", 30, 700);
+          subsCtx.fillStyle = theme.isDark ? "#0a1520" : "#fffbf2";
+          subsCtx.textAlign = "center";
+          subsCtx.fillText(it.ord.slice(0, 3), x0 + dx + 28, curY + 10);
+
+          subsCtx.textAlign = "left";
+          subsCtx.font = buildFont(bodyFontRole, 36, 700);
+          subsCtx.fillStyle = theme.inkPrimary;
+          const mainTxt = wrapTextByPx(subsCtx, it.label, innerW - 84, 1)[0] || it.label;
+          subsCtx.fillText(mainTxt, x0 + 74 + dx, curY + 6);
+          if (it.desc) {
+            subsCtx.font = buildFont(bodyFontRole, 25, 700);
+            subsCtx.fillStyle = theme.inkSecondary;
+            subsCtx.fillText(wrapTextByPx(subsCtx, it.desc, innerW - 84, 1)[0] || it.desc, x0 + 74 + dx, curY + 48);
+          }
+          subsCtx.restore();
+          registerBox(`chk_${idx}`, it.label, x0 + 74, curY, x0 + innerW, curY + 56);
+          curY += it.desc ? 88 : 74;
+        });
+      }
+
+      // ── 4) 数值强调 metric ──
+      else if (cardType === "metric") {
+        const countP = smoothstep(0.12, 0.95, t);
+        let dispVal = metric.raw;
+        if (metric.num !== null && Number.isFinite(metric.num)) {
+          const curNum = metric.num * countP;
+          const isInt = Math.abs(metric.num - Math.round(metric.num)) < 1e-4;
+          dispVal = metric.prefix + (isInt ? String(Math.round(curNum)) : curNum.toFixed(1)) + metric.suffix + (metric.unit && !metric.raw.endsWith(metric.unit) ? metric.unit : "");
+        }
+        const numSpring = Cadence.springSettle(t, 0.08, 7.2, 0.36);
+
+        // 孔版材质：在 plates 层叠画三色错印超大数字
+        if (material === "risograph_print") {
+          const gp = layers.ctx.plates;
+          gp.save();
+          gp.globalAlpha = exitAlpha * clamp(numSpring, 0, 1);
+          gp.font = buildFont("oblique", 122, 700);
+          gp.textBaseline = "top";
+          gp.fillStyle = "rgba(255, 0, 0, 0.9)";
+          gp.fillText(dispVal, x0 + 8, y0 + 4);
+          gp.fillStyle = "rgba(0, 0, 255, 0.85)";
+          gp.fillText(dispVal, x0 - 6, y0 - 4);
+          gp.restore();
+        } else if (material === "crt_phosphor") {
+          const gg = layers.ctx.glow;
+          gg.save();
+          gg.globalAlpha = exitAlpha * clamp(numSpring, 0, 1);
+          gg.font = buildFont("sans", 118, 700);
+          gg.textBaseline = "top";
+          gg.fillStyle = "#5ef2a8";
+          gg.fillText(dispVal, x0, y0);
+          gg.restore();
+        } else if (material === "archive_lighttable") {
+          drawHandEllipse(layers.ctx.accent, x0 + 148, y0 + 62, 146, 62, smoothstep(0.45, 0.98, t), boilIdx, seed + 61, "#c84b31", 6);
+        }
+
+        subsCtx.save();
+        subsCtx.font = buildFont(material === "risograph_print" ? "oblique" : "sans", 116, 900);
+        subsCtx.fillStyle = theme.inkAccent;
+        subsCtx.fillText(dispVal, x0, y0 + (1 - numSpring) * 20);
+        registerBox("metric_val", metric.raw + (metric.unit && !metric.raw.endsWith(metric.unit) ? metric.unit : ""), x0, y0, x0 + innerW * 0.65, y0 + 124);
+
+        subsCtx.font = buildFont(headFontRole, 46, 900);
+        subsCtx.fillStyle = theme.inkPrimary;
+        const mTitle = wrapTextByPx(subsCtx, title, innerW, 1)[0] || title;
+        subsCtx.fillText(mTitle, x0, y0 + 136);
+        registerBox("metric_title", mTitle, x0, y0 + 136, x0 + innerW, y0 + 190);
+
+        const noteTxt = subtitle || (items[0] ? items[0].label : "");
+        if (noteTxt) {
+          subsCtx.font = buildFont(bodyFontRole, 32, 700);
+          subsCtx.fillStyle = theme.inkSecondary;
+          const nLine = wrapTextByPx(subsCtx, noteTxt, innerW - 96, 2);
+          nLine.forEach((nl, ni) => subsCtx.fillText(nl, x0, y0 + 198 + ni * 40));
+          registerBox("metric_note", noteTxt, x0, y0 + 198, x0 + innerW, y0 + 276);
+        }
+        subsCtx.restore();
+      }
+
+      // ── 5) 流程步骤 process ──
+      else if (cardType === "process") {
+        subsCtx.font = buildFont(headFontRole, 46, 900);
+        subsCtx.fillStyle = theme.inkPrimary;
+        const pTitle = wrapTextByPx(subsCtx, title, innerW, 1)[0] || title;
+        subsCtx.fillText(pTitle, x0, y0);
+        registerBox("proc_title", pTitle, x0, y0, x0 + innerW, y0 + 54);
+
+        const steps = items.slice(0, 3);
+        const count = Math.max(2, steps.length);
+        const stepGap = 36;
+        const stepW = Math.floor((innerW - stepGap * (count - 1)) / count);
+        const stepY = y0 + 96;
+
+        // 引线串联箭轨
+        const connP = smoothstep(0.28, 1.05, t);
+        subsCtx.strokeStyle = theme.inkAccent;
+        subsCtx.lineWidth = 4;
+        strokeProgressivePath(subsCtx, [[x0 + 24, stepY + 26], [x0 + innerW - 24, stepY + 26]], connP);
+
+        steps.forEach((st, idx) => {
+          const sx = x0 + idx * (stepW + stepGap);
+          const ip = Cadence.springSettle(t, 0.22 + idx * 0.24, 7.8, 0.40);
+          const dy = (1 - ip) * 22;
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * clamp(ip, 0, 1);
+          // 节点菱形/切角标
+          fillPoly(subsCtx, chamferPoints(sx, stepY + dy, 66, 52, 10, 10), theme.inkAccent);
+          subsCtx.font = buildFont("oblique", 30, 700);
+          subsCtx.fillStyle = theme.isDark ? "#081422" : "#fffcf5";
+          subsCtx.textAlign = "center";
+          subsCtx.fillText(st.ord.slice(0, 3), sx + 33, stepY + 10 + dy);
+
+          subsCtx.textAlign = "left";
+          subsCtx.font = buildFont(headFontRole, 34, 900);
+          subsCtx.fillStyle = theme.inkPrimary;
+          const lblLs = wrapTextByPx(subsCtx, st.label, stepW - 4, 2);
+          lblLs.forEach((ll, li) => subsCtx.fillText(ll, sx, stepY + 68 + li * 40 + dy));
+          if (st.desc) {
+            subsCtx.font = buildFont(bodyFontRole, 24, 700);
+            subsCtx.fillStyle = theme.inkSecondary;
+            subsCtx.fillText(wrapTextByPx(subsCtx, st.desc, stepW - 4, 1)[0] || st.desc, sx, stepY + 152 + dy);
+          }
+          subsCtx.restore();
+          registerBox(`proc_${idx}`, st.label, sx, stepY + 68, sx + stepW, stepY + 152);
+        });
+      }
+
+      // ── 6) 金句落印 quote_seal ──
+      else {
+        const quoteLines = items.length ? items.map((i) => i.label).slice(0, 3) : wrapTextByPx(subsCtx, title, innerW - 96, 2);
+        subsCtx.font = buildFont("serif_heavy", 62, 900);
+        subsCtx.fillStyle = theme.inkAccent;
+        subsCtx.fillText("“", x0 - 12, y0 - 8);
+
+        subsCtx.font = buildFont(headFontRole, 50, 900);
+        subsCtx.fillStyle = theme.inkPrimary;
+        let qy = y0 + 24;
+        quoteLines.forEach((ql, idx) => {
+          const qp = Cadence.springSettle(t, 0.14 + idx * 0.22, 7.6, 0.42);
+          const dx = (1 - qp) * 24;
+          const lineFit = wrapTextByPx(subsCtx, ql, innerW - 110, 1)[0] || ql;
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * clamp(qp, 0, 1);
+          subsCtx.fillText(lineFit, x0 + 28 + dx, qy);
+          subsCtx.restore();
+          registerBox(`quote_${idx}`, lineFit, x0 + 28, qy, x0 + innerW - 82, qy + 58);
+          qy += 68;
+        });
+
+        const foot = citation || subtitle;
+        if (foot) {
+          const fp = smoothstep(0.55, 0.95, t);
+          subsCtx.save();
+          subsCtx.globalAlpha = exitAlpha * fp;
+          subsCtx.font = buildFont(bodyFontRole, 28, 700);
+          subsCtx.fillStyle = theme.inkSecondary;
+          subsCtx.fillText("—— " + foot, x0 + 32, qy + 12);
+          subsCtx.restore();
+          registerBox("quote_cite", foot, x0 + 32, qy + 12, x0 + innerW - 110, qy + 46);
+        }
+      }
+
+      subsCtx.restore();
+    }
+
+    function renderFrame(tSec) {
+      const t = clamp(Number(tSec) || 0, 0, dur);
+      const lt = Cadence.layeredTime(t, { motionFps: cadenceFps, camFps: fps });
+      const enterP = Cadence.springSettle(t, 0.02, 7.8, 0.40);
+      const exitFade = t > dur - 0.28 ? 1 - smoothstep(dur - 0.28, dur, t) : 1.0;
+      const accentP = smoothstep(0.18, 0.86, t);
+      const stampP = Cadence.springSettle(t, stampT, 9.2, 0.34);
+
+      const layers = compositor.getLayers();
+      layers.clear();
+      subsCtx.setTransform(1, 0, 0, 1, 0, 0);
+      subsCtx.clearRect(0, 0, W, H);
+
+      if (exitFade > 0.004) {
+        const theme = drawMaterialBackdrop(layers, lt.tMotion, lt.boilIdx, enterP, exitFade, region, accentP);
+        const regMoved = { cx: theme.cx, cy: theme.cy, w: region.w, h: theme.hInner || region.h };
+        drawContent(layers, t, lt.tMotion, lt.boilIdx, enterP, exitFade, regMoved, theme);
+        drawStampBadge(layers, t, lt.boilIdx, stampP, exitFade, regMoved, theme);
+      }
+
+      // 硬裁剪保护底部字幕安全带 y: 1160..1920 绝对透明（Alpha === 0）
+      const clipBottom = (c) => {
+        if (!c) return;
+        c.clearRect(0, SUBTITLE_SAFE_Y_MAX + 4, W, H - (SUBTITLE_SAFE_Y_MAX + 4));
+      };
+      clipBottom(subsCtx);
+      if (layers && layers.ctx) {
+        Object.values(layers.ctx).forEach(clipBottom);
+      }
+
+      // 物理材质合成器透明叠层输出（overlayAlpha: true，背景严守 Alpha === 0）
+      compositor.render(t, {
+        overlayAlpha: true,
+        camera: [0, 0, 1],
+        beatKick: computeBeatKick(t),
+        subsCanvas: subsCv,
+      });
+    }
+
+    contract.setRenderer(renderFrame);
+    return { contract, renderFrame };
+  }
+
+  async function boot() {
+    const params = new URLSearchParams(window.location.search || "");
+    let spec = null;
+    const jobFile = params.get("job");
+    if (jobFile) {
+      const resp = await fetch(jobFile, { cache: "no-store" });
+      if (!resp.ok) throw new Error("Failed to load job spec: " + jobFile);
+      spec = await resp.json();
+    } else {
+      spec = {
+        material: params.get("material") || "ink_wash_paper",
+        card_type: params.get("card_type") || "core_point",
+        title: params.get("title") || "留白构图法则",
+        subtitle: params.get("subtitle") || "无框物理媒介透明叠层",
+        lines: (params.get("lines") || "核心信息直达|底部字幕零侵扰").split("|").filter(Boolean),
+        stamp_text: params.get("stamp") || "",
+        dur: Number(params.get("dur") || 3.2),
+        fps: Number(params.get("fps") || 30),
+        top_safe_y: Number(params.get("top_safe_y") || 180),
+      };
+    }
+
+    if (document.fonts && document.fonts.ready) {
+      await document.fonts.ready.catch(() => {});
+    }
+    const { contract } = createCardRenderer(spec);
+    contract.seek(0, 0);
+    contract.markReady(true);
+  }
+
+  boot().catch((err) => {
+    console.error("[opuscar_cards] boot error:", err);
+  });
+})();
+</script>
+</body>
+</html>

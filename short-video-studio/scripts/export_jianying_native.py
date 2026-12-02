@@ -303,9 +303,17 @@ def build_text_material(
 # ---------------------------------------------------------------- 素材：视频
 
 
-def build_video_material(path: Path, dur_sec: float, root_uuid: str, draft_name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def build_video_material(
+    path: Path,
+    dur_sec: float,
+    root_uuid: str,
+    draft_name: str,
+    *,
+    rel_dir: str = "materials/video",
+    has_audio: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     mat_id, speed_id = _uid(), _uid()
-    rel = f"materials/video/{path.name}"
+    rel = f"{rel_dir.strip('/')}/{path.name}"
     mat: Dict[str, Any] = {
         "aigc_type": "none",
         "audio_fade": None,
@@ -337,7 +345,7 @@ def build_video_material(path: Path, dur_sec: float, root_uuid: str, draft_name:
         "type": "video",
         "video_algorithm": {"path": "", "story_video_modify_video_config": {}},
         "width": CANVAS_WIDTH,
-        "has_audio": True,
+        "has_audio": bool(has_audio),
     }
     speed = {"curve_speed": None, "id": speed_id, "mode": 0, "speed": 1.0, "type": "speed"}
     return mat, speed
@@ -501,6 +509,117 @@ def build_audio_segment(mat_id: str, dur: float, tl_start: float, volume: float 
     }
 
 
+def _resolve_motion_overlay_file(pipeline_dir: Path, raw_path: Any, abs_fallback: Any = None) -> Optional[Path]:
+    for cand in (raw_path, abs_fallback):
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+        rel = Path(pipeline_dir) / s
+        if rel.is_file() and rel.stat().st_size > 0:
+            return rel
+    return None
+
+
+def _collect_jianying_motion_overlays(
+    pipeline_dir: Path,
+    edl: Dict[str, Any],
+    pkg: Dict[str, Any],
+    fps: int,
+    max_dur_sec: float,
+) -> List[Dict[str, Any]]:
+    """收集 6 类 V11 动效面板与新一代无框物理材质透明 `.mov` 卡片资产。"""
+    raw_items: List[Dict[str, Any]] = []
+    for item in (pkg.get("rendered_motion_assets") or []):
+        if isinstance(item, dict):
+            raw_items.append(dict(item))
+    manifest_p = Path(pipeline_dir) / "motion_assets" / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            m_doc = read_json(manifest_p)
+            for item in (m_doc.get("assets") or []) if isinstance(m_doc, dict) else []:
+                if isinstance(item, dict):
+                    raw_items.append(dict(item))
+        except Exception:
+            pass
+    for idx_c, clip in enumerate(edl.get("clips") or [], start=1):
+        if not isinstance(clip, dict):
+            continue
+        ov = clip.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("clip_id", str(clip.get("clip_id") or f"clip_{idx_c:03d}"))
+            st_c = float(clip.get("timeline_in_sec") or 0.0)
+            en_c = float(clip.get("timeline_out_sec") if clip.get("timeline_out_sec") is not None else (st_c + float(clip.get("duration_sec") or 0.0)))
+            item.setdefault("start_sec", st_c)
+            item.setdefault("end_sec", en_c)
+            raw_items.append(item)
+    for idx_e, el in enumerate(pkg.get("visual_elements") or [], start=1):
+        if not isinstance(el, dict):
+            continue
+        ov = el.get("motion_overlay_asset")
+        if isinstance(ov, dict):
+            item = dict(ov)
+            item.setdefault("element_id", str(el.get("id") or f"pkg_{idx_e:03d}"))
+            item.setdefault("start_sec", float(el.get("start_frame") or 0) / float(max(1, fps)))
+            item.setdefault("end_sec", float(el.get("end_frame") or 0) / float(max(1, fps)))
+            raw_items.append(item)
+        elif el.get("rendered_mov"):
+            raw_items.append({
+                "id": f"overlay_{el.get('id') or f'pkg_{idx_e:03d}'}",
+                "element_id": str(el.get("id") or f"pkg_{idx_e:03d}"),
+                "path": str(el["rendered_mov"]),
+                "asset_kind": "opuscar_card" if el.get("opuscar_material") else "kinetic_callout",
+                "material": el.get("opuscar_material"),
+                "start_sec": float(el.get("start_frame") or 0) / float(max(1, fps)),
+                "end_sec": float(el.get("end_frame") or 0) / float(max(1, fps)),
+                "alpha": True,
+                "z_layer": str(el.get("z_layer") or "foreground"),
+            })
+
+    collected: List[Dict[str, Any]] = []
+    seen: set = set()
+    cap_sec = max(0.05, float(max_dur_sec))
+    for idx, item in enumerate(raw_items, start=1):
+        src = _resolve_motion_overlay_file(pipeline_dir, item.get("path"), item.get("abs_path"))
+        if src is None or src.suffix.lower() not in {".mov", ".mp4", ".webm"}:
+            continue
+        st = max(0.0, float(item.get("start_sec") or 0.0))
+        en = float(item.get("end_sec") if item.get("end_sec") is not None else (st + float(item.get("duration_sec") or 0.0)))
+        en = min(cap_sec, en)
+        if en <= st + 0.02:
+            continue
+        dedup_k = (
+            str(item.get("element_id") or ""),
+            str(item.get("clip_id") or ""),
+            str(src.resolve()),
+            round(st, 2),
+        )
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        collected.append({
+            **item,
+            "id": str(item.get("id") or f"motion_{idx:03d}"),
+            "src_path": src,
+            "start_sec": st,
+            "end_sec": en,
+            "duration_sec": round(en - st, 4),
+        })
+    collected.sort(key=lambda x: (x["start_sec"], x["id"]))
+    return collected
+
+
+def _draft_rel_path_from_placeholder(placeholder_path: str, fallback_name: str) -> str:
+    s = str(placeholder_path or "")
+    marker = "_##/"
+    if marker in s:
+        return "./" + s.split(marker, 1)[1].lstrip("/")
+    return "./materials/video/" + fallback_name
+
+
 # ---------------------------------------------------------------- 主流程
 
 
@@ -644,8 +763,98 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
             video_segs.append(vseg)
         prev_end_us = tl_out_us
 
+    # 独立材质动效叠加视频轨（读取 rendered_motion_assets / shot.motion_overlay_asset，含 V11 面板与无框物理材质透明 .mov）
+    fps = int(edl.get("fps") or DEFAULT_FPS)
+    max_main_end_sec = max(total_sec, prev_end_us / US) if prev_end_us > 0 else total_sec
+    motion_overlay_items = _collect_jianying_motion_overlays(pipeline_dir, edl, pkg, fps, max_main_end_sec)
+    motion_overlay_lanes: List[List[Dict[str, Any]]] = []
+    lane_end_us: List[int] = []
+    ov_seen: Dict[str, str] = {}
+    ov_used_names: set = set()
+    ov_phys_dur_us: Dict[str, int] = {}
+
+    if motion_overlay_items:
+        res_motion_dir = draft_dir / "Resources" / "motion_overlays"
+        res_overlays_dir = draft_dir / "Resources" / "overlays"
+        res_motion_dir.mkdir(parents=True, exist_ok=True)
+        res_overlays_dir.mkdir(parents=True, exist_ok=True)
+        for ov_item in motion_overlay_items:
+            ov_src = Path(ov_item["src_path"])
+            ov_key = str(ov_src.resolve())
+            if ov_key not in ov_seen:
+                cand_name = ov_src.name
+                if cand_name in ov_used_names:
+                    cand_name = f"{ov_src.stem}_{len(ov_seen) + 1}{ov_src.suffix}"
+                ov_used_names.add(cand_name)
+                dst_m = res_motion_dir / cand_name
+                dst_o = res_overlays_dir / cand_name
+                if not dst_m.exists():
+                    shutil.copy2(ov_src, dst_m)
+                if not dst_o.exists():
+                    try:
+                        dst_o.hardlink_to(dst_m)
+                    except OSError:
+                        shutil.copy2(dst_m, dst_o)
+                ov_seen[ov_key] = cand_name
+            if ov_key not in ov_phys_dur_us:
+                phys_s = 0.0
+                try:
+                    phys_s = float(media_duration_sec(ffprobe_media(ov_src)) or 0.0)
+                except Exception:
+                    phys_s = 0.0
+                ov_phys_dur_us[ov_key] = _us(phys_s) if phys_s > 0.0 else 0
+
+            ov_name = ov_seen[ov_key]
+            tl_st_us = max(0, _us(float(ov_item["start_sec"])))
+            tl_en_us = min(_us(max_main_end_sec), _us(float(ov_item["end_sec"])))
+            ov_dur_us = tl_en_us - tl_st_us
+            if ov_dur_us <= 0:
+                continue
+            phys_us = ov_phys_dur_us[ov_key] or ov_dur_us
+            mat_dur_us = max(phys_us, ov_dur_us)
+            ov_mat, ov_spd = build_video_material(
+                res_motion_dir / ov_name,
+                mat_dur_us / US,
+                root_uuid,
+                proj_name,
+                rel_dir="Resources/motion_overlays",
+                has_audio=False,
+            )
+            ov_mat["duration"] = mat_dur_us
+            video_mats.append(ov_mat)
+            speeds.append(ov_spd)
+
+            lane_idx = -1
+            for li, cur_end in enumerate(lane_end_us):
+                if tl_st_us >= cur_end:
+                    lane_idx = li
+                    break
+            if lane_idx < 0:
+                lane_idx = len(motion_overlay_lanes)
+                motion_overlay_lanes.append([])
+                lane_end_us.append(0)
+            lane_end_us[lane_idx] = tl_en_us
+
+            ov_render_idx = 12 if str(ov_item.get("z_layer") or "").strip().lower() == "behind_person" else 25
+            base_trk_idx = 2 if fg_cutout_segs else 1
+            ov_seg = build_video_segment(
+                ov_mat["id"],
+                ov_spd["id"],
+                0.0,
+                ov_dur_us / US,
+                tl_st_us / US,
+                render_index=ov_render_idx,
+                track_render_index=base_trk_idx + lane_idx,
+                volume=0.0,
+            )
+            ov_seg["source_timerange"]["duration"] = min(ov_dur_us, mat_dur_us)
+            ov_seg["target_timerange"]["start"] = tl_st_us
+            ov_seg["target_timerange"]["duration"] = ov_dur_us
+            motion_overlay_lanes[lane_idx].append(ov_seg)
+
     has_layered_cutout = bool(fg_cutout_segs)
-    fg_text_render_idx = 30 if has_layered_cutout else 0
+    has_motion_overlays = any(motion_overlay_lanes)
+    fg_text_render_idx = 30 if (has_layered_cutout or has_motion_overlays) else 0
     behind_text_render_idx = 10
 
     # 字幕轨 / 动态花字舞台多轨（真文字，可编辑；支持 behind_person / z_order 夹在背景与前景人像之间）
@@ -733,7 +942,6 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     flower_texts: List[Dict[str, Any]] = []
     flower_segs: List[Dict[str, Any]] = []
     behind_flower_segs: List[Dict[str, Any]] = []
-    fps = int(edl.get("fps") or DEFAULT_FPS)
     for el in pkg.get("visual_elements") or []:
         label = str(el.get("text_or_asset") or "").strip()
         if not label or not any("\u4e00" <= ch <= "\u9fff" for ch in label):
@@ -799,6 +1007,10 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
             tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": f"kinetic_behind_T{lane}", "segments": segs_bl, "type": "text"})
     if fg_cutout_segs:
         tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": "layered_cutout_fg", "segments": fg_cutout_segs, "type": "video"})
+    for ov_lane_i, ov_lane_segs in enumerate(motion_overlay_lanes, start=1):
+        if ov_lane_segs:
+            ov_trk_name = "motion_overlays" if ov_lane_i == 1 else f"motion_overlays_{ov_lane_i}"
+            tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": ov_trk_name, "segments": ov_lane_segs, "type": "video"})
     for segs in (sub_segs, flower_segs):
         if segs:
             tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": True, "name": "", "segments": segs, "type": "text"})
@@ -909,7 +1121,7 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
                     {
                         "duration": m["duration"],
                         "extra_info": m["material_name"],
-                        "file_Path": "./materials/video/" + m["material_name"],
+                        "file_Path": _draft_rel_path_from_placeholder(m.get("path", ""), m["material_name"]),
                         "height": m["height"],
                         "id": m["local_material_id"],
                         "metetype": "video",
@@ -964,6 +1176,7 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     else:
         export_msg = f"原生剪映草稿导出成功：{len(video_segs)} 段画面 / {len(sub_segs)} 条字幕 / {total_flower_count} 条花字，文字可编辑。"
 
+    motion_ov_seg_count = sum(len(lane) for lane in motion_overlay_lanes)
     status = {
         "status": "success",
         "export_kind": "jianying_native_draft",
@@ -975,6 +1188,8 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         "counts": {
             "video_segments": len(video_segs),
             "layered_cutout_segments": len(fg_cutout_segs),
+            "motion_overlay_segments": motion_ov_seg_count,
+            "motion_overlay_tracks": len(motion_overlay_lanes),
             "subtitle_segments": len(sub_segs),
             "flower_segments": total_flower_count,
             "behind_person_text_segments": behind_text_count,

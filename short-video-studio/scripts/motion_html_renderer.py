@@ -42,8 +42,63 @@ from common import (
 
 STAGE_HTML_SRC = ASSETS_DIR / "motion_templates" / "stage.html"
 OPUS_STYLES_SRC = ASSETS_DIR / "motion_templates" / "opus_styles.js"
+OPUSCAR_CARDS_HTML_SRC = ASSETS_DIR / "motion_templates" / "opuscar_cards.html"
+OPUSCAR_RUNTIME_SRC_DIR = ASSETS_DIR / "opuscar_runtime"
 FONTS_SRC_DIR = ASSETS_DIR / "fonts"
 CAPTURE_SCRIPT = SCRIPTS_DIR / "capture_html_video.mjs"
+
+OPUSCAR_MATERIAL_IDS: Tuple[str, ...] = (
+    "ink_wash_paper",
+    "risograph_print",
+    "blueprint_draft",
+    "archive_lighttable",
+    "watercolor_journal",
+    "crt_phosphor",
+)
+OPUSCAR_CARD_TYPES: Tuple[str, ...] = (
+    "core_point",
+    "compare",
+    "checklist",
+    "metric",
+    "process",
+    "quote_seal",
+)
+_OPUSCAR_MATERIAL_ALIASES: Dict[str, str] = {
+    "ink_wash_paper": "ink_wash_paper",
+    "ink-wash-paper": "ink_wash_paper",
+    "ink_wash": "ink_wash_paper",
+    "ink-wash": "ink_wash_paper",
+    "xuan_paper": "ink_wash_paper",
+    "risograph_print": "risograph_print",
+    "risograph-print": "risograph_print",
+    "risograph": "risograph_print",
+    "riso": "risograph_print",
+    "swiss_motion": "risograph_print",
+    "swiss-motion": "risograph_print",
+    "blueprint_draft": "blueprint_draft",
+    "blueprint-draft": "blueprint_draft",
+    "blueprint": "blueprint_draft",
+    "blue-print": "blueprint_draft",
+    "cyanotype": "blueprint_draft",
+    "archive_lighttable": "archive_lighttable",
+    "archive-lighttable": "archive_lighttable",
+    "lighttable": "archive_lighttable",
+    "briefing_board": "archive_lighttable",
+    "briefing-board": "archive_lighttable",
+    "watercolor_journal": "watercolor_journal",
+    "watercolor-journal": "watercolor_journal",
+    "watercolor": "watercolor_journal",
+    "sketchnote": "watercolor_journal",
+    "sketch-note": "watercolor_journal",
+    "crt_phosphor": "crt_phosphor",
+    "crt-phosphor": "crt_phosphor",
+    "crt": "crt_phosphor",
+    "phosphor": "crt_phosphor",
+    "dataviz_card": "crt_phosphor",
+    "dataviz-card": "crt_phosphor",
+    "dataviz": "crt_phosphor",
+}
+_OPUSCAR_OVERLAY_MODES = frozenset({"opuscar_overlay_card", "frameless_material_card"})
 
 OPUS_PRESET_IDS: Tuple[str, ...] = (
     "ink_wash",
@@ -177,12 +232,208 @@ def _sync_stage_file(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def normalize_opuscar_material(name: Optional[str]) -> Optional[str]:
+    """将材质名称或别名规范化为 6 套物理材质合成器 ID 之一；未命中返回 None。"""
+    if not name:
+        return None
+    raw = str(name).strip().lower()
+    if raw in OPUSCAR_MATERIAL_IDS:
+        return raw
+    if raw in _OPUSCAR_MATERIAL_ALIASES:
+        return _OPUSCAR_MATERIAL_ALIASES[raw]
+    under = raw.replace("-", "_").replace(" ", "_")
+    if under in OPUSCAR_MATERIAL_IDS:
+        return under
+    if under in _OPUSCAR_MATERIAL_ALIASES:
+        return _OPUSCAR_MATERIAL_ALIASES[under]
+    return None
+
+
+def resolve_opuscar_card_material(
+    cfg: Dict[str, Any],
+    style_id: str = "",
+    creative_mode: str = "replica",
+) -> Optional[str]:
+    """解析无框物理材质卡片材质 ID。
+
+    隔离红线：
+    - `replica` 模式下未显式指定 `opuscar_material` / `card_renderer == "opuscar"` / `mode == "opuscar_overlay_card"` 时严禁激活；
+    - `style_01/02/03/17` 未显式指定上述字段时一律返回 None，保护黄金门店/口播风格零侵扰。
+    """
+    if not isinstance(cfg, dict):
+        return None
+    mode = str(cfg.get("mode") or cfg.get("kind") or "").strip().lower()
+    renderer = str(cfg.get("card_renderer") or cfg.get("renderer") or "").strip().lower()
+    explicit_mat = normalize_opuscar_material(
+        cfg.get("opuscar_material") or (cfg.get("material") if (renderer == "opuscar" or mode in _OPUSCAR_OVERLAY_MODES) else None)
+    )
+    if explicit_mat:
+        return explicit_mat
+
+    explicit_enable = (mode in _OPUSCAR_OVERLAY_MODES) or (renderer == "opuscar")
+    sid = str(style_id or cfg.get("_style_id") or "").strip()
+    cmode = str(creative_mode or cfg.get("creative_mode") or "replica").strip().lower()
+
+    if not explicit_enable:
+        if cmode != "editorial":
+            return None
+        if sid in PRESERVED_LEGACY_STYLES:
+            return None
+        if not bool(cfg.get("frameless_card") or cfg.get("use_opuscar_cards")):
+            return None
+
+    from_opus = normalize_opuscar_material(cfg.get("opus_style") or cfg.get("visual_preset"))
+    if from_opus:
+        return from_opus
+    if sid and sid not in PRESERVED_LEGACY_STYLES and sid in DEFAULT_STYLE_OPUS_MAP:
+        mapped = normalize_opuscar_material(DEFAULT_STYLE_OPUS_MAP[sid])
+        if mapped:
+            return mapped
+    return "ink_wash_paper" if explicit_enable else None
+
+
+def _infer_opuscar_card_type(cfg: Dict[str, Any]) -> str:
+    raw = str(cfg.get("card_type") or "").strip().lower().replace("-", "_")
+    if raw in OPUSCAR_CARD_TYPES:
+        return raw
+    dm = str(cfg.get("diagram_mode") or "").strip().lower()
+    if dm in ("compare", "versus", "dual"):
+        return "compare"
+    if dm in ("process", "flow", "flow_diagram", "steps", "chain"):
+        return "process"
+    if dm in ("metric", "data", "stat", "number", "data_chart"):
+        return "metric"
+    if dm in ("checklist", "list", "outline", "trio", "chips"):
+        return "checklist"
+    if dm in ("quote", "quote_seal", "seal"):
+        return "quote_seal"
+    mode = str(cfg.get("mode") or cfg.get("kind") or "").strip().lower()
+    if mode == "paper_outline_pip":
+        return "checklist"
+    if mode in ("dark_typewriter_card_pip", "quote_citation_card"):
+        return "quote_seal"
+    if cfg.get("metric_value") is not None:
+        return "metric"
+    if cfg.get("citation") or cfg.get("stamp_text"):
+        return "quote_seal"
+    items = cfg.get("panel_items") if isinstance(cfg.get("panel_items"), list) else cfg.get("items")
+    if isinstance(items, list) and len(items) >= 3:
+        return "checklist"
+    return "core_point"
+
+
+def build_opuscar_card_job_spec(
+    card_cfg: Dict[str, Any],
+    dur_sec: Optional[float] = None,
+    style_id: str = "",
+    creative_mode: str = "editorial",
+) -> Optional[Dict[str, Any]]:
+    """构造无框物理材质透明叠层卡片（`opuscar_cards.html`）的 30fps Alpha `.mov` + `.events.json` 渲染规格。"""
+    if not isinstance(card_cfg, dict):
+        return None
+    eff_style = str(style_id or card_cfg.get("_style_id") or "").strip()
+    material = resolve_opuscar_card_material(card_cfg, style_id=eff_style, creative_mode=creative_mode)
+    if not material:
+        return None
+    card_type = _infer_opuscar_card_type(card_cfg)
+    title = normalize_display_glyphs(
+        str(
+            card_cfg.get("title")
+            or card_cfg.get("panel_title")
+            or card_cfg.get("text_or_asset")
+            or card_cfg.get("text")
+            or "核心要点"
+        ).strip()
+    )
+    subtitle = normalize_display_glyphs(
+        str(card_cfg.get("subtitle") or card_cfg.get("panel_subtitle") or card_cfg.get("subtext") or "").strip()
+    )
+    quote = normalize_display_glyphs(str(card_cfg.get("quote_text") or "").strip())
+    raw_lines = card_cfg.get("lines") if isinstance(card_cfg.get("lines"), list) else card_cfg.get("panel_lines")
+    lines = [normalize_display_glyphs(str(x).strip()) for x in (raw_lines or []) if str(x).strip()]
+    if not lines and quote and quote != title:
+        lines = _semantic_wrap(quote, max_chars=12, max_lines=3)
+    raw_items = card_cfg.get("items") if isinstance(card_cfg.get("items"), list) else card_cfg.get("panel_items")
+    items: List[Any] = []
+    if isinstance(raw_items, list):
+        for it in raw_items[:4]:
+            if isinstance(it, dict):
+                clean_it = dict(it)
+                for fk in ("label", "text", "title", "desc", "subtitle", "ord"):
+                    if fk in clean_it and clean_it[fk] is not None:
+                        clean_it[fk] = normalize_display_glyphs(str(clean_it[fk]).strip())
+                items.append(clean_it)
+            elif str(it).strip():
+                items.append(normalize_display_glyphs(str(it).strip()))
+
+    dur = clamp_panel_duration(dur_sec, card_cfg)
+    top_safe_y = _resolve_top_safe_y(card_cfg, style_id=eff_style)
+    spec: Dict[str, Any] = {
+        "page": "opuscar_cards.html",
+        "renderer": "opuscar",
+        "kind": "opuscar_overlay_card",
+        "material": material,
+        "card_type": card_type,
+        "dur": dur,
+        "opaque": False,
+        "alpha": True,
+        "export_events": True,
+        "title": title,
+        "subtitle": subtitle,
+        "lines": lines,
+        "items": items,
+        "top_safe_y": top_safe_y,
+    }
+    if eff_style:
+        spec["style_id"] = eff_style
+    if card_cfg.get("position"):
+        spec["position"] = str(card_cfg["position"]).strip()
+    if card_cfg.get("citation"):
+        spec["citation"] = normalize_display_glyphs(str(card_cfg["citation"]).strip())
+    if card_cfg.get("stamp_text"):
+        spec["stamp_text"] = normalize_display_glyphs(str(card_cfg["stamp_text"]).strip())
+    if card_cfg.get("metric_value") is not None:
+        spec["metric_value"] = str(card_cfg["metric_value"]).strip()
+    if card_cfg.get("metric_unit"):
+        spec["metric_unit"] = str(card_cfg["metric_unit"]).strip()
+    if card_cfg.get("cadence_fps") is not None:
+        spec["cadence_fps"] = int(card_cfg["cadence_fps"])
+    return spec
+
+
+def motion_events_path_for(media_path: Path) -> Optional[Path]:
+    """若动效媒体旁路存在 `.events.json` 事件文件则返回路径，否则返回 None。"""
+    p = Path(media_path).with_suffix(".events.json")
+    return p if p.is_file() else None
+
+
+def _opuscar_runtime_hash() -> str:
+    h = hashlib.sha256()
+    if OPUSCAR_CARDS_HTML_SRC.is_file():
+        h.update(OPUSCAR_CARDS_HTML_SRC.read_bytes())
+    if OPUSCAR_RUNTIME_SRC_DIR.is_dir():
+        for fp in sorted(OPUSCAR_RUNTIME_SRC_DIR.rglob("*.js")):
+            h.update(fp.relative_to(OPUSCAR_RUNTIME_SRC_DIR).as_posix().encode("utf-8"))
+            h.update(fp.read_bytes())
+    return h.hexdigest()[:10]
+
+
 def _ensure_stage_workspace(stage_dir: Path) -> Path:
-    """准备供本地 HTTP 静态服务器托管的舞台目录（stage.html + opus_styles.js + 随包商业字体软链/拷贝）。"""
+    """准备供本地 HTTP 静态服务器托管的舞台目录（stage.html + opus_styles.js + opuscar_cards.html + opuscar_runtime/ + 随包商业字体）。"""
     stage_dir = Path(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     _sync_stage_file(STAGE_HTML_SRC, stage_dir / "stage.html")
     _sync_stage_file(OPUS_STYLES_SRC, stage_dir / "opus_styles.js")
+    _sync_stage_file(OPUSCAR_CARDS_HTML_SRC, stage_dir / "opuscar_cards.html")
+    runtime_dst = stage_dir / "opuscar_runtime"
+    if OPUSCAR_RUNTIME_SRC_DIR.is_dir():
+        if runtime_dst.is_symlink() and not runtime_dst.exists():
+            runtime_dst.unlink(missing_ok=True)
+        if not runtime_dst.exists():
+            try:
+                runtime_dst.symlink_to(OPUSCAR_RUNTIME_SRC_DIR.resolve(), target_is_directory=True)
+            except Exception:
+                shutil.copytree(OPUSCAR_RUNTIME_SRC_DIR, runtime_dst, dirs_exist_ok=True)
     fonts_dst = stage_dir / "fonts"
     if not fonts_dst.exists():
         try:
@@ -313,9 +564,18 @@ def build_panel_job_spec(
     pip_layout: Dict[str, Any],
     dur_sec: Optional[float] = None,
     style_id: str = "",
+    creative_mode: str = "replica",
 ) -> Optional[Dict[str, Any]]:
-    """将 EDL clip 的 pip_layout 转换为 stage.html 消费的标准化 30fps 动效任务规格（支持 opus_style 预设与单卡 2.5~5.0s 收紧）。"""
+    """将 EDL clip 的 pip_layout 转换为 stage.html 或 opuscar_cards.html 消费的标准化 30fps 动效任务规格。"""
     mode = str(pip_layout.get("mode") or "").strip()
+    eff_style = str(style_id or pip_layout.get("_style_id") or "").strip()
+    if resolve_opuscar_card_material(pip_layout, style_id=eff_style, creative_mode=creative_mode):
+        return build_opuscar_card_job_spec(
+            pip_layout,
+            dur_sec=dur_sec,
+            style_id=eff_style,
+            creative_mode=creative_mode,
+        )
     if mode not in _HTML_PANEL_MODES:
         return None
     variant = str(pip_layout.get("variant") or "")
@@ -325,7 +585,6 @@ def build_panel_job_spec(
     accent = str(pip_layout.get("accent_hex") or "#FFE14D")
     accent2 = str(pip_layout.get("accent2_hex") or "#DC2626")
     fg = str(pip_layout.get("fg_hex") or "#F8FAFC")
-    eff_style = str(style_id or pip_layout.get("_style_id") or "").strip()
     opus_style = resolve_panel_opus_style(pip_layout, style_id=eff_style)
     resolved_top_safe_y = _resolve_top_safe_y(pip_layout, style_id=eff_style)
     dur = clamp_panel_duration(dur_sec, pip_layout)
@@ -572,8 +831,9 @@ def batch_render_motion_jobs(
     fps: int = 30,
 ) -> Dict[str, Path]:
     """
-    将一条视频中所有 HTML 30fps 动态面板与透明前景花字，合并为单次 Chromium `--batch-json` 高速批渲染。
-    内置内容哈希缓存，同一批规格不重复渲染。返回 {job_key: rendered_media_path}。
+    将一条视频中所有 HTML 30fps 动态面板、无框物理材质透明卡片与透明前景花字，合并为单次 Chromium `--batch-json` 高速批渲染。
+    内置内容哈希缓存，同一批规格不重复渲染；带 `export_events=True` 的卡片同步导出 `.events.json` 供 0ms 物理拟音咬合。
+    返回 {job_key: rendered_media_path}。
     """
     if not jobs or not is_html_motion_available():
         return {}
@@ -581,25 +841,37 @@ def batch_render_motion_jobs(
     stage_dir = _ensure_stage_workspace(Path(work_dir) / "_v11_motion_stage")
     stage_html_hash = hashlib.sha256(STAGE_HTML_SRC.read_bytes()).hexdigest()[:10] if STAGE_HTML_SRC.is_file() else ""
     opus_js_hash = hashlib.sha256(OPUS_STYLES_SRC.read_bytes()).hexdigest()[:10] if OPUS_STYLES_SRC.is_file() else ""
+    opuscar_rt_hash = _opuscar_runtime_hash()
     out_map: Dict[str, Path] = {}
     batch_tasks: List[Dict[str, Any]] = []
     pending_keys: List[Tuple[str, Path]] = []
 
     for jkey, spec in jobs.items():
+        page_name = str(spec.get("page") or "stage.html").strip() or "stage.html"
         use_alpha = bool(spec.get("alpha"))
+        want_events = bool(spec.get("export_events") or page_name == "opuscar_cards.html")
         ext = ".mov" if use_alpha else ".mp4"
-        payload_dict = {**spec, "fps": int(fps), "_stage_html": stage_html_hash, "_opus_styles": opus_js_hash}
+        payload_dict = {
+            **spec,
+            "fps": int(fps),
+            "_page": page_name,
+            "_stage_html": stage_html_hash,
+            "_opus_styles": opus_js_hash,
+        }
+        if page_name == "opuscar_cards.html":
+            payload_dict["_opuscar_rt"] = opuscar_rt_hash
         payload = json.dumps(payload_dict, ensure_ascii=False, sort_keys=True)
         h12 = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
         out_file = stage_dir / f"m_{h12}{ext}"
-        if out_file.is_file() and out_file.stat().st_size > 2048:
+        events_file = out_file.with_suffix(".events.json")
+        if out_file.is_file() and out_file.stat().st_size > 2048 and ((not want_events) or events_file.is_file()):
             out_map[jkey] = out_file
             continue
         job_json_name = f"job_{h12}.json"
         (stage_dir / job_json_name).write_text(payload, encoding="utf-8")
-        batch_tasks.append({
+        task_item: Dict[str, Any] = {
             "projectDir": str(stage_dir.resolve()),
-            "page": "stage.html",
+            "page": page_name,
             "query": f"job={job_json_name}",
             "fps": int(fps),
             "dur": float(spec.get("dur") or DEFAULT_PANEL_DUR_SEC),
@@ -607,11 +879,15 @@ def batch_render_motion_jobs(
             "alpha": use_alpha,
             "jpeg": not use_alpha,
             "out": str(out_file.resolve()),
-        })
+        }
+        if want_events:
+            task_item["exportEvents"] = str(events_file.resolve())
+        batch_tasks.append(task_item)
         pending_keys.append((jkey, out_file))
 
     if batch_tasks:
-        manifest_p = stage_dir / f"batch_{hashlib.sha256(str(len(batch_tasks)).encode()).hexdigest()[:6]}.json"
+        manifest_sig = hashlib.sha256(json.dumps(batch_tasks, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+        manifest_p = stage_dir / f"batch_{manifest_sig}.json"
         manifest_p.write_text(json.dumps({"tasks": batch_tasks}, ensure_ascii=False, indent=2), encoding="utf-8")
         env = dict(os.environ)
         env["FFMPEG_BIN"] = find_bin("ffmpeg")
@@ -640,10 +916,16 @@ def build_html_motion_panel_cmd(
 ) -> Optional[List[str]]:
     """
     将预先由 Chromium 30fps 渲染好的动态底板/透明层视频，与实拍主播/B-roll 实时合成为最终片段 MP4。
-    圆窗全部采用 14px 柔和径向羽化遮罩（告别生硬剪纸边），彻底实现 30fps 真动效！
+    支持新一代无框物理材质透明 `.mov` 直接叠在实拍画面之上（不遮挡、无黑底、严守字幕安全带）。
     """
     mode = str(pip_layout.get("mode") or "").strip()
-    if mode not in _HTML_PANEL_MODES or not Path(rendered_bg_or_ov).is_file():
+    is_opuscar_overlay = bool(
+        mode in _OPUSCAR_OVERLAY_MODES
+        or pip_layout.get("_v11_html_motion_is_overlay")
+        or str(pip_layout.get("card_renderer") or "").strip().lower() == "opuscar"
+        or pip_layout.get("opuscar_material")
+    ) and Path(rendered_bg_or_ov).suffix.lower() == ".mov"
+    if (not is_opuscar_overlay and mode not in _HTML_PANEL_MODES) or not Path(rendered_bg_or_ov).is_file():
         return None
     work = out_mp4.parent
     tail_str = ",".join(BT709_VF_SUFFIX)
@@ -661,6 +943,20 @@ def build_html_motion_panel_cmd(
         if panel_ss > 0.005
         else ["-i", mov_p]
     )
+
+    # 0) 新一代无框物理材质透明叠层卡片（保留完整实拍底片，qtrle argb 透明通道无缝叠加）
+    if is_opuscar_overlay:
+        fc = (
+            f"[0:v]{base_vf_chain}[bg];"
+            f"[1:v]fps=fps={fps},setpts=PTS-STARTPTS,format=rgba{mov_pad}[ov];"
+            f"[bg][ov]overlay=0:0:eof_action=pass:shortest=0,{tail_str}[vout]"
+        )
+        inputs = ["-ss", f"{src_in:.4f}", "-t", f"{src_avail + 0.1:.4f}", "-i", media_path, *mov_in_args]
+        return [
+            ffmpeg_bin, "-y", *inputs, "-an", "-filter_complex", fc, "-map", "[vout]",
+            "-frames:v", str(clip_frames), "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+            "-pix_fmt", "yuv420p", *BT709_FFMPEG_ARGS, str(out_mp4),
+        ]
 
     # 1) 真打字机卡（炭墨全屏动态 mp4 或 透明 mov 叠重虚化视频）
     if mode == "dark_typewriter_card_pip":
