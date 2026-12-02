@@ -50,6 +50,11 @@ from common import (
 )
 
 CORE_PIP_PKGS = ["pillow", "numpy", "scipy", "edge-tts", "fonttools", "pypinyin"]
+# 物理建模音频可选加速包（不改动 CORE_PIP_PKGS 既有契约；未安装时自动走纯 NumPy 降级内核）
+AUDIO_PHYSICS_PKGS = ["numba"]
+# Tier 2 真实乐器采样库可选 Python 依赖（按需通过 --install-sampler 安装）
+SAMPLER_OPTIONAL_PKGS = ["soundfile", "soxr"]
+THREE_JS_VERSION = "0.170.0"
 # SenseVoice（sherpa-onnx）是主转写引擎：快 20 倍以上，自己判粤语/普通话。
 # faster-whisper 留在附近当兜底，不再单独占一个「重装」开关。
 HEAVY_ML_PKGS = ["sherpa-onnx", "faster-whisper", "librosa"]
@@ -134,7 +139,12 @@ def _run_pip_install(
     return False
 
 
-def ensure_venv_and_deps(install_deps: bool, install_heavy_ml: bool) -> tuple[str, bool]:
+def ensure_venv_and_deps(
+    install_deps: bool,
+    install_heavy_ml: bool,
+    *,
+    offline: bool = False,
+) -> tuple[str, bool]:
     py_in_venv = VENV_DIR / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python")
     install_ok = True
     wheelhouse = VENDOR_DIR / "wheelhouse"
@@ -155,6 +165,9 @@ def ensure_venv_and_deps(install_deps: bool, install_heavy_ml: bool) -> tuple[st
         if install_deps:
             if not _run_pip_install(py_in_venv, CORE_PIP_PKGS, uv, wheelhouse, required=True):
                 install_ok = False
+            elif not offline:
+                if not _run_pip_install(py_in_venv, AUDIO_PHYSICS_PKGS, uv, wheelhouse, required=False):
+                    print("[WARN] 可选物理音频加速包 numba 安装失败，将自动降级纯 NumPy 物理波形内核，不影响核心出片。")
         if install_heavy_ml:
             if not _run_pip_install(py_in_venv, HEAVY_ML_PKGS, uv, wheelhouse, required=False):
                 print("[WARN] 语音转写/节拍扩展包安装失败，将由内置静音切分兜底，不影响核心导出。")
@@ -581,7 +594,158 @@ def check_and_sync_commercial_fonts(stage_into_assets: bool = False) -> tuple[Op
     return verified, bool(verified and is_verified_commercial_font(verified))
 
 
-def main() -> None:
+_SAMPLER_EXTS = frozenset({".sfz", ".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".sf2"})
+
+
+def _dir_has_sampler_files(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    for p in directory.rglob("*"):
+        if p.is_file() and p.suffix.lower() in _SAMPLER_EXTS:
+            return True
+    return False
+
+
+def ensure_three_ready(
+    npm_path: str,
+    node_path: str,
+    *,
+    install: bool = False,
+    offline: bool = False,
+    node_tools_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """检测并按需在 ~/.short-video-studio/node_tools 安装 Tier 2 可选 3D 引擎（three@0.170.0）。"""
+    nt_dir = Path(node_tools_dir).expanduser() if node_tools_dir is not None else NODE_TOOLS_DIR
+    vendor_three = VENDOR_DIR / "node_tools" / "node_modules" / "three"
+    local_three = nt_dir / "node_modules" / "three"
+    installed_now = False
+
+    if install:
+        if node_tools_dir is None and vendor_three.is_dir():
+            print(f"[setup] 已检测到离线内置 three: {vendor_three}")
+        elif local_three.is_dir():
+            print(f"[setup] 已检测到本机 three@{THREE_JS_VERSION}: {local_three}")
+        elif offline:
+            print("[setup] 当前处于 --offline 离线模式，跳过联网安装 three@0.170.0（不影响仓内 2D/WebGL2 材质引擎）。")
+        elif npm_path == "MISSING" or node_path == "MISSING":
+            print("[WARN] 缺少 node/npm，跳过 three@0.170.0 安装（3D 风格将自动平滑回退仓内 2D/WebGL2 物理材质）。")
+        else:
+            nt_dir.mkdir(parents=True, exist_ok=True)
+            pkg_p = nt_dir / "package.json"
+            if not pkg_p.exists():
+                pkg_p.write_text('{"name":"svs-node-tools","private":true,"version":"1.0.0"}\n', encoding="utf-8")
+            pkg_spec = f"three@{THREE_JS_VERSION}"
+            print(f"[setup] 正在通过淘宝镜像 ({NPM_CHINA_MIRROR}) 按需安装 {pkg_spec} 到 {nt_dir} ...")
+            res_3d = subprocess.run(
+                [npm_path, "install", f"--registry={NPM_CHINA_MIRROR}", "--no-audit", "--no-fund", pkg_spec],
+                cwd=str(nt_dir),
+                check=False,
+            )
+            if res_3d.returncode != 0:
+                res_3d = subprocess.run(
+                    [npm_path, "install", "--no-audit", "--no-fund", pkg_spec],
+                    cwd=str(nt_dir),
+                    check=False,
+                )
+            installed_now = res_3d.returncode == 0 and local_three.is_dir()
+            if not installed_now:
+                print(f"[WARN] {pkg_spec} 安装未完成，不影响离线 2D/WebGL2 材质合成器运行。")
+
+    found: Optional[Path] = None
+    if local_three.is_dir():
+        found = local_three
+    elif node_tools_dir is None and vendor_three.is_dir():
+        found = vendor_three
+
+    return {
+        "available": found is not None,
+        "path": str(found.resolve()) if found is not None else None,
+        "version": THREE_JS_VERSION,
+        "installed_now": installed_now,
+    }
+
+
+def ensure_sampler_ready(
+    active_py: str,
+    *,
+    install: bool = False,
+    offline: bool = False,
+    models_root: Optional[Path] = None,
+    home_override: Optional[Path] = None,
+    pkg_status: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
+    """检测并按需初始化 Tier 2 真实乐器采样库目录与 soundfile/soxr 可选依赖（无采样库时 100% 离线物理建模兜底）。"""
+    base_models = Path(models_root).expanduser() if models_root is not None else (SVS_HOME_DIR / "models")
+    instruments_dir = base_models / "instruments"
+    initialized = False
+
+    if home_override is not None:
+        byol_root = Path(home_override).expanduser()
+    else:
+        env_home = str(os.environ.get("LEMO_OPUSCAR_HOME") or "").strip()
+        byol_root = Path(env_home).expanduser() if env_home else (Path.home() / "lemo-opuscar")
+    byol_instruments = byol_root / "core" / "audio" / "instruments"
+
+    sf_ok = (
+        bool(pkg_status.get("soundfile"))
+        if isinstance(pkg_status, dict) and "soundfile" in pkg_status
+        else (importlib.util.find_spec("soundfile") is not None)
+    )
+    soxr_ok = (
+        bool(pkg_status.get("soxr"))
+        if isinstance(pkg_status, dict) and "soxr" in pkg_status
+        else (importlib.util.find_spec("soxr") is not None)
+    )
+
+    if install:
+        instruments_dir.mkdir(parents=True, exist_ok=True)
+        guide_file = instruments_dir / "README.txt"
+        if not guide_file.exists():
+            guide_file.write_text(
+                "short-video-studio Tier 2 可选真实乐器采样库放置目录\n"
+                "- 将外部合法获取的 SFZ / WAV / FLAC 乐器采样包放置于本目录即可自动被识别。\n"
+                "- 未放置任何外部采样包时，内置物理建模合成器（pluck.py + sfx.py）可 100% 离线工作。\n"
+                "- 若使用外部 CC BY 采样包，请按各采样包自带的 CREDITS 履行署名义务。\n",
+                encoding="utf-8",
+            )
+        initialized = True
+        print(f"[setup] 已初始化 Tier 2 真实乐器采样库目录: {instruments_dir}")
+        missing_sampler_pkgs = [
+            p for p, ok in (("soundfile", sf_ok), ("soxr", soxr_ok)) if not ok
+        ]
+        if missing_sampler_pkgs:
+            if offline:
+                print(
+                    f"[setup] 当前处于 --offline 离线模式，跳过安装可选采样解码包 ({', '.join(missing_sampler_pkgs)})。"
+                )
+            else:
+                uv = find_bin("uv")
+                wheelhouse = VENDOR_DIR / "wheelhouse"
+                if _run_pip_install(Path(active_py), missing_sampler_pkgs, uv, wheelhouse, required=False):
+                    sf_ok = True
+                    soxr_ok = True
+                else:
+                    print("[WARN] soundfile/soxr 安装未完成，内置物理建模音频引擎不受影响。")
+
+    active_path: Optional[Path] = None
+    for cand in (byol_instruments, instruments_dir):
+        if _dir_has_sampler_files(cand):
+            active_path = cand
+            break
+
+    return {
+        "available": active_path is not None,
+        "path": str(active_path.resolve()) if active_path is not None else None,
+        "instruments_dir": str(instruments_dir),
+        "packages": {
+            "soundfile": sf_ok,
+            "soxr": soxr_ok,
+        },
+        "initialized": initialized,
+    }
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="short-video-studio 环境检查与国内高速/离线依赖安装")
     parser.add_argument("--check-only", action="store_true", help="仅检查当前环境，不执行安装")
     parser.add_argument("--init-assets", action="store_true", help="校验随仓内置 CC0 真录音库、24 套视觉模板与 3D LUT 是否完整")
@@ -594,6 +758,13 @@ def main() -> None:
     parser.add_argument("--offline", action="store_true", help="纯离线模式：跳过所有联网模型拉取")
     parser.add_argument("--install-node-tools", action="store_true", help="通过淘宝 npmmirror 检查并安装全局 HyperFrames CLI")
     parser.add_argument("--init-browser", action="store_true", help="准备轻量 playwright-core 无头渲染桥（优先离线包，否则走淘宝源）")
+    parser.add_argument("--install-3d", action="store_true", help=f"可选 Tier 2：在 ~/.short-video-studio/node_tools 按需安装 three@{THREE_JS_VERSION}")
+    parser.add_argument("--install-sampler", action="store_true", help="可选 Tier 2：初始化真实乐器采样库目录并检测/按需安装 soundfile 与 soxr")
+    return parser
+
+
+def main() -> None:
+    parser = build_argument_parser()
     args = parser.parse_args()
 
     sys_name = platform.system()
@@ -646,12 +817,13 @@ def main() -> None:
     active_py, install_ok = ensure_venv_and_deps(
         install_deps=(not args.check_only and args.install_deps),
         install_heavy_ml=(not args.check_only and args.install_ml),
+        offline=args.offline,
     )
     print(f"Python 环境 : {active_py}")
 
     check_code = (
         "import importlib.util, json; "
-        "pkgs=['PIL','numpy','scipy','edge_tts','fontTools','pypinyin','faster_whisper','librosa','onnxruntime','sherpa_onnx']; "
+        "pkgs=['PIL','numpy','scipy','edge_tts','fontTools','pypinyin','faster_whisper','librosa','onnxruntime','sherpa_onnx','numba','soundfile','soxr']; "
         "res={p: bool(importlib.util.find_spec(p)) for p in pkgs}; "
         "print(json.dumps(res))"
     )
@@ -665,6 +837,10 @@ def main() -> None:
         "Python 依赖 : "
         + ", ".join(f"{k}:{'OK' if v else 'MISSING'}" for k, v in pkg_status.items())
     )
+    if pkg_status.get("numba"):
+        print("物理音频加速: OK (numba 已就绪)")
+    else:
+        print("物理音频加速: 未安装 numba（自动降级纯 NumPy 物理波形内核，零报错；可选安装 numba 提速）")
 
     if not args.check_only and args.download_whisper_model and pkg_status.get("faster_whisper"):
         ensure_whisper_model_ready(active_py, model_size=args.download_whisper_model, offline=args.offline)
@@ -731,6 +907,26 @@ def main() -> None:
                     check=False,
                 )
 
+    three_status = ensure_three_ready(
+        npm_path,
+        node_path,
+        install=(not args.check_only and args.install_3d),
+        offline=args.offline,
+    )
+    sampler_status = ensure_sampler_ready(
+        active_py,
+        install=(not args.check_only and args.install_sampler),
+        offline=args.offline,
+        pkg_status=pkg_status,
+    )
+    print(
+        f"Tier2 3D组件: {'OK (' + str(three_status['path']) + ')' if three_status['available'] else '未安装（离线 2D/WebGL2 材质可用；按需运行 --install-3d）'}"
+    )
+    print(
+        f"Tier2 采样库: {'OK (' + str(sampler_status['path']) + ')' if sampler_status['available'] else '未安装（离线物理建模乐器已可用；按需运行 --install-sampler）'}"
+        + f" [soundfile:{'OK' if sampler_status['packages']['soundfile'] else 'MISSING'}, soxr:{'OK' if sampler_status['packages']['soxr'] else 'MISSING'}]"
+    )
+
     br_info = detect_browser_renderer()
     print(
         f"HTML 渲染桥 : {'OK (' + Path(str(br_info['chrome_bin'])).name + ')' if br_info['available'] else '未就绪'}"
@@ -775,6 +971,16 @@ def main() -> None:
             "[引导] HyperFrames CLI 未安装（不影响基础静态网页工程导出）；"
             "如需官方运行时预览/校验可执行：\n"
             f"       {venv_py} short-video-studio/scripts/check_and_setup.py --install-node-tools"
+        )
+    if not three_status["available"]:
+        print(
+            f"[引导] 可选 Tier 2 3D 引擎（three@{THREE_JS_VERSION}）按需安装：\n"
+            f"       {venv_py} short-video-studio/scripts/check_and_setup.py --install-3d"
+        )
+    if not sampler_status["available"]:
+        print(
+            "[引导] 可选 Tier 2 真实乐器采样库目录初始化（不安装亦可 100% 离线使用物理建模乐器）：\n"
+            f"       {venv_py} short-video-studio/scripts/check_and_setup.py --install-sampler"
         )
     if sys_name != "Darwin":
         print(
