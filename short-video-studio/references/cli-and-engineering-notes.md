@@ -47,6 +47,10 @@ python3 scripts/run_pipeline.py \
   [--multi-speaker] \
   [--hook-variants 2] \
   [--platform <平台名>] \
+  [--visual-engine legacy|opuscar] \
+  [--opuscar-style <slug>] \
+  [--card-renderer legacy|opuscar] \
+  [--style-frames-only] \
   [--exports auto|mp4|jianying|hyperframes|both]
 ```
 
@@ -82,6 +86,10 @@ python3 scripts/creative_brief.py prefill --account-dir <账号目录> --pipelin
 # 现算 3~4 款大白话点单 + 生成纯 Pillow 2×2 高清对比卡（按 Brief 语气置顶选 A）
 python3 scripts/apply_style_spectrum.py --menu store --menu-card <项目>/pipeline/00_style_menu_card.jpg --brief <项目>/pipeline/00_creative_brief.json
 python3 scripts/apply_style_spectrum.py --menu creator --has-aroll no --menu-card <项目>/pipeline/00_style_menu_card.jpg
+
+# 无实拍/动效卡片选风：生成 2×2 真渲染物理材质对比卡 + 检索 99 款美学契约与本地自建风格
+python3 scripts/apply_style_spectrum.py --opuscar-menu-card <项目>/pipeline/00_opuscar_menu_card.jpg --topic "<话题>" --brief <项目>/pipeline/00_creative_brief.json
+python3 scripts/apply_style_spectrum.py --opuscar-search "<关键词>" --json
 
 # 仅换包装样式保留已有镜头排布与花字文案（维护/排查看全表用 --list）
 python3 scripts/apply_style_spectrum.py --style-id style_01 --apply-pipeline <项目>/pipeline --apply-full --keep-edl
@@ -178,23 +186,56 @@ python3 scripts/generate_code_broll.py --output <补镜.mp4> --mode <kinetic_tex
 python3 scripts/inventory_media.py --input-dir <原素材目录> --output <项目目录>/pipeline/00_inventory.json --track <store|creator>
 ```
 
-### 4. 入口 3：代码制片、知识讲解动画与口播增强套件
-编码前必读 [code-video-methodology.md](code-video-methodology.md) 及对应工艺手册（[knowledge-animation-craft.md](knowledge-animation-craft.md) / [motion-broll-and-subtitles.md](motion-broll-and-subtitles.md) / [script-craft-and-platforms.md](script-craft-and-platforms.md)）。
-- **内容驱动知识讲解动画（严禁无关占位图）**：`--mode knowledge-animation` 必须按台词知识内容分幕驱动 8 类可视化组件（数字卡 / 价格柱状对比 / 左右反差 / 流程机制 / 占比环图 / 趋势折线 / 场景价目卡片 / 精排片名卡）或手写 `custom_scenes.js`，严禁出现与主题无关的星球/太空占位元素。支持「无配音字幕即旁白」与「配音同步」双模式 + `16x9/9x16/1x1/3x4` 画幅 + 商业字体注入 + 配乐/拟音混音 + 双比例 4K 代码封面 + 分平台发布文案包：
+### 4. 入口 3：代码制片、知识讲解动画、物理材质导演引擎与口播增强套件
+编码前必读 [code-video-methodology.md](code-video-methodology.md) 及对应工艺手册（[opuscar-director-craft.md](opuscar-director-craft.md) / [knowledge-animation-craft.md](knowledge-animation-craft.md) / [motion-broll-and-subtitles.md](motion-broll-and-subtitles.md) / [script-craft-and-platforms.md](script-craft-and-platforms.md)）。
+- **内容驱动知识讲解动画（严禁无关占位图）**：`--mode knowledge-animation` 必须按台词知识内容分幕驱动 8 类可视化组件（数字卡 / 价格柱状对比 / 左右反差 / 流程机制 / 占比环图 / 趋势折线 / 场景价目卡片 / 精排片名卡）或手写 `custom_scenes.js`，严禁出现与主题无关的星球/太空占位元素。支持「无配音字幕即旁白」与「配音同步」双模式 + `16x9/9x16/1x1/3x4` 画幅 + 商业字体注入 + 配乐/拟音混音 + 双比例 4K 代码封面 + 分平台发布文案包；加 `--visual-engine opuscar --opuscar-style <slug>` 可升级至连续摄影机物理材质舞台、三帧实码预审（`--style-frames-only`）、离线物理建模音景四分轨与 HyperFrames + 剪映原生双端可编辑工程导出：
   ```bash
   python3 scripts/run_pipeline.py \
     --account <账号> --workspace-root <工作区> --track creator \
     --mode knowledge-animation --anim-title "<片名>" --anim-idea "<核心反常识命题>" \
     --anim-ratio <16x9|9x16|1x1|3x4> --anim-font-mode <sans|serif>
+
+  # 物理材质引擎（先加 --style-frames-only 出构想单与三帧实码预审，确认后去掉开关直出全片与双端工程）
+  python3 scripts/run_pipeline.py \
+    --account <账号> --workspace-root <工作区> --track creator \
+    --mode knowledge-animation --anim-title "<片名>" --anim-idea "<核心命题>" \
+    --anim-ratio 9x16 --visual-engine opuscar --opuscar-style ink-wash --style-frames-only
   ```
-- **多卡片图解与产品演示规约闭环**：
+- **多卡片图解与产品演示规约闭环（支持 `--visual-engine opuscar` 连续材质舞台）**：
   ```bash
-  python3 scripts/code_video_spec.py --init-spec --title "<标题>" --one-idea "<核心命题>" --out-dir <pipeline目录>
+  python3 scripts/code_video_spec.py --init-spec --title "<标题>" --one-idea "<核心命题>" --out-dir <pipeline目录> --visual-engine opuscar --opuscar-style blueprint
   python3 scripts/code_video_spec.py --validate-spec <pipeline目录>/00_code_spec.json
+  python3 scripts/generate_code_broll.py --spec-json <pipeline目录>/00_code_spec.json --visual-engine opuscar --opuscar-style blueprint --continuous-stage --slice-dir <pipeline目录>/01_code_scenes --readcheck
   python3 scripts/run_pipeline.py \
     --account <账号> --workspace-root <工作区> --track <store|creator> \
     --mode code-video --code-spec <pipeline目录>/00_code_spec.json \
-    --script-json <台词JSON> --style-id <store→style_01，creator→style_11>
+    --script-json <台词JSON> --style-id <store→style_01，creator→style_11> --visual-engine opuscar --opuscar-style blueprint
+  ```
+- **物理材质导演、BYOL 桥接、离线物理声音与无框卡片底层速查**（详见 [opuscar-director-craft.md](opuscar-director-craft.md)）：
+  ```bash
+  # 99 款美学契约离线索引与 BYOL / Tier 2 探测
+  python3 scripts/opuscar_bridge.py --status
+  python3 scripts/opuscar_bridge.py --recommend --topic "<话题>" --tone "<语气>" --limit 4
+  python3 scripts/opuscar_bridge.py --search "<关键词>" --json
+  python3 scripts/opuscar_bridge.py --resolve ink-wash --json
+
+  # 导演构想单、反 PPT 硬检与三帧实码预审
+  python3 scripts/director_treatment.py build --topic "<话题>" --style ink-wash --out-dir <pipeline目录>
+  python3 scripts/director_treatment.py audit --treatment <pipeline目录>/00_treatment.json --readcheck-json <work>/readcheck.json
+  python3 scripts/director_treatment.py style-frames --project-dir <动画目录> --treatment <pipeline目录>/00_treatment.json --out-png <pipeline目录>/00_style_frames_3up.png --size 1080x1920
+
+  # 知识动画物理材质单步执行与双端可编辑导出
+  python3 scripts/knowledge_animator.py init --project-dir <动画目录> --title "<片名>" --one-idea "<命题>" --ratio 9x16 --engine opuscar --style ink-wash
+  python3 scripts/knowledge_animator.py render-opuscar --project-dir <动画目录> --treatment <pipeline目录>/00_treatment.json --ratio 9x16 --workers 2 --film-grain auto
+  python3 scripts/knowledge_animator.py export-editables --project-dir <动画目录> --video <成片.mp4> --treatment <pipeline目录>/00_treatment.json --stems-dir <四分轨目录>
+  python3 scripts/knowledge_animator.py audit --video <成片.mp4> --surface-tone paper --cadence-fps 12 --readcheck-json <readcheck.json>
+
+  # 离线物理建模乐器、0ms 物质拟音与真峰安全母带
+  python3 scripts/physical_audio_engine.py --status
+  python3 scripts/physical_audio_engine.py --events <events.json> --material ink_wash_paper --dur 12 --out-dir <audio_out> --master
+
+  # 实拍共创模式叠加无框物理材质透明卡片与 0ms 物质拟音（仅 editorial 且非 style_01/02/03/17 生效，replica 强制忽略）
+  python3 scripts/run_pipeline.py --account <账号> --raw-dir <原素材目录> --track creator --mode full --creative-mode editorial --style-id style_11 --card-renderer opuscar --opuscar-style watercolor
   ```
 - **口播增强套件**：`scripts/step2_transcribe.py`（语音能量岛定界 + 成片滑窗重说复查）→ `scripts/step4_build_edl.py`（动态讲解窗口 + 真双源圆环画中画）→ `scripts/step5_subtitles.py`（词边界 DP 断句 + `terms.txt` 保护词 + 双层柔和阴影 ASS/SRT + `05_subtitle_check.txt`）→ `scripts/synth_motion_sfx.py`（15 种无版权动效拟音峰值对齐）→ `scripts/step9_title_cover.py --code-cover-4k`（分平台文案包 `09_publish_copy_pack.md` + 360px 信息流小图预览 + 16:9/3:4 4K 封面）→ `scripts/subset_fonts.py`（按用字子集化压缩字体）。
 
@@ -242,6 +283,7 @@ python3 scripts/inventory_media.py --input-dir <原素材目录> --output <项�
   python3 scripts/export_jianying.py --pipeline-dir <pipeline目录>
   python3 scripts/export_jianying_native.py --pipeline-dir <pipeline目录>
   python3 scripts/export_hyperframes.py --pipeline-dir <pipeline目录>
+  python3 scripts/export_otio.py --pipeline-dir <pipeline目录> --out <pipeline目录>/timeline.otio
   python3 scripts/qa_inspector.py --pipeline-dir <pipeline目录> [--sync-window <起秒> <止秒>] [--strict-asr]
   ```
 - **双层质检与取证包**：`scripts/qa_inspector.py` + `scripts/independent_verifier.py` 执行白盒契约（含模式感知 `interrupt_budget`）+ 单遍解码黑盒校验（540px OCR 居中、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听、`jianying_native` 离线校验、商业授权清查），并生成《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg`）。
@@ -277,7 +319,9 @@ python3 scripts/content_log_review.py --account <账号> --track <store|creator>
   - `style_11`（默认：自然通透无底框大字+柔和投影）、`style_02`（暗灰底框单层舞台极速跳剪）、`style_03`（暗调沉稳+深红底巨型大字）、`style_05`（人物抠像压身后亮黄巨字+居中矩形画框）、`style_06`（纯黑拍立得毛笔手写金句，可选不出镜）、`style_08`（专家长镜一镜到底+方角标题）、`style_09`（纯黑纪实双格证据窗+左下圆头像）、`style_10`（全屏高频推拉微距+天蓝高亮）、`style_12`（顶置双色悬念大标）、`style_14`（纯黑居中聚光圆窗）、`style_15`（弹性双色大字花字流）、`style_16`（羽化分屏书摘三格金句，可选不出镜）、`style_19`（抠像叠加冷峻数据新闻背景）、`style_22`（顶横幅+全宽案例轮播，不露脸可选）、`style_24`（全程不露脸高密快切+炸裂金句）。
 - **口径说明**：24 套源草稿转场数均为 0，默认硬切；B-roll 占比为风格先验，运行时按素材与 Brief 自适应；字体按 `source_font_family` 声明，缺源字体时回落替代并标 `exact_1to1=false`。
 
-首次部署、排查依赖/无头浏览器，或一键拉取 3 套轻量音频 ONNX 增强模型（DPDFNet2/GTCRN 人声增强 + DNSMOS P.835 质检）与 SenseVoice 转写模型时运行：
+首次部署、排查依赖/无头浏览器，或一键拉取 3 套轻量音频 ONNX 增强模型（DPDFNet2/GTCRN 人声增强 + DNSMOS P.835 质检）、SenseVoice 转写模型及可选 Tier 2 扩展（3D / 真实乐器采样支持）时运行：
 ```bash
 python3 scripts/check_and_setup.py --init-fonts --init-assets --install-deps --init-browser --download-audio-models --download-sensevoice
+# 可选 Tier 2 扩展（不装也能 100% 离线使用 6 套内置物理材质合成器与物理建模乐器）
+python3 scripts/check_and_setup.py --install-3d --install-sampler
 ```
