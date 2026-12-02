@@ -37,10 +37,34 @@ from common import (
 DEFAULT_WET_DRY = 0.80
 ENV_MODEL_KEY = "SVS_SPEECH_ENHANCE_ONNX"
 _ONNX_SESSION_CACHE: Dict[str, Any] = {}
+_SHERPA_DENOISER_CACHE: Dict[str, Any] = {}
+
+
+def _force_ort_enabled() -> bool:
+    return str(os.environ.get("SVS_SPEECH_ENHANCE_FORCE_ORT", "") or "").strip() == "1"
+
+
+def _sherpa_denoiser_available(model_type: str = "") -> bool:
+    if importlib.util.find_spec("sherpa_onnx") is None:
+        return False
+    try:
+        import sherpa_onnx  # type: ignore
+
+        if not hasattr(sherpa_onnx, "OfflineSpeechDenoiser"):
+            return False
+        if model_type == "dpdfnet":
+            return hasattr(sherpa_onnx, "OfflineSpeechDenoiserDpdfNetModelConfig")
+        if model_type == "gtcrn":
+            return hasattr(sherpa_onnx, "OfflineSpeechDenoiserGtcrnModelConfig")
+        return True
+    except Exception:
+        return False
 
 
 def _detect_model_family(path: Path) -> str:
     name = path.name.lower()
+    if "dpdfnet" in name:
+        return "dpdfnet"
     if any(tok in name for tok in ("deepfilter", "df3", "dfn3", "dfn")):
         return "deepfilternet3"
     if "gtcrn" in name:
@@ -57,12 +81,22 @@ def _pick_onnx_in_path(cand: Path) -> Optional[Path]:
             onnx_files = sorted(p for p in cand.rglob("*.onnx") if p.is_file())
         if not onnx_files:
             return None
-        # 优先选择 DeepFilterNet 3，其次 GTCRN，最后按文件名排序取首项
-        for keyword in ("deepfilter", "df3", "dfn", "gtcrn"):
-            for fp in onnx_files:
-                if keyword in fp.name.lower():
+        # 优先选择 DeepFilterNet 3；若本机具备 sherpa_onnx 且未强制纯 ORT 则其次选 48kHz DPDFNet，再其次 GTCRN
+        has_dpdf = (not _force_ort_enabled()) and _sherpa_denoiser_available("dpdfnet")
+        pool = onnx_files if has_dpdf else ([fp for fp in onnx_files if "dpdfnet" not in fp.name.lower()] or onnx_files)
+        keywords = (
+            ("deepfilter", "df3", "dfn3", "dpdfnet", "dfn", "gtcrn")
+            if has_dpdf
+            else ("deepfilter", "df3", "dfn3", "dfn", "gtcrn")
+        )
+        for keyword in keywords:
+            for fp in pool:
+                low = fp.name.lower()
+                if keyword == "dfn" and "dpdfnet" in low:
+                    continue
+                if keyword in low:
                     return fp
-        return onnx_files[0]
+        return pool[0]
     return None
 
 
@@ -88,11 +122,17 @@ def discover_speech_enhance_model(model_path: Optional[Path] = None) -> Optional
     for source, root in search_roots:
         picked = _pick_onnx_in_path(root)
         if picked is not None:
+            family = _detect_model_family(picked)
+            sherpa_ok = (
+                family in ("dpdfnet", "gtcrn")
+                and _sherpa_denoiser_available(family)
+            )
             return {
                 "path": picked.resolve(),
-                "family": _detect_model_family(picked),
+                "family": family,
                 "source": source,
                 "onnxruntime_available": ort_ok,
+                "sherpa_onnx_available": sherpa_ok,
             }
     return None
 
@@ -515,18 +555,134 @@ def _get_onnx_session(model_path: Path) -> Any:
     return sess
 
 
+def _read_onnx_metadata(sess: Any) -> Dict[str, str]:
+    try:
+        meta_fn = getattr(sess, "get_modelmeta", None)
+        if not callable(meta_fn):
+            return {}
+        meta = meta_fn()
+        cmap = getattr(meta, "custom_metadata_map", None)
+        if isinstance(cmap, dict):
+            return {str(k): str(v) for k, v in cmap.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _parse_pos_int(val: Any) -> Optional[int]:
+    try:
+        iv = int(str(val).strip())
+        return iv if iv > 0 else None
+    except Exception:
+        return None
+
+
+def _get_sherpa_denoiser(model_path: Path, model_type: str) -> Any:
+    key = f"{model_type}:{model_path.resolve()}"
+    if key in _SHERPA_DENOISER_CACHE:
+        return _SHERPA_DENOISER_CACHE[key]
+    import sherpa_onnx  # type: ignore
+
+    threads = max(1, min(4, (os.cpu_count() or 2)))
+    if model_type == "dpdfnet":
+        model_cfg = sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+            dpdfnet=sherpa_onnx.OfflineSpeechDenoiserDpdfNetModelConfig(model=str(model_path.resolve())),
+            num_threads=threads,
+            provider="cpu",
+        )
+    elif model_type == "gtcrn":
+        model_cfg = sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+            gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(model_path.resolve())),
+            num_threads=threads,
+            provider="cpu",
+        )
+    else:
+        raise ValueError(f"sherpa_onnx 不支持的语音增强模型类型: {model_type}")
+    denoiser = sherpa_onnx.OfflineSpeechDenoiser(
+        sherpa_onnx.OfflineSpeechDenoiserConfig(model=model_cfg)
+    )
+    _SHERPA_DENOISER_CACHE[key] = denoiser
+    return denoiser
+
+
+def _run_sherpa_speech_enhance(
+    mono: np.ndarray,
+    sr: int,
+    model_path: Path,
+    model_type: str,
+    meta: Dict[str, str],
+) -> Tuple[np.ndarray, int]:
+    denoiser = _get_sherpa_denoiser(model_path, model_type)
+    model_sr = _parse_pos_int(meta.get("sample_rate")) or getattr(denoiser, "sample_rate", None) or sr
+    work = _resample_1d(mono, sr, model_sr) if sr != model_sr else np.asarray(mono, dtype=np.float32)
+    res = denoiser(work.astype(np.float32), int(model_sr))
+    enh_work = np.asarray(res.samples, dtype=np.float32).reshape(-1)
+    out_sr = int(getattr(res, "sample_rate", model_sr) or model_sr)
+    if not np.all(np.isfinite(enh_work)):
+        raise ValueError("sherpa_onnx 语音增强输出包含 NaN/Inf")
+    enh_out = _resample_1d(enh_work, out_sr, sr, target_len=len(mono)) if sr != out_sr else enh_work
+    if len(enh_out) > len(mono):
+        enh_out = enh_out[: len(mono)]
+    elif len(enh_out) < len(mono):
+        enh_out = np.pad(enh_out, (0, len(mono) - len(enh_out)), mode="constant")
+    return enh_out.astype(np.float32), int(out_sr)
+
+
 def _run_onnx_speech_enhance(
     mono: np.ndarray,
     sr: int,
     model_info: Dict[str, Any],
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    通过 onnxruntime CPU 执行 DeepFilterNet 3 / GTCRN / 通用 ONNX 语音增强模型。
-    自动适配常见波形输入 ([1, N] / [N]) 与复频谱 STFT 输入 ([1, F, T, 2] / [1, 2, F, T])。
+    通过 onnxruntime CPU（或原生 sherpa_onnx 加速通道）执行 DeepFilterNet 3 / DPDFNet / GTCRN / 通用 ONNX 语音增强模型。
+    自动适配波形输入 ([1, N] / [N])、非流式复频谱 STFT 输入 ([1, F, T, 2] / [1, 2, F, T])
+    以及流式单帧带状态缓存 STFT 输入（如官方 gtcrn_simple.onnx 的 [1, 257, 1, 2] + caches）。
     """
     model_path = Path(model_info["path"])
     family = str(model_info.get("family") or "onnx_generic")
+    force_ort = _force_ort_enabled()
+
+    # 若属于 sherpa_onnx 原生支持的模型家族（dpdfnet / gtcrn）且本机可用，优先直走 C++ 原生推理，
+    # 不提前加载 onnxruntime Session（消除 10MB+ 双份权重驻留与冷启动损耗，且无需强依赖 onnxruntime 包）
+    if (not force_ort) and family in ("dpdfnet", "gtcrn") and _sherpa_denoiser_available(family) and model_path.is_file():
+        try:
+            enh_out, model_sr = _run_sherpa_speech_enhance(mono, sr, model_path, family, {})
+            return enh_out, {
+                "model_path": str(model_path),
+                "model_family": family,
+                "model_sr": model_sr,
+                "inference_engine": f"sherpa_onnx_{family}",
+            }
+        except Exception:
+            if family == "dpdfnet" or not model_info.get("onnxruntime_available", True):
+                raise
+            # 非 sherpa 格式的 gtcrn 模型无缝回落到下方纯 onnxruntime 流式逐帧推理
+
+    if family == "dpdfnet":
+        raise RuntimeError(
+            "dpdfnet ONNX 模型需要 sherpa_onnx 运行时支持（或关闭 SVS_SPEECH_ENHANCE_FORCE_ORT），当前无法走纯 onnxruntime 分支"
+        )
+
     sess = _get_onnx_session(model_path)
+    meta = _read_onnx_metadata(sess)
+    meta_type = str(meta.get("model_type") or "").strip().lower()
+
+    # 兼容未按文件名标出家族、但 ONNX metadata 显式声明 model_type 为 dpdfnet/gtcrn 的模型
+    if (not force_ort) and meta_type in ("dpdfnet", "gtcrn") and _sherpa_denoiser_available(meta_type) and model_path.is_file():
+        try:
+            enh_out, model_sr = _run_sherpa_speech_enhance(mono, sr, model_path, meta_type, meta)
+            return enh_out, {
+                "model_path": str(model_path),
+                "model_family": meta_type if family == "onnx_generic" else family,
+                "model_sr": model_sr,
+                "inference_engine": f"sherpa_onnx_{meta_type}",
+            }
+        except Exception:
+            if meta_type == "dpdfnet":
+                raise
+    if meta_type == "dpdfnet":
+        raise RuntimeError("dpdfnet ONNX 模型需要 sherpa_onnx 运行时支持，无法走纯 onnxruntime 分支")
+
     inputs = sess.get_inputs()
     if not inputs:
         raise ValueError("ONNX 模型未声明任何输入节点")
@@ -535,69 +691,123 @@ def _run_onnx_speech_enhance(
     in_shape = list(main_in.shape or [])
     rank = len(in_shape)
 
-    # GTCRN 典型采样率为 16kHz；DeepFilterNet 3 典型采样率为 48kHz
-    model_sr = 16000 if family == "gtcrn" else (48000 if family == "deepfilternet3" else sr)
+    # 优先尊重 ONNX metadata 中的采样率，否则按模型家族默认（GTCRN=16kHz, DeepFilterNet3/DPDFNet=48kHz）
+    meta_sr = _parse_pos_int(meta.get("sample_rate"))
+    if meta_sr is not None:
+        model_sr = meta_sr
+    elif family == "gtcrn":
+        model_sr = 16000
+    elif family in ("deepfilternet3", "dpdfnet"):
+        model_sr = 48000
+    else:
+        model_sr = sr
     work = _resample_1d(mono, sr, model_sr) if sr != model_sr else np.asarray(mono, dtype=np.float32)
 
     feed: Dict[str, Any] = {}
     stft_mode = False
+    streaming_single_frame = False
     stft_layout = "ft2"
     n_fft_m, hop_m, orig_w_len, pad_w = 512, 256, len(work), 0
+    inference_engine = "onnxruntime"
 
     if rank in (1, 2):
         # 波形直入模型（如 DeepFilterNet3 waveform wrapper 或通用降噪 ONNX）
         feed[main_in.name] = work.astype(np.float32) if rank == 1 else work[None, :].astype(np.float32)
     elif rank == 4:
-        # STFT 实虚部输入（如 GTCRN: [1, F, T, 2] 或 [1, 2, F, T]）
+        # STFT 实虚部输入（支持非流式整段与流式单帧 [1, F, 1, 2] / [1, 2, F, 1] + recurrent caches）
         stft_mode = True
         if in_shape[-1] == 2:
             stft_layout = "ft2"
             freq_dim = in_shape[1] if isinstance(in_shape[1], int) and in_shape[1] > 2 else 257
+            streaming_single_frame = (isinstance(in_shape[2], int) and in_shape[2] == 1)
         elif in_shape[1] == 2:
             stft_layout = "2ft"
             freq_dim = in_shape[2] if isinstance(in_shape[2], int) and in_shape[2] > 2 else 257
+            streaming_single_frame = (isinstance(in_shape[3], int) and in_shape[3] == 1)
         else:
             raise ValueError(f"不支持的 4D ONNX 输入形状: {in_shape}")
-        n_fft_m = max(64, (int(freq_dim) - 1) * 2)
-        hop_m = n_fft_m // 4
-        spec_m, orig_w_len, pad_w = _stft_1d(work, n_fft_m, hop_m)  # (T, F)
-        spec_ft = spec_m.T  # (F, T)
-        ri = np.stack([spec_ft.real, spec_ft.imag], axis=-1).astype(np.float32)  # (F, T, 2)
-        if stft_layout == "ft2":
-            feed[main_in.name] = ri[None, :, :, :]
+        n_fft_m = _parse_pos_int(meta.get("n_fft")) or max(64, (int(freq_dim) - 1) * 2)
+        meta_hop = _parse_pos_int(meta.get("hop_length"))
+        if meta_hop is not None:
+            hop_m = meta_hop
+        elif streaming_single_frame or family == "gtcrn":
+            hop_m = n_fft_m // 2
         else:
-            feed[main_in.name] = np.transpose(ri, (2, 0, 1))[None, :, :, :]
+            hop_m = n_fft_m // 4
+        spec_m, orig_w_len, pad_w = _stft_1d(work, n_fft_m, hop_m)  # (T, F)
+        if streaming_single_frame:
+            inference_engine = "onnxruntime_streaming"
+            n_frames = spec_m.shape[0]
+            aux_inputs = list(inputs[1:])
+            state_bufs: Dict[str, np.ndarray] = {}
+            for aux_in in aux_inputs:
+                aux_shape = [int(d) if isinstance(d, int) and d > 0 else 1 for d in (aux_in.shape or [1])]
+                state_bufs[aux_in.name] = np.zeros(aux_shape, dtype=np.float32)
+            out_spec = np.empty_like(spec_m)
+            for t in range(n_frames):
+                ft = np.stack([spec_m[t].real, spec_m[t].imag], axis=-1).astype(np.float32)  # (F, 2)
+                step_feed: Dict[str, Any] = dict(state_bufs)
+                if stft_layout == "ft2":
+                    step_feed[main_in.name] = ft[None, :, None, :]  # (1, F, 1, 2)
+                else:
+                    step_feed[main_in.name] = np.transpose(ft, (1, 0))[None, :, :, None]  # (1, 2, F, 1)
+                step_outs = sess.run(None, step_feed)
+                if not step_outs:
+                    raise RuntimeError("流式 ONNX 推理返回空输出")
+                y_step = np.asarray(step_outs[0], dtype=np.float32)
+                if not np.all(np.isfinite(y_step)):
+                    raise ValueError("流式 ONNX 输出包含 NaN/Inf")
+                if y_step.ndim == 4 and stft_layout == "ft2" and y_step.shape[-1] == 2:
+                    out_spec[t] = y_step[0, :, 0, 0] + 1j * y_step[0, :, 0, 1]
+                elif y_step.ndim == 4 and stft_layout == "2ft" and y_step.shape[1] == 2:
+                    out_spec[t] = y_step[0, 0, :, 0] + 1j * y_step[0, 1, :, 0]
+                else:
+                    raise ValueError(f"流式 STFT ONNX 输出形状不匹配: {y_step.shape}")
+                if aux_inputs and len(step_outs) >= 1 + len(aux_inputs):
+                    for idx_a, aux_in in enumerate(aux_inputs):
+                        nxt = np.asarray(step_outs[1 + idx_a], dtype=np.float32)
+                        if nxt.shape == state_bufs[aux_in.name].shape:
+                            state_bufs[aux_in.name] = nxt
+            enh_work = _istft_1d(out_spec, n_fft_m, hop_m, orig_w_len, pad_w)
+        else:
+            spec_ft = spec_m.T  # (F, T)
+            ri = np.stack([spec_ft.real, spec_ft.imag], axis=-1).astype(np.float32)  # (F, T, 2)
+            if stft_layout == "ft2":
+                feed[main_in.name] = ri[None, :, :, :]
+            else:
+                feed[main_in.name] = np.transpose(ri, (2, 0, 1))[None, :, :, :]
     else:
         raise ValueError(f"不支持的 ONNX 输入维度 rank={rank}, shape={in_shape}")
 
-    # 为流式/有状态模型的辅助隐藏状态输入提供零初值
-    for aux_in in inputs[1:]:
-        aux_shape = [int(d) if isinstance(d, int) and d > 0 else 1 for d in (aux_in.shape or [1])]
-        feed[aux_in.name] = np.zeros(aux_shape, dtype=np.float32)
+    if not streaming_single_frame:
+        # 为非流式/有状态模型的辅助隐藏状态输入提供零初值
+        for aux_in in inputs[1:]:
+            aux_shape = [int(d) if isinstance(d, int) and d > 0 else 1 for d in (aux_in.shape or [1])]
+            feed[aux_in.name] = np.zeros(aux_shape, dtype=np.float32)
 
-    outputs = sess.run(None, feed)
-    if not outputs:
-        raise RuntimeError("ONNX 推理返回空输出")
-    y0 = np.asarray(outputs[0], dtype=np.float32)
-    if not np.all(np.isfinite(y0)):
-        raise ValueError("ONNX 输出包含 NaN/Inf")
+        outputs = sess.run(None, feed)
+        if not outputs:
+            raise RuntimeError("ONNX 推理返回空输出")
+        y0 = np.asarray(outputs[0], dtype=np.float32)
+        if not np.all(np.isfinite(y0)):
+            raise ValueError("ONNX 输出包含 NaN/Inf")
 
-    if stft_mode:
-        if y0.ndim == 4 and stft_layout == "ft2" and y0.shape[-1] == 2:
-            re_im = y0[0]  # (F, T, 2)
-            out_spec = (re_im[:, :, 0] + 1j * re_im[:, :, 1]).T  # (T, F)
-        elif y0.ndim == 4 and stft_layout == "2ft" and y0.shape[1] == 2:
-            re_im = y0[0]  # (2, F, T)
-            out_spec = (re_im[0] + 1j * re_im[1]).T
+        if stft_mode:
+            if y0.ndim == 4 and stft_layout == "ft2" and y0.shape[-1] == 2:
+                re_im = y0[0]  # (F, T, 2)
+                out_spec = (re_im[:, :, 0] + 1j * re_im[:, :, 1]).T  # (T, F)
+            elif y0.ndim == 4 and stft_layout == "2ft" and y0.shape[1] == 2:
+                re_im = y0[0]  # (2, F, T)
+                out_spec = (re_im[0] + 1j * re_im[1]).T
+            else:
+                raise ValueError(f"STFT ONNX 输出形状不匹配: {y0.shape}")
+            enh_work = _istft_1d(out_spec, n_fft_m, hop_m, orig_w_len, pad_w)
         else:
-            raise ValueError(f"STFT ONNX 输出形状不匹配: {y0.shape}")
-        enh_work = _istft_1d(out_spec, n_fft_m, hop_m, orig_w_len, pad_w)
-    else:
-        enh_work = y0.reshape(-1).astype(np.float32)
-        if len(enh_work) > len(work):
-            enh_work = enh_work[: len(work)]
-        elif len(enh_work) < len(work):
-            enh_work = np.pad(enh_work, (0, len(work) - len(enh_work)), mode="constant")
+            enh_work = y0.reshape(-1).astype(np.float32)
+            if len(enh_work) > len(work):
+                enh_work = enh_work[: len(work)]
+            elif len(enh_work) < len(work):
+                enh_work = np.pad(enh_work, (0, len(work) - len(enh_work)), mode="constant")
 
     enh_out = _resample_1d(enh_work, model_sr, sr, target_len=len(mono)) if sr != model_sr else enh_work
     if len(enh_out) > len(mono):
@@ -609,6 +819,7 @@ def _run_onnx_speech_enhance(
         "model_path": str(model_path),
         "model_family": family,
         "model_sr": model_sr,
+        "inference_engine": inference_engine,
     }
 
 
@@ -699,17 +910,24 @@ def _enhance_mono_core(
 
     fallback_reason: Optional[str] = None
     if eff_mode in ("auto", "onnx"):
-        if model_info is not None and model_info.get("onnxruntime_available"):
+        runtime_ready = bool(
+            model_info is not None
+            and (
+                model_info.get("onnxruntime_available")
+                or ((not _force_ort_enabled()) and model_info.get("sherpa_onnx_available"))
+            )
+        )
+        if model_info is not None and runtime_ready:
             try:
                 enh, extra = _run_onnx_speech_enhance(mono, sr, model_info)
-                backend = f"onnx_{model_info['family']}"
+                backend = f"onnx_{extra.get('model_family') or model_info['family']}"
                 return enh, backend, extra
             except Exception as exc:
                 if eff_mode == "onnx":
                     raise
                 fallback_reason = f"onnx_runtime_fallback: {exc}"
         elif eff_mode == "onnx":
-            raise RuntimeError("mode='onnx' 需要可用的 ONNX 模型与 onnxruntime。")
+            raise RuntimeError("mode='onnx' 需要可用的 ONNX 模型与 onnxruntime/sherpa_onnx 运行时。")
         else:
             fallback_reason = (
                 "onnxruntime_not_installed"
@@ -821,6 +1039,8 @@ def enhance_speech_array(
         "reverb_reduction_db": metrics["reverb_reduction_db"],
         "model_path": extra.get("model_path"),
         "model_family": extra.get("model_family"),
+        "model_sr": extra.get("model_sr"),
+        "inference_engine": extra.get("inference_engine"),
         "fallback_reason": extra.get("fallback_reason"),
     }
     return out_arr, diag
