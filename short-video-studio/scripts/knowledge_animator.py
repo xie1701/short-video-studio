@@ -1012,24 +1012,152 @@ def _decode_gray_frames(video_path: Path, width: int = 192) -> Tuple[np.ndarray,
     return frames, fps, dur, vw, vh
 
 
+def _resolve_surface_tone(surface_tone: Optional[str], dark_style: bool) -> str:
+    if surface_tone is not None:
+        tone = str(surface_tone).strip().lower()
+        if tone in ("dark", "light", "paper"):
+            return tone
+    return "dark" if dark_style else "light"
+
+
+def _detect_single_frame_spikes(
+    g: np.ndarray,
+    diff_full: np.ndarray,
+    t_axis: np.ndarray,
+    fps: float,
+    cut_ranges: List[Tuple[float, float]],
+    cadence_fps: Optional[float] = None,
+) -> List[Dict[str, float]]:
+    def _in_range(x: float, rs: List[Tuple[float, float]], pad: float = 0.0) -> bool:
+        return any((a - pad) <= x <= (b + pad) for a, b in rs)
+
+    use_cadence = cadence_fps is not None and float(cadence_fps) > 0.0 and float(cadence_fps) < fps * 0.75
+    diff_cadence: Optional[np.ndarray] = None
+    t_cadence: Optional[np.ndarray] = None
+    if use_cadence:
+        cfps = float(cadence_fps)
+        n_steps = max(2, int(math.floor((len(g) - 1) * cfps / max(1e-3, fps))) + 1)
+        cadence_idx = sorted({min(len(g) - 1, int(round(j * fps / cfps))) for j in range(n_steps)})
+        if len(cadence_idx) >= 3:
+            gc = g[cadence_idx]
+            diff_cadence = np.abs(np.diff(gc, axis=0)).mean(axis=(1, 2))
+            t_cadence = np.array(
+                [(cadence_idx[m] + cadence_idx[m + 1]) * 0.5 / max(1e-3, fps) for m in range(len(diff_cadence))],
+                dtype=np.float32,
+            )
+
+    spikes: List[Dict[str, float]] = []
+    for k in range(2, len(diff_full) - 2):
+        nb = float(np.median(np.r_[diff_full[k - 2 : k], diff_full[k + 1 : k + 3]]))
+        if diff_cadence is not None and t_cadence is not None and len(diff_cadence) >= 3:
+            tk = float(t_axis[k])
+            m = int(np.argmin(np.abs(t_cadence - tk)))
+            left = diff_cadence[max(0, m - 5) : max(0, m - 1)]
+            right = diff_cadence[min(len(diff_cadence), m + 2) : min(len(diff_cadence), m + 6)]
+            cand = np.r_[left, right]
+            if len(cand) < 2:
+                cand = np.r_[diff_cadence[max(0, m - 4) : m], diff_cadence[m + 1 : min(len(diff_cadence), m + 5)]]
+            if len(cand) > 0:
+                nb = max(nb, float(np.median(cand)))
+        if float(diff_full[k]) > 6.0 and float(diff_full[k]) > 3.0 * max(nb, 0.8):
+            if not _in_range(float(t_axis[k]), cut_ranges, pad=1.5 / fps):
+                spikes.append({"t_sec": round(float(t_axis[k]), 3), "delta": round(float(diff_full[k]), 2), "neighbor": round(nb, 2)})
+    return spikes
+
+
+def _detect_flash_frames(frame_means: np.ndarray, fps: float, surface_tone: str) -> List[float]:
+    flashes: List[float] = []
+    if surface_tone == "dark":
+        for k in range(1, len(frame_means) - 1):
+            if (frame_means[k] < 6.0 or frame_means[k] > 249.0) and abs(frame_means[k] - frame_means[k - 1]) > 40.0:
+                flashes.append(round(k / fps, 3))
+    else:
+        for k in range(1, len(frame_means) - 1):
+            black_flash = frame_means[k] < 6.0 and abs(frame_means[k] - frame_means[k - 1]) > 40.0
+            white_spike = (
+                (frame_means[k] - frame_means[k - 1]) > 55.0
+                and (frame_means[k] - frame_means[k + 1]) > 55.0
+            )
+            if black_flash or white_spike:
+                flashes.append(round(k / fps, 3))
+    return flashes
+
+
+def _evaluate_luminance_fingerprint(g: np.ndarray, fps: float, surface_tone: str) -> Dict[str, Any]:
+    stride2 = max(1, int(round(fps * 2.0)))
+    gl = g[::stride2][:, : max(1, int(0.85 * g.shape[1]))]
+    flat = gl.reshape(len(gl), -1)
+    p05 = round(float(np.median(np.percentile(flat, 5, axis=1))), 1)
+    p95 = round(float(np.median(np.percentile(flat, 95, axis=1))), 1)
+    p99 = round(float(np.median(np.percentile(flat, 99, axis=1))), 1)
+    luma_std = round(float(np.median(flat.std(axis=1))), 2)
+    contrast_span = round(float(p95 - p05), 1)
+    bright_pct = round(float(np.median((gl > 110).mean(axis=(1, 2)))) * 100.0, 2)
+    luma_mean = round(float(np.median(gl.mean(axis=(1, 2)))), 1)
+    near_black_ratio = round(float(((gl < 18).mean(axis=(1, 2)) > 0.85).mean()), 3)
+
+    luma_ok = True
+    luma_notes: List[str] = []
+    if near_black_ratio > 0.25:
+        luma_ok = False
+        luma_notes.append(f"近黑帧占比 {near_black_ratio:.1%} 过高（>25%）")
+    if surface_tone == "dark":
+        if p99 < 130.0:
+            luma_ok = False
+            luma_notes.append(f"亮部峰值 p99={p99} 偏暗（目标 >=130），建议增强主体高光/亮核")
+        if bright_pct < 1.0:
+            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏少（推荐 1.5–2.4%）")
+        elif bright_pct > 4.5:
+            luma_ok = False
+            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏亮（>4.5% 易过曝）")
+        if luma_mean > 32.0:
+            luma_notes.append(f"整体均值 {luma_mean} 偏亮（暗底推荐 17–24）")
+    else:
+        if p05 > 248.0 and luma_std < 4.0:
+            luma_ok = False
+            luma_notes.append(f"亮底疑似全白死屏/过曝（p05={p05} > 248 且 std={luma_std} < 4.0）")
+        if contrast_span < 28.0:
+            luma_ok = False
+            luma_notes.append(f"亮底内容墨迹对比度不足（p95-p05={contrast_span} < 28.0）")
+
+    return {
+        "surface_tone": surface_tone,
+        "p05": p05,
+        "p95": p95,
+        "p99": p99,
+        "contrast_span": contrast_span,
+        "luma_std": luma_std,
+        "bright_pixel_pct": bright_pct,
+        "mean_luma": luma_mean,
+        "near_black_frame_ratio": near_black_ratio,
+        "ok": luma_ok,
+        "notes": luma_notes,
+    }
+
+
 def audit_animation_video(
     video_path: Path,
     dead_sec: float = 2.5,
     holds: Optional[List[Tuple[float, float]]] = None,
     cut_ranges: Optional[List[Tuple[float, float]]] = None,
     dark_style: bool = True,
+    surface_tone: Optional[str] = None,
+    cadence_fps: Optional[float] = None,
+    readcheck_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     动画成片硬伤与视觉秩序体检：
-    1. 6x6 分区 15fps 活跃度与死区检测（精准适配暗底细线动画）；
-    2. 单帧跳变（3 倍邻帧中位数）与黑白闪帧检测；
-    3. 暗底亮度指纹四指标（去底部 15% 字幕带：p99 / 高亮>110占比 / 画面均值 / 近黑帧占比）。
+    1. 6x6 分区 15fps 活跃度与死区检测（精准适配暗底/亮纸动画）；
+    2. 单帧跳变（支持 12fps 拍二 cadence_fps 防误杀）与黑白闪帧检测；
+    3. 按 surface_tone（dark / light / paper）分流亮度指纹校验（去底部 15% 字幕带）；
+    4. 可选集成 readcheck_report 阅读时长硬门禁。
     """
     vp = Path(video_path).resolve()
     g, fps, dur, vw, vh = _decode_gray_frames(vp, width=192)
     if len(g) < 3:
         return {"video": str(vp), "error": "too_few_frames", "passed": False}
 
+    eff_surface_tone = _resolve_surface_tone(surface_tone, dark_style)
     diff_full = np.abs(np.diff(g, axis=0)).mean(axis=(1, 2))
     t_axis = (np.arange(len(diff_full)) + 1) / fps
     holds = holds or []
@@ -1070,46 +1198,29 @@ def audit_animation_video(
         else:
             i += 1
 
-    # 2) 单帧跳变与黑白闪帧
-    spikes: List[Dict[str, float]] = []
-    for k in range(2, len(diff_full) - 2):
-        nb = float(np.median(np.r_[diff_full[k - 2 : k], diff_full[k + 1 : k + 3]]))
-        if float(diff_full[k]) > 6.0 and float(diff_full[k]) > 3.0 * max(nb, 0.8):
-            if not _in_range(float(t_axis[k]), cut_ranges, pad=1.5 / fps):
-                spikes.append({"t_sec": round(float(t_axis[k]), 3), "delta": round(float(diff_full[k]), 2), "neighbor": round(nb, 2)})
-
+    # 2) 单帧跳变（兼容拍二 cadence_fps）与黑白闪帧
+    spikes = _detect_single_frame_spikes(g, diff_full, t_axis, fps, cut_ranges, cadence_fps=cadence_fps)
     frame_means = g.mean(axis=(1, 2))
-    flashes = [
-        round(k / fps, 3)
-        for k in range(1, len(frame_means) - 1)
-        if (frame_means[k] < 6.0 or frame_means[k] > 249.0) and abs(frame_means[k] - frame_means[k - 1]) > 40.0
-    ]
+    flashes = _detect_flash_frames(frame_means, fps, eff_surface_tone)
 
-    # 3) 暗底亮度指纹（每 2 秒采样、去底部 15% 字幕带）
-    stride2 = max(1, int(round(fps * 2.0)))
-    gl = g[::stride2][:, : max(1, int(0.85 * g.shape[1]))]
-    p99 = round(float(np.median(np.percentile(gl.reshape(len(gl), -1), 99, axis=1))), 1)
-    bright_pct = round(float(np.median((gl > 110).mean(axis=(1, 2)))) * 100.0, 2)
-    luma_mean = round(float(np.median(gl.mean(axis=(1, 2)))), 1)
-    near_black_ratio = round(float(((gl < 18).mean(axis=(1, 2)) > 0.85).mean()), 3)
+    # 3) 按 surface_tone 分流亮度指纹（每 2 秒采样、去底部 15% 字幕带）
+    luma_fp = _evaluate_luminance_fingerprint(g, fps, eff_surface_tone)
+    luma_ok = bool(luma_fp["ok"])
 
-    luma_ok = True
-    luma_notes: List[str] = []
-    near_black_ok = near_black_ratio <= 0.25
-    if not near_black_ok:
-        luma_ok = False
-        luma_notes.append(f"近黑帧占比 {near_black_ratio:.1%} 过高（>25%）")
-    if dark_style:
-        if p99 < 130.0:
-            luma_ok = False
-            luma_notes.append(f"亮部峰值 p99={p99} 偏暗（目标 >=130），建议增强主体高光/亮核")
-        if bright_pct < 1.0:
-            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏少（推荐 1.5–2.4%）")
-        elif bright_pct > 4.5:
-            luma_ok = False
-            luma_notes.append(f"高亮像素占比 {bright_pct}% 偏亮（>4.5% 易过曝）")
-        if luma_mean > 32.0:
-            luma_notes.append(f"整体均值 {luma_mean} 偏亮（暗底推荐 17–24）")
+    # 4) 可选阅读时长硬门禁合并
+    readcheck_ok = True
+    readcheck_summary: Optional[Dict[str, Any]] = None
+    if isinstance(readcheck_report, dict):
+        rc_failures = list(readcheck_report.get("failures") or [])
+        rc_passed = bool(readcheck_report.get("passed", False)) and len(rc_failures) == 0
+        rc_status = str(readcheck_report.get("status") or ("PASS" if rc_passed else "FAIL"))
+        readcheck_ok = rc_passed
+        readcheck_summary = {
+            "status": rc_status,
+            "passed": rc_passed,
+            "failed_count": len(rc_failures),
+            "failures": rc_failures[:20],
+        }
 
     spikes_ok = len(spikes) == 0
     moving_ratio = round(float((act > 1.5).mean()), 3)
@@ -1120,28 +1231,25 @@ def audit_animation_video(
     mx_bin = max(sec_bins) if sec_bins else 1.0
     sparkline = "".join(" ▁▂▃▄▅▆▇█"[min(8, int(8 * v / max(1e-4, mx_bin) + 0.5))] for v in sec_bins)
 
-    return {
+    res: Dict[str, Any] = {
         "video": str(vp),
         "width": vw,
         "height": vh,
         "fps": round(fps, 3),
         "duration_sec": round(dur, 3),
+        "surface_tone": eff_surface_tone,
+        "cadence_fps": float(cadence_fps) if cadence_fps is not None else None,
         "dead_zones": dead_zones,
         "single_frame_spikes": spikes[:12],
         "single_frame_spike_count": len(spikes),
         "flash_frames": flashes[:10],
         "moving_ratio": moving_ratio,
         "activity_sparkline": sparkline,
-        "luminance_fingerprint": {
-            "p99": p99,
-            "bright_pixel_pct": bright_pct,
-            "mean_luma": luma_mean,
-            "near_black_frame_ratio": near_black_ratio,
-            "ok": luma_ok,
-            "notes": luma_notes,
-        },
-        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and spikes_ok and luma_ok),
+        "luminance_fingerprint": luma_fp,
+        "readcheck": readcheck_summary,
+        "passed": (len(dead_zones) == 0 and len(flashes) == 0 and spikes_ok and luma_ok and readcheck_ok),
     }
+    return res
 
 
 def build_review_pack(
