@@ -18,7 +18,7 @@ import statistics
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
@@ -30,6 +30,7 @@ from common import (
     DEFAULT_FPS,
     EDIT_PROFILES,
     clamp_speed,
+    find_bin,
     frames_to_sec,
     load_style_applied,
     load_style_spectrum_entry,
@@ -47,7 +48,15 @@ import scene_budget
 import treatment_policy
 from broll_semantics import describe_clip, legacy_score
 from composition_profile import _first_face_bbox
-from edit_grammar import check_edl, load_grammar, plan_shot_budget, select_cuts
+from edit_grammar import (
+    EDITORIAL_MAX_SHOT_SEC,
+    EDITORIAL_MIN_SHOT_SEC,
+    check_edl,
+    load_grammar,
+    normalize_creative_mode,
+    plan_shot_budget,
+    select_cuts,
+)
 from generate_code_broll import render_broll_clip_pillow, render_code_clip, resolve_style_palette
 from inventory_media import eval_smoothest_window as _eval_smoothest_window
 
@@ -132,6 +141,707 @@ def _pick_smoothest_window(
 
 # 旧口径对照开关：只用于证明"以前为什么对不上"，正常出片必须走概念桥
 LEGACY_SEM_MATCH = str(os.environ.get("SVS_LEGACY_SEM_MATCH") or "").strip() in ("1", "true", "yes")
+
+TALKING_BROLL_REJECT_REASON = "talking_broll_blocked"
+SHOT_SCALE_ORDER: Dict[str, int] = {
+    "extreme_closeup": 0,
+    "ecu": 0,
+    "closeup": 1,
+    "cu": 1,
+    "medium_closeup": 2,
+    "mcu": 2,
+    "medium": 3,
+    "ms": 3,
+    "medium_wide": 4,
+    "mw": 4,
+    "wide": 5,
+    "ws": 5,
+    "extreme_wide": 6,
+    "ews": 6,
+}
+
+
+def load_creative_mode(pipeline_dir: Path, explicit: Optional[str] = None) -> str:
+    """读取创作模式（replica | editorial）：显式参数 > style_spectrum_applied.json > 默认 replica。"""
+    if explicit is not None and str(explicit).strip():
+        return normalize_creative_mode(explicit)
+    applied_p = pipeline_dir / "style_spectrum_applied.json"
+    if applied_p.is_file():
+        try:
+            raw = str((read_json(applied_p) or {}).get("creative_mode") or "").strip().lower()
+            if raw in ("replica", "editorial"):
+                return raw
+        except Exception:
+            pass
+    return "replica"
+
+
+def _sample_clip_rgb_frames(
+    video_path: Path,
+    timestamps_sec: List[float],
+    target_w: int = 320,
+) -> List[Any]:
+    """用 FFmpeg 抽取少量 RGB 帧（失败或缺少 FFmpeg 时返回空列表）。"""
+    import subprocess
+    import tempfile
+    import numpy as np
+
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg or not video_path.is_file() or not timestamps_sec:
+        return []
+    frames: List[Any] = []
+    with tempfile.TemporaryDirectory(prefix="svs_s4_vis_") as td:
+        td_path = Path(td)
+        for idx, ts in enumerate(timestamps_sec):
+            out_png = td_path / f"f_{idx:02d}.png"
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{max(0.0, float(ts)):.3f}",
+                        "-i", str(video_path),
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({int(target_w)},iw)':-2",
+                        str(out_png),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+                if res.returncode == 0 and out_png.is_file():
+                    from PIL import Image
+
+                    with Image.open(out_png) as im:
+                        frames.append(np.asarray(im.convert("RGB"), dtype=np.uint8))
+            except Exception:
+                continue
+    return frames
+
+
+def detect_talking_broll_face(
+    item: Dict[str, Any],
+    *,
+    sample_frames: int = 4,
+    precomputed_frames: Optional[Sequence[Any]] = None,
+) -> Dict[str, Any]:
+    """画外音张嘴穿帮硬拦截检测器（高优）：
+
+    - 优先读取 `00_inventory.json` / `00_visual_index.json` / `01_manifest.json` 预置的
+      `talking_face_detected` / `mouth_open_var` 字段；
+    - 缺失预置字段时，自动抽 3–5 帧通过 `vision_backend.detect_faces()` 计算正面大脸
+      `mouth_open_ratio` 活跃方差与张嘴帧占比；
+    - 无论该 B-roll 是否含音轨（即便已被 `-an` 静音！），检出正面大脸持续张嘴说话一律硬拦截，
+      返回结构化拒选理由 `talking_broll_blocked`。
+    """
+    import numpy as np
+
+    base_ok = {
+        "blocked": False,
+        "reason": "",
+        "source": "skipped",
+        "face_area_ratio": 0.0,
+        "mouth_open_var": 0.0,
+        "mouth_open_ratio_mean": 0.0,
+        "mouth_active_frame_ratio": 0.0,
+        "frames_sampled": 0,
+        "detail": "",
+    }
+    if not isinstance(item, dict):
+        return base_ok
+    if item.get("role") == "code_broll" or item.get("source_is_code_scene"):
+        return base_ok
+
+    # 1) 预置字段直判（00_inventory.json / 00_visual_index.json / manifest）
+    has_flag = "talking_face_detected" in item and item.get("talking_face_detected") is not None
+    has_var = "mouth_open_var" in item and item.get("mouth_open_var") is not None
+    if has_flag or has_var:
+        flag_val = bool(item.get("talking_face_detected")) if has_flag else False
+        mouth_var = float(item.get("mouth_open_var") or 0.0) if has_var else 0.0
+        mouth_mean = float(item.get("mouth_open_ratio_mean") or 0.0)
+        active_ratio = float(
+            item.get("mouth_active_frame_ratio")
+            if item.get("mouth_active_frame_ratio") is not None
+            else (item.get("talking_face_ratio") or 0.0)
+        )
+        raw_area = item.get("face_area_ratio")
+        if raw_area is not None:
+            face_area = float(raw_area)
+        else:
+            fb = _first_face_bbox(item.get("faces"))
+            face_area = float(fb["w"]) * float(fb["h"]) if fb else (0.08 if (flag_val or mouth_var > 0) else 0.0)
+        is_large_face = (raw_area is None and not item.get("faces")) or (face_area >= 0.018)
+        blocked_meta = bool(
+            flag_val
+            or (
+                is_large_face
+                and (
+                    mouth_var >= 0.0025
+                    or (mouth_mean >= 0.14 and mouth_var >= 0.0010)
+                    or (active_ratio >= 0.60 and mouth_mean >= 0.13)
+                )
+            )
+        )
+        return {
+            "blocked": blocked_meta,
+            "reason": TALKING_BROLL_REJECT_REASON if blocked_meta else "",
+            "source": "metadata",
+            "face_area_ratio": round(face_area, 4),
+            "mouth_open_var": round(mouth_var, 6),
+            "mouth_open_ratio_mean": round(mouth_mean, 4),
+            "mouth_active_frame_ratio": round(active_ratio, 4),
+            "frames_sampled": int(item.get("frames_sampled") or 0),
+            "detail": (
+                f"元数据检出正面大脸张嘴说话（talking_face_detected={flag_val}, "
+                f"mouth_open_var={mouth_var:.5f}, has_audio={bool(item.get('has_audio', False))}）"
+                if blocked_meta
+                else "元数据确认无张嘴穿帮"
+            ),
+        }
+
+    # 2) 通过 vision_backend 抽 3–5 帧实时检测
+    frames: List[Any] = []
+    if precomputed_frames is not None:
+        frames = [np.asarray(f, dtype=np.uint8) for f in precomputed_frames if f is not None]
+    else:
+        mp = str(item.get("normalized_mp4") or item.get("source_path") or "")
+        vp = Path(mp) if mp else None
+        dur = float(item.get("duration_sec") or 0.0)
+        if vp is not None and vp.is_file() and dur > 0.2:
+            k = max(3, min(5, int(sample_frames)))
+            fracs = [0.15 + 0.70 * (i / float(k - 1)) for i in range(k)]
+            ts_list = [dur * f for f in fracs]
+            frames = _sample_clip_rgb_frames(vp, ts_list)
+            # 纯色合成测试片快速放行，避免无谓拉起视觉后端
+            if frames and max(float(np.std(fr)) for fr in frames) < 3.0:
+                return {**base_ok, "source": "synthetic_solid_skip", "frames_sampled": len(frames)}
+
+    if not frames:
+        return {**base_ok, "source": "unavailable"}
+
+    try:
+        import vision_backend as vb
+
+        det = vb.detect_faces(frames)
+    except Exception:
+        return {**base_ok, "source": "unavailable", "frames_sampled": len(frames)}
+
+    if not isinstance(det, dict) or not det.get("ok"):
+        return {**base_ok, "source": "unavailable", "frames_sampled": len(frames)}
+
+    vb_frames = list(det.get("frames") or [])
+    mars: List[float] = []
+    areas: List[float] = []
+    for fr_rec in vb_frames:
+        faces = fr_rec.get("faces") if isinstance(fr_rec, dict) else None
+        if not faces:
+            continue
+        best_f = max(
+            (f for f in faces if isinstance(f, dict)),
+            key=lambda f: float((f.get("bbox") or {}).get("w") or 0.0) * float((f.get("bbox") or {}).get("h") or 0.0),
+            default=None,
+        )
+        if best_f is None:
+            continue
+        bb = best_f.get("bbox") or {}
+        fw, fh = float(bb.get("w") or 0.0), float(bb.get("h") or 0.0)
+        area = fw * fh
+        # 正面大脸门槛：宽>=12% 且 高>=16%，或面积>=2.5%
+        if not ((fw >= 0.12 and fh >= 0.16) or area >= 0.025):
+            continue
+        areas.append(area)
+        mar = best_f.get("mouth_open_ratio")
+        if mar is not None:
+            mars.append(float(mar))
+
+    if not mars:
+        return {
+            **base_ok,
+            "source": f"vision_backend:{det.get('backend') or 'unknown'}",
+            "face_area_ratio": round(float(np.mean(areas)), 4) if areas else 0.0,
+            "frames_sampled": len(frames),
+        }
+
+    mouth_var = float(np.var(mars))
+    mouth_mean = float(np.mean(mars))
+    mouth_max = float(np.max(mars))
+    active_ratio = sum(1 for v in mars if v >= 0.12) / float(len(mars))
+    mean_area = float(np.mean(areas)) if areas else 0.0
+
+    blocked_vis = bool(
+        (len(mars) >= 2 and mouth_var >= 0.0020 and active_ratio >= 0.40)
+        or (len(mars) >= 2 and active_ratio >= 0.60 and mouth_mean >= 0.15)
+        or (len(mars) >= 2 and mouth_max >= 0.28 and mouth_var >= 0.0012)
+        or (len(mars) == 1 and mouth_max >= 0.32 and mean_area >= 0.05)
+    )
+    return {
+        "blocked": blocked_vis,
+        "reason": TALKING_BROLL_REJECT_REASON if blocked_vis else "",
+        "source": f"vision_backend:{det.get('backend') or 'unknown'}",
+        "face_area_ratio": round(mean_area, 4),
+        "mouth_open_var": round(mouth_var, 6),
+        "mouth_open_ratio_mean": round(mouth_mean, 4),
+        "mouth_active_frame_ratio": round(active_ratio, 4),
+        "frames_sampled": len(frames),
+        "detail": (
+            f"视觉抽帧检出正面大脸持续张嘴（active={active_ratio:.0%}, var={mouth_var:.5f}, "
+            f"mean={mouth_mean:.3f}, has_audio={bool(item.get('has_audio', False))}）"
+            if blocked_vis
+            else "抽帧确认无持续张嘴说话"
+        ),
+    }
+
+
+def _detect_scene_cuts_scenedetect(video_path: Path, lo_sec: float, hi_sec: float) -> Optional[List[float]]:
+    """可选使用 scenedetect 执行物理镜头边界切分；未安装或异常时返回 None 无缝回落纯 NumPy。"""
+    try:
+        from scenedetect import ContentDetector, SceneManager, open_video  # type: ignore
+    except Exception:
+        return None
+    try:
+        video = open_video(str(video_path))
+        sm = SceneManager()
+        sm.add_detector(ContentDetector(threshold=27.0))
+        sm.detect_scenes(video=video)
+        scenes = sm.get_scene_list()
+        cuts: List[float] = []
+        for s_start, _s_end in scenes[1:]:
+            t_sec = float(s_start.get_seconds())
+            if lo_sec + 0.05 < t_sec < hi_sec - 0.05:
+                cuts.append(round(t_sec, 3))
+        return sorted(set(cuts))
+    except Exception:
+        return None
+
+
+def analyze_broll_action_peaks(
+    media_path: Optional[str] = None,
+    *,
+    lo_sec: float = 0.0,
+    hi_sec: Optional[float] = None,
+    sample_fps: float = 6.0,
+    precomputed_frames: Optional[Sequence[Any]] = None,
+) -> Dict[str, Any]:
+    """轻量 B-roll 镜头物理切分 + 动作势能峰值（Match on Action）+ 视觉重心分析。
+
+    - 优先尝试可选 `scenedetect` 物理切镜，默认无缝用纯 NumPy 帧差 + 3x3 区块质心变化；
+    - 支持直接传入 `precomputed_frames` 进行离线确定性计算与单测。
+    """
+    import subprocess
+    import numpy as np
+
+    fps_s = max(1.0, float(sample_fps))
+    lo = max(0.0, float(lo_sec))
+    empty = {
+        "backend": "numpy",
+        "scene_cuts_sec": [],
+        "action_peaks": [],
+        "best_peak_sec": None,
+        "visual_centroid": [0.5, 0.5],
+        "frame_count": 0,
+    }
+
+    grays: List[np.ndarray] = []
+    backend_tag = "numpy"
+    scenedetect_cuts: Optional[List[float]] = None
+
+    if precomputed_frames is not None:
+        for fr in precomputed_frames:
+            arr = np.asarray(fr, dtype=np.float32)
+            if arr.ndim == 3 and arr.shape[2] >= 3:
+                g = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            elif arr.ndim == 2:
+                g = arr
+            else:
+                continue
+            grays.append(g)
+        eff_hi = lo + len(grays) / fps_s
+    else:
+        if not media_path:
+            return empty
+        vp = Path(str(media_path))
+        ffmpeg = find_bin("ffmpeg")
+        if not vp.is_file() or not ffmpeg:
+            return empty
+        span = 14.0 if hi_sec is None else max(0.0, min(18.0, float(hi_sec) - lo))
+        if span < 0.25:
+            return empty
+        eff_hi = lo + span
+        scenedetect_cuts = _detect_scene_cuts_scenedetect(vp, lo, eff_hi)
+        if scenedetect_cuts is not None:
+            backend_tag = "scenedetect+numpy"
+        w, h = 96, 170
+        frame_bytes = w * h * 3
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-ss", f"{lo:.3f}", "-i", str(vp),
+            "-t", f"{span:.3f}",
+            "-vf", f"fps={fps_s:.2f},scale={w}:{h}",
+            "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return empty
+        assert proc.stdout is not None
+        try:
+            while len(grays) < 200:
+                raw = proc.stdout.read(frame_bytes)
+                if len(raw) < frame_bytes:
+                    break
+                rgb = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).astype(np.float32)
+                grays.append(0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2])
+        finally:
+            proc.stdout.close()
+            proc.wait()
+
+    n = len(grays)
+    if n < 3:
+        return {**empty, "backend": backend_tag, "frame_count": n}
+
+    # 若整段均为纯色测试视频（无纹理且无变化），直接返回默认居中
+    if max(float(np.std(g)) for g in grays) < 2.0 and float(np.mean(np.abs(grays[-1] - grays[0]))) < 1.0:
+        return {**empty, "backend": backend_tag, "frame_count": n}
+
+    h_g, w_g = grays[0].shape[:2]
+    xs_grid = (np.arange(w_g, dtype=np.float32) + 0.5) / float(max(1, w_g))
+    ys_grid = (np.arange(h_g, dtype=np.float32) + 0.5) / float(max(1, h_g))
+
+    def _saliency_centroid(g_arr: np.ndarray) -> Tuple[float, float]:
+        if g_arr.shape[0] < 3 or g_arr.shape[1] < 3:
+            return 0.5, 0.5
+        gx = np.abs(g_arr[:, 2:] - g_arr[:, :-2])
+        gy = np.abs(g_arr[2:, :] - g_arr[:-2, :])
+        mag = gx[1:-1, :] + gy[:, 1:-1]
+        tot = float(np.sum(mag))
+        if tot <= 1e-3:
+            return 0.5, 0.5
+        cx = float(np.sum(mag * xs_grid[None, 1:-1]) / tot)
+        cy = float(np.sum(mag * ys_grid[1:-1, None]) / tot)
+        return round(max(0.0, min(1.0, cx)), 4), round(max(0.0, min(1.0, cy)), 4)
+
+    def _grid3x3_means(g_arr: np.ndarray) -> np.ndarray:
+        bh = max(1, g_arr.shape[0] // 3)
+        bw = max(1, g_arr.shape[1] // 3)
+        vals = []
+        for r in range(3):
+            for c in range(3):
+                vals.append(float(np.mean(g_arr[r * bh : (r + 1) * bh, c * bw : (c + 1) * bw])))
+        return np.asarray(vals, dtype=np.float32)
+
+    centroids: List[Tuple[float, float]] = [_saliency_centroid(grays[0])]
+    grid_prev = _grid3x3_means(grays[0])
+    mads = np.zeros(n, dtype=np.float64)
+    grid_diffs = np.zeros(n, dtype=np.float64)
+    centroid_vels = np.zeros(n, dtype=np.float64)
+
+    for i in range(1, n):
+        diff_map = np.abs(grays[i] - grays[i - 1]) / 255.0
+        mads[i] = float(np.mean(diff_map))
+        grid_cur = _grid3x3_means(grays[i])
+        grid_diffs[i] = float(np.mean(np.abs(grid_cur - grid_prev))) / 255.0
+        grid_prev = grid_cur
+
+        diff_sum = float(np.sum(diff_map))
+        if diff_sum > max(1.0, 0.008 * h_g * w_g):
+            cx = float(np.sum(diff_map * xs_grid[None, :]) / diff_sum)
+            cy = float(np.sum(diff_map * ys_grid[:, None]) / diff_sum)
+            c_cur = (round(max(0.0, min(1.0, cx)), 4), round(max(0.0, min(1.0, cy)), 4))
+        else:
+            c_cur = _saliency_centroid(grays[i])
+        centroids.append(c_cur)
+        centroid_vels[i] = math.hypot(c_cur[0] - centroids[i - 1][0], c_cur[1] - centroids[i - 1][1])
+
+    # 1) 物理硬切检测（scenedetect 优先，默认纯 NumPy 自适应帧差 + 3x3 区块突变）
+    if scenedetect_cuts is not None:
+        scene_cuts = scenedetect_cuts
+        cut_indices = {int(round((t_c - lo) * fps_s)) for t_c in scene_cuts}
+    else:
+        nz_mads = mads[1:]
+        med_m = float(np.median(nz_mads)) if nz_mads.size else 0.0
+        mad_dev = float(np.median(np.abs(nz_mads - med_m))) if nz_mads.size else 0.0
+        cut_thr = max(0.28, med_m + 5.0 * max(mad_dev, 0.015))
+        cut_indices = set()
+        scene_cuts = []
+        for i in range(1, n):
+            if mads[i] >= cut_thr and grid_diffs[i] >= 0.18:
+                cut_indices.add(i)
+                scene_cuts.append(round(lo + i / fps_s, 3))
+
+    # 2) 动作势能曲线（剔除硬切点，融合帧差 + 质心运动势能）
+    energy = mads + 0.35 * centroid_vels
+    for ci in cut_indices:
+        if 0 <= ci < n:
+            energy[ci] = 0.0
+        if 0 <= ci + 1 < n and mads[ci + 1] > 0.25:
+            energy[ci + 1] = 0.0
+
+    valid_e = energy[1:]
+    med_e = float(np.median(valid_e)) if valid_e.size else 0.0
+    std_e = float(np.std(valid_e)) if valid_e.size else 0.0
+    peak_thr = max(0.012, med_e + 0.85 * std_e)
+
+    peaks: List[Dict[str, Any]] = []
+    for i in range(1, n - 1):
+        if i in cut_indices:
+            continue
+        if energy[i] >= peak_thr and energy[i] >= energy[i - 1] and energy[i] >= energy[i + 1]:
+            peaks.append({
+                "time_sec": round(lo + i / fps_s, 3),
+                "energy": round(float(energy[i]), 4),
+                "centroid": [centroids[i][0], centroids[i][1]],
+            })
+    if not peaks and valid_e.size and float(np.max(valid_e)) >= 0.012:
+        k_best = int(np.argmax(valid_e)) + 1
+        peaks.append({
+            "time_sec": round(lo + k_best / fps_s, 3),
+            "energy": round(float(energy[k_best]), 4),
+            "centroid": [centroids[k_best][0], centroids[k_best][1]],
+        })
+    peaks.sort(key=lambda p: (-float(p["energy"]), float(p["time_sec"])))
+
+    rep_cx = round(float(np.median([c[0] for c in centroids])), 4)
+    rep_cy = round(float(np.median([c[1] for c in centroids])), 4)
+    return {
+        "backend": backend_tag,
+        "scene_cuts_sec": scene_cuts,
+        "action_peaks": peaks[:8],
+        "best_peak_sec": peaks[0]["time_sec"] if peaks else None,
+        "visual_centroid": [rep_cx, rep_cy],
+        "frame_count": n,
+    }
+
+
+def snap_broll_in_to_action_peak(
+    lo: float,
+    hi: float,
+    need_sec: float,
+    fallback_in: float,
+    action_info: Optional[Dict[str, Any]],
+    *,
+    pre_roll_sec: float = 0.18,
+    motion_profile: Optional[Dict[str, Any]] = None,
+) -> Tuple[float, Dict[str, Any]]:
+    """在安全区间 [lo, hi] 内将 B-roll 切入点吸附到动作势能峰值（Match on Action），并避开内部硬切点与高抖动甩镜区。"""
+    max_in = hi - need_sec
+    clamped_fb = round(max(lo, min(fallback_in, max_in)) if max_in >= lo else lo, 4)
+    default_centroid = list((action_info or {}).get("visual_centroid") or [0.5, 0.5])
+    if not isinstance(action_info, dict) or max_in < lo + 0.02:
+        return clamped_fb, {
+            "snapped": False,
+            "peak_time_sec": None,
+            "peak_energy": 0.0,
+            "avoided_scene_cut": False,
+            "rejected_shaky_peaks": 0,
+            "visual_centroid": default_centroid,
+        }
+
+    scene_cuts = [float(t) for t in (action_info.get("scene_cuts_sec") or [])]
+
+    def _crosses_cut(t0: float, t1: float) -> bool:
+        return any(t0 + 0.06 < sc < t1 - 0.06 for sc in scene_cuts)
+
+    # 若存在相机运动画像，预先评估基准窗口（通常来自 _pick_smoothest_window），防止把稳态入点吸回甩镜/抖动区
+    base_eval = (
+        _eval_smoothest_window(motion_profile, clamped_fb, min(hi, clamped_fb + need_sec), need_sec)
+        if isinstance(motion_profile, dict)
+        else None
+    )
+
+    def _is_window_shaky(cand_in: float) -> bool:
+        if not isinstance(motion_profile, dict):
+            return False
+        cand_eval = _eval_smoothest_window(motion_profile, cand_in, min(hi, cand_in + need_sec), need_sec)
+        if cand_eval is None:
+            return False
+        _, c_mean, c_max_acc, c_max_spd = cand_eval
+        cand_has_spike = (c_max_acc > 3.5) or (c_max_spd > 15.0) or (c_mean > 2.2)
+        if base_eval is None:
+            return cand_has_spike
+        _, b_mean, b_max_acc, b_max_spd = base_eval
+        base_is_smooth = (b_max_acc <= 3.5) and (b_max_spd <= 15.0) and (b_mean <= 2.2)
+        if base_is_smooth and cand_has_spike:
+            return True
+        if c_mean > max(b_mean * 1.6 + 0.35, 1.5):
+            return True
+        if c_max_acc > max(b_max_acc * 1.6 + 0.8, 2.8):
+            return True
+        if c_max_spd > max(b_max_spd * 1.6 + 2.0, 10.0):
+            return True
+        return False
+
+    rejected_shaky_peaks = 0
+    peaks = [p for p in (action_info.get("action_peaks") or []) if isinstance(p, dict)]
+    for pk in peaks:
+        pt = float(pk.get("time_sec") or 0.0)
+        if pt < lo - 0.02 or pt > hi + 0.02:
+            continue
+        cand_in = round(max(lo, min(max_in, pt - pre_roll_sec)), 4)
+        cand_out = cand_in + need_sec
+        if not (cand_in <= pt <= cand_out + 0.05):
+            continue
+        if _crosses_cut(cand_in, cand_out):
+            continue
+        if _is_window_shaky(cand_in):
+            rejected_shaky_peaks += 1
+            continue
+        return cand_in, {
+            "snapped": True,
+            "peak_time_sec": round(pt, 3),
+            "peak_energy": round(float(pk.get("energy") or 0.0), 4),
+            "avoided_scene_cut": bool(scene_cuts),
+            "rejected_shaky_peaks": rejected_shaky_peaks,
+            "visual_centroid": list(pk.get("centroid") or default_centroid),
+        }
+
+    # 无合适峰值但默认点横跨物理硬切时，滑向最平稳（或最长）的无硬切物理单镜区间
+    if scene_cuts and _crosses_cut(clamped_fb, clamped_fb + need_sec):
+        pts = [lo] + [sc for sc in sorted(scene_cuts) if lo < sc < hi] + [hi]
+        clean_spans = [(a, b) for a, b in zip(pts, pts[1:]) if b - a >= need_sec - 1e-4]
+        if clean_spans:
+            if isinstance(motion_profile, dict):
+                scored_spans = []
+                for a, b in clean_spans:
+                    ev_sp = _eval_smoothest_window(motion_profile, a, b, need_sec)
+                    if ev_sp is not None:
+                        st_sp, m_sp, ma_sp, ms_sp = ev_sp
+                        sp_cost = (100.0 if (ma_sp > 3.5 or ms_sp > 15.0) else 0.0) + m_sp + 0.35 * ma_sp + 0.15 * ms_sp
+                        scored_spans.append((sp_cost, -(b - a), round(max(lo, min(st_sp, b - need_sec)), 4)))
+                    else:
+                        scored_spans.append((1e6, -(b - a), round(max(lo, min(a + 0.04, b - need_sec)), 4)))
+                safe_start = min(scored_spans)[2]
+            else:
+                best_a, best_b = max(clean_spans, key=lambda sp: sp[1] - sp[0])
+                safe_start = round(max(lo, min(best_a + 0.04, best_b - need_sec)), 4)
+            return safe_start, {
+                "snapped": False,
+                "peak_time_sec": None,
+                "peak_energy": 0.0,
+                "avoided_scene_cut": True,
+                "rejected_shaky_peaks": rejected_shaky_peaks,
+                "visual_centroid": default_centroid,
+            }
+
+    return clamped_fb, {
+        "snapped": False,
+        "peak_time_sec": None,
+        "peak_energy": 0.0,
+        "avoided_scene_cut": False,
+        "rejected_shaky_peaks": rejected_shaky_peaks,
+        "visual_centroid": default_centroid,
+    }
+
+
+def infer_clip_visual_centroid(clip: Dict[str, Any], media: Optional[Dict[str, Any]] = None) -> List[float]:
+    """提取单镜视觉重心归一化坐标 [cx, cy]（动作峰值重心 > 眼神锚点 > 人脸中心 > 素材重心 > 居中）。"""
+    raw_c = clip.get("visual_centroid")
+    if isinstance(raw_c, (list, tuple)) and len(raw_c) >= 2:
+        return [round(max(0.0, min(1.0, float(raw_c[0]))), 4), round(max(0.0, min(1.0, float(raw_c[1]))), 4)]
+    m = media or {}
+    eye = m.get("eye_anchor")
+    if isinstance(eye, dict) and (eye.get("cx") is not None or eye.get("eye_cx") is not None):
+        cx = float(eye.get("cx", eye.get("eye_cx", 0.5)))
+        cy = float(eye.get("cy", eye.get("eye_cy", 0.38)))
+        return [round(max(0.0, min(1.0, cx)), 4), round(max(0.0, min(1.0, cy)), 4)]
+    fb = _first_face_bbox(m.get("faces"))
+    if fb:
+        cx = float(fb.get("x", 0.35)) + float(fb.get("w", 0.30)) * 0.5
+        cy = float(fb.get("y", 0.25)) + float(fb.get("h", 0.30)) * 0.38
+        return [round(max(0.0, min(1.0, cx)), 4), round(max(0.0, min(1.0, cy)), 4)]
+    m_c = m.get("visual_centroid")
+    if isinstance(m_c, (list, tuple)) and len(m_c) >= 2:
+        return [round(max(0.0, min(1.0, float(m_c[0]))), 4), round(max(0.0, min(1.0, float(m_c[1]))), 4)]
+    return [0.5, 0.45]
+
+
+def infer_clip_shot_size(clip: Dict[str, Any], media: Optional[Dict[str, Any]] = None) -> str:
+    """推断分镜景别标签，用于景别阶梯平滑度评估。"""
+    explicit = str(clip.get("shot_size") or "").strip().lower()
+    if explicit in SHOT_SCALE_ORDER:
+        return explicit
+    pz = float(clip.get("punch_in_zoom") or 1.0)
+    if pz >= 1.14:
+        return "closeup"
+    m_sz = str((media or {}).get("shot_size") or "").strip().lower()
+    if m_sz in SHOT_SCALE_ORDER:
+        return m_sz
+    return "medium"
+
+
+def compute_eye_trace_and_shot_scale_diagnostics(
+    clips: List[Dict[str, Any]],
+    media_by_mp4: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """计算相邻镜头切换时的 Eye-Trace 视觉重心偏移与景别阶梯平滑度，并回写逐镜诊断字段。"""
+    mbm = media_by_mp4 or {}
+    transitions: List[Dict[str, Any]] = []
+    shifts: List[float] = []
+    smooth_scores: List[float] = []
+    large_jumps = 0
+    jarring_scales = 0
+
+    prev_centroid: Optional[List[float]] = None
+    prev_scale_idx: Optional[int] = None
+    prev_cid = ""
+
+    for idx, c in enumerate(clips):
+        mp = str(c.get("media_path") or "")
+        media = mbm.get(mp)
+        centroid = infer_clip_visual_centroid(c, media)
+        shot_sz = infer_clip_shot_size(c, media)
+        scale_idx = SHOT_SCALE_ORDER.get(shot_sz, 3)
+
+        c["visual_centroid"] = centroid
+        c["shot_size"] = shot_sz
+
+        if idx == 0 or prev_centroid is None or prev_scale_idx is None:
+            c["eye_trace_shift"] = 0.0
+            c["shot_scale_step"] = 0
+            c["scale_smoothness"] = 1.0
+        else:
+            shift = round(math.hypot(centroid[0] - prev_centroid[0], centroid[1] - prev_centroid[1]), 4)
+            step = int(scale_idx - prev_scale_idx)
+            abs_step = abs(step)
+            if abs_step in (1, 2):
+                smooth = 1.0
+                scale_verdict = "smooth"
+            elif abs_step == 0:
+                smooth = 0.78
+                scale_verdict = "hold"
+            else:
+                smooth = round(max(0.15, 1.0 - 0.25 * (abs_step - 1)), 3)
+                scale_verdict = "jarring"
+                jarring_scales += 1
+            if shift > 0.35:
+                large_jumps += 1
+
+            c["eye_trace_shift"] = shift
+            c["shot_scale_step"] = step
+            c["scale_smoothness"] = smooth
+            shifts.append(shift)
+            smooth_scores.append(smooth)
+            transitions.append({
+                "from_clip": prev_cid,
+                "to_clip": str(c.get("clip_id") or f"clip_{idx + 1:03d}"),
+                "eye_trace_shift": shift,
+                "shot_scale_step": step,
+                "scale_smoothness": smooth,
+                "scale_verdict": scale_verdict,
+            })
+
+        prev_centroid = centroid
+        prev_scale_idx = scale_idx
+        prev_cid = str(c.get("clip_id") or f"clip_{idx + 1:03d}")
+
+    return {
+        "transitions": transitions,
+        "transition_count": len(transitions),
+        "mean_eye_trace_shift": round(sum(shifts) / len(shifts), 4) if shifts else 0.0,
+        "max_eye_trace_shift": round(max(shifts), 4) if shifts else 0.0,
+        "large_jump_count": large_jumps,
+        "mean_scale_smoothness": round(sum(smooth_scores) / len(smooth_scores), 4) if smooth_scores else 1.0,
+        "jarring_scale_jumps": jarring_scales,
+    }
 
 
 def detect_script_media_gaps(
@@ -674,13 +1384,27 @@ def _hydrate_vision_semantics(pipeline_dir: Path, items: List[Dict[str, Any]]) -
                 "aligned_start_sec": c.get("aligned_start_sec"),
                 "aligned_end_sec": c.get("aligned_end_sec"),
                 "sentence_ids": list(c.get("sentence_ids") or []),
+                "talking_face_detected": c.get("talking_face_detected"),
+                "mouth_open_var": c.get("mouth_open_var"),
+                "mouth_open_ratio_mean": c.get("mouth_open_ratio_mean"),
+                "mouth_active_frame_ratio": c.get("mouth_active_frame_ratio"),
+                "talking_face_ratio": c.get("talking_face_ratio"),
+                "face_area_ratio": c.get("face_area_ratio"),
+                "shot_size": c.get("shot_size"),
+                "visual_centroid": c.get("visual_centroid"),
             }
             if key not in by_name:
                 by_name[key] = vis_row
             else:
                 cur_row = dict(by_name[key])
-                for fk in ("description", "scene_tags_zh", "scene_labels_source", "scene_group", "aligned_start_sec", "aligned_end_sec", "sentence_ids"):
-                    if not cur_row.get(fk) and vis_row.get(fk) is not None and vis_row.get(fk) != []:
+                for fk in (
+                    "description", "scene_tags_zh", "scene_labels_source", "scene_group",
+                    "aligned_start_sec", "aligned_end_sec", "sentence_ids",
+                    "talking_face_detected", "mouth_open_var", "mouth_open_ratio_mean",
+                    "mouth_active_frame_ratio", "talking_face_ratio", "face_area_ratio",
+                    "shot_size", "visual_centroid",
+                ):
+                    if cur_row.get(fk) in (None, "", []) and vis_row.get(fk) is not None and vis_row.get(fk) != []:
                         cur_row[fk] = vis_row[fk]
                 by_name[key] = cur_row
     scene_meta_p = pipeline_dir / "01_code_scenes" / "scene_meta.json"
@@ -756,6 +1480,13 @@ def _hydrate_vision_semantics(pipeline_dir: Path, items: List[Dict[str, Any]]) -
             m["aligned_end_sec"] = cand.get("aligned_end_sec")
         if not (m.get("sentence_ids") or []) and cand.get("sentence_ids"):
             m["sentence_ids"] = list(cand.get("sentence_ids") or [])
+        for extra_k in (
+            "talking_face_detected", "mouth_open_var", "mouth_open_ratio_mean",
+            "mouth_active_frame_ratio", "talking_face_ratio", "face_area_ratio",
+            "shot_size", "visual_centroid",
+        ):
+            if m.get(extra_k) is None and cand.get(extra_k) is not None:
+                m[extra_k] = cand.get(extra_k)
         if not had_sem and (str(m.get("description") or "").strip() or (m.get("scene_tags_zh") or [])):
             filled += 1
     return filled
@@ -1422,11 +2153,13 @@ def run_step4(
     allow_broll_mismatch: bool = False,
     enforce_broll_gate: bool = False,
     enable_v6_director: bool = False,
+    creative_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     raw_jc = int(j_cut_frames)
     j_cut_frames = 0 if raw_jc <= 0 else max(2, min(4, raw_jc))
     if not style_id:
         style_id = load_style_applied(pipeline_dir)
+    eff_creative_mode = load_creative_mode(pipeline_dir, creative_mode)
 
     manifest = read_json(pipeline_dir / "01_manifest.json")
     audio_events = read_json(pipeline_dir / "03_audio_events.json")
@@ -1454,6 +2187,37 @@ def run_step4(
     else:
         print("[step4] [WARN] 没有可用的画面描述（00_inventory/00_visual_index 缺 description），"
               "B-roll 只能按质量轮转，对位会大面积记 none")
+
+    # 画外音张嘴穿帮硬拦截（高优）：无论是否已被静音(-an)，正面大脸持续张嘴说话镜头一律禁选为画外配音 B-roll
+    talking_broll_rejected: List[Dict[str, Any]] = []
+    talking_blocked_ids: set = set()
+    brolls_clean: List[Dict[str, Any]] = []
+    for _bm in brolls_raw:
+        if _bm.get("role") == "b_roll" and not _bm.get("source_is_code_scene"):
+            _tb_res = detect_talking_broll_face(_bm)
+            if _tb_res.get("blocked"):
+                talking_blocked_ids.add(str(_bm.get("id") or ""))
+                talking_broll_rejected.append({
+                    "clip_id": _bm.get("id"),
+                    "filename": Path(str(_bm.get("source_path") or _bm.get("normalized_mp4") or "")).name,
+                    "media_path": str(_bm.get("normalized_mp4") or ""),
+                    "has_audio": bool(_bm.get("has_audio", False)),
+                    "reject_reason": TALKING_BROLL_REJECT_REASON,
+                    "mouth_open_var": _tb_res.get("mouth_open_var", 0.0),
+                    "mouth_open_ratio_mean": _tb_res.get("mouth_open_ratio_mean", 0.0),
+                    "mouth_active_frame_ratio": _tb_res.get("mouth_active_frame_ratio", 0.0),
+                    "face_area_ratio": _tb_res.get("face_area_ratio", 0.0),
+                    "source": _tb_res.get("source", ""),
+                    "detail": _tb_res.get("detail", ""),
+                })
+                continue
+        brolls_clean.append(_bm)
+    if talking_broll_rejected:
+        print(
+            f"[step4] [GUARD] 画外音张嘴穿帮硬拦截 {len(talking_broll_rejected)} 条 B-roll "
+            f"({TALKING_BROLL_REJECT_REASON}): {[r['filename'] or r['clip_id'] for r in talking_broll_rejected]}"
+        )
+    brolls_raw = brolls_clean
     kinetic_stage_mode = bool(
         style_id and kinetic_choreographer.is_kinetic_stage_style(style_id, enable_v6_director=enable_v6_director)
     )
@@ -1612,7 +2376,9 @@ def run_step4(
     if gram is not None and fast_choreography:
         gram = {**gram, "shot": {**gram["shot"], "p50": contract["median_shot_sec"]}}
     # 镜头预算先算出来：挑切点时要用（目标刀数 / 单镜时长带 / 快切配额 / 开场刀数）
-    shot_budget: Optional[Dict[str, Any]] = plan_shot_budget(total_dur, gram) if gram is not None else None
+    shot_budget: Optional[Dict[str, Any]] = (
+        plan_shot_budget(total_dur, gram, creative_mode=eff_creative_mode) if gram is not None else None
+    )
     grammar_notes: List[str] = []
     kinetic_locked_spans: List[Tuple[float, float]] = [
         (float(g["start_sec"]), float(g["end_sec"]))
@@ -1755,9 +2521,14 @@ def run_step4(
             # 中位用 p50。只拿中位数一个点去拧，等于把「分布」当「常数」，快切和长镜两头都丢了。
             p10_v = float(gram["shot"].get("p10") or med_target * 0.6)
             p90_v = float(gram["shot"].get("p90") or med_target * 1.6)
-            min_shot_gap = max(0.50, p10_v * 0.85)
-            sentence_gap = max(0.50, min(p10_v * 0.90, 6.0))
-            short_cap = max(1.20, min(float(pacing["max_shot_sec"]), p90_v * 1.3))
+            if eff_creative_mode == "editorial":
+                min_shot_gap = max(EDITORIAL_MIN_SHOT_SEC, min(0.85, p10_v * 0.85))
+                sentence_gap = max(EDITORIAL_MIN_SHOT_SEC, min(0.90, p10_v * 0.90))
+                short_cap = min(float(pacing["max_shot_sec"]), EDITORIAL_MAX_SHOT_SEC)
+            else:
+                min_shot_gap = max(0.50, p10_v * 0.85)
+                sentence_gap = max(0.50, min(p10_v * 0.90, 6.0))
+                short_cap = max(1.20, min(float(pacing["max_shot_sec"]), p90_v * 1.3))
         else:
             med_target = max(0.8, float(ab_spec.get("target_median_shot_sec", 1.55)))
             open_cuts = int(ab_spec.get("opening_cuts", pacing["opening_cuts"]))
@@ -2012,10 +2783,10 @@ def run_step4(
         if raw_frame - cut_points[-1]["cut_frame"] >= 12 and total_frames - raw_frame >= 10:
             cut_points.append({"cut_frame": raw_frame, "raw_frame": raw_frame, "event": ev})
 
-    # ── 镜头预算：刀数按风格真值的「总时长/中位镜长」收敛；素材/文案撑不到就如实封顶 ──
+    # ── 镜头预算：replica 模式下刀数按风格真值收敛；editorial 软护栏不按他片 target_shots 强合并完整句 ──
     shot_budget_capped = ""
     shot_budget_note = ""
-    if gram is not None and shot_budget and not (is_code_video_mode and not fast_choreography):
+    if gram is not None and shot_budget and eff_creative_mode != "editorial" and not (is_code_video_mode and not fast_choreography):
         target_shots = int(shot_budget["target_shots"] or 0)
         n_before = len(cut_points)
         if target_shots >= 1 and n_before > target_shots:
@@ -3113,6 +3884,34 @@ def run_step4(
             pass
         return {}
 
+    _action_profile_cache: Dict[str, Dict[str, Any]] = {}
+    _broll_take_meta: Dict[Tuple[str, float, float], Dict[str, Any]] = {}
+
+    def _get_broll_action_profile(item: Dict[str, Any], safe_in: float, safe_out: float) -> Optional[Dict[str, Any]]:
+        if item.get("role") != "b_roll" or item.get("source_is_code_scene"):
+            return None
+        pre = item.get("action_profile")
+        if isinstance(pre, dict) and (pre.get("action_peaks") or pre.get("scene_cuts_sec") or pre.get("visual_centroid")):
+            return pre
+        if isinstance(item.get("action_peaks"), list):
+            return {
+                "backend": "precomputed",
+                "scene_cuts_sec": list(item.get("scene_cuts_sec") or []),
+                "action_peaks": list(item.get("action_peaks") or []),
+                "visual_centroid": list(item.get("visual_centroid") or [0.5, 0.5]),
+            }
+        mp = str(item.get("normalized_mp4") or "")
+        if not mp or not Path(mp).is_file():
+            return None
+        ckey = f"{mp}:{safe_in:.2f}:{safe_out:.2f}"
+        if ckey not in _action_profile_cache:
+            try:
+                _action_profile_cache[ckey] = analyze_broll_action_peaks(mp, lo_sec=safe_in, hi_sec=safe_out)
+            except Exception:
+                _action_profile_cache[ckey] = {}
+        res = _action_profile_cache[ckey]
+        return res if (res.get("action_peaks") or res.get("scene_cuts_sec")) else None
+
     def _broll_take(
         item: Dict[str, Any],
         need_sec: float,
@@ -3160,11 +3959,20 @@ def run_step4(
         floor = max_out_by_mp.get(media_path, 0.0) if secondary_in is None else 0.0
         hint = used_cursors[item["id"]] if secondary_in is None else secondary_in
         profile = item.get("motion_profile") if (secondary_in is None and isinstance(item.get("motion_profile"), dict)) else None
+        action_info = _get_broll_action_profile(item, safe_in, safe_out) if secondary_in is None else None
         forward = [(max(lo, floor), hi) for lo, hi in spans if hi > max(lo, floor) + SOURCE_EPSILON_SEC]
         for lo, hi in forward:
             if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
                 smooth_in = _pick_smoothest_window(profile, lo, hi, need_sec) if profile is not None else None
-                start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
+                base_start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
+                start = base_start
+                if action_info is not None:
+                    snapped_in, snap_meta = snap_broll_in_to_action_peak(
+                        lo, hi, need_sec, base_start, action_info, motion_profile=profile,
+                    )
+                    if snap_meta.get("snapped") or snap_meta.get("avoided_scene_cut"):
+                        start = snapped_in
+                    _broll_take_meta[(str(item["id"]), round(start, 4), round(min(hi, start + need_sec), 4))] = snap_meta
                 return BrollTake(start, min(hi, start + need_sec), hi, reason, True)
         if prefer_short_forward and (not is_code_video_mode) and (not item.get("source_is_code_scene")) and forward:
             lo_f, hi_f = max(forward, key=lambda span: span[1] - span[0])
@@ -3178,7 +3986,15 @@ def run_step4(
         for lo, hi in spans:
             if hi - lo + SOURCE_EPSILON_SEC >= need_sec:
                 smooth_in = _pick_smoothest_window(profile, lo, hi, need_sec) if profile is not None else None
-                start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
+                base_start = max(lo, min(smooth_in if smooth_in is not None else hint, hi - need_sec))
+                start = base_start
+                if action_info is not None:
+                    snapped_in, snap_meta = snap_broll_in_to_action_peak(
+                        lo, hi, need_sec, base_start, action_info, motion_profile=profile,
+                    )
+                    if snap_meta.get("snapped") or snap_meta.get("avoided_scene_cut"):
+                        start = snapped_in
+                    _broll_take_meta[(str(item["id"]), round(start, 4), round(min(hi, start + need_sec), 4))] = snap_meta
                 return BrollTake(start, min(hi, start + need_sec), hi, reason, False)
         # 素材不够覆盖整镜时，优先保留可顺播的最长一段。该源耗尽后只回用干净区间。
         lo, hi = max(forward or spans, key=lambda span: span[1] - span[0])
@@ -3219,7 +4035,11 @@ def run_step4(
         d_pinned_clips = [str(x).strip() for x in (d_act_cur.get("broll_clips") or []) if str(x).strip()] if (d_act_cur and d_act_cur.get("broll_policy") == "allow_verified_broll") else []
         s_kws = list(dict.fromkeys([*d_kws_cur, *(str(k) for k in sent.get("keywords", []))]))
         is_praise = any(cue in s_txt for cue in POSITIVE_PRAISE_CUES)
-        candidates = [m for m in broll_pool if not (forbid_code and m.get("role") == "code_broll")] or broll_pool
+        candidates = [
+            m for m in broll_pool
+            if str(m.get("id") or "") not in talking_blocked_ids
+            and not (forbid_code and m.get("role") == "code_broll")
+        ] or [m for m in broll_pool if str(m.get("id") or "") not in talking_blocked_ids]
         if code_only:
             candidates = [m for m in candidates if m["role"] == "code_broll"]
         if d_pinned_clips and not code_only:
@@ -3306,11 +4126,21 @@ def run_step4(
                 intel_bonus += 4.5
             if raw_proof_names and any(pn and pn in fname_m for pn in raw_proof_names):
                 intel_bonus += 3.0
-            # 景别交替鼓励与反方向运镜防撞墙惩罚
+            # 景别阶梯平滑度与反方向运镜防撞墙惩罚 + Eye-Trace 视觉重心连续加分
             cur_motion = str(m.get("camera_motion") or "static")
             cur_size = str(m.get("shot_size") or "medium")
             motion_pen = 8.0 if (prev_motion, cur_motion) in OPPOSING_MOTION else 0.0
-            size_bonus = 2.0 if (cur_size != prev_shot_size) else 0.0
+            cur_scale_i = SHOT_SCALE_ORDER.get(cur_size.lower(), 3)
+            prev_scale_i = SHOT_SCALE_ORDER.get(str(prev_shot_size or "medium").lower(), 3)
+            scale_step = abs(cur_scale_i - prev_scale_i)
+            size_bonus = 2.0 if scale_step in (1, 2) else (-1.5 if scale_step >= 3 else 0.0)
+            prev_cent = infer_clip_visual_centroid(clips[-1], media_by_mp4.get(prev_media_path)) if clips else [0.5, 0.45]
+            cand_meta_e = _broll_take_meta.get((str(m["id"]), round(takes[m["id"]].start, 4), round(takes[m["id"]].end, 4))) or {}
+            cand_cent = cand_meta_e.get("visual_centroid") or m.get("visual_centroid")
+            eye_trace_bonus = 0.0
+            if isinstance(cand_cent, (list, tuple)) and len(cand_cent) >= 2:
+                et_dist = math.hypot(float(cand_cent[0]) - prev_cent[0], float(cand_cent[1]) - prev_cent[1])
+                eye_trace_bonus = round(max(-1.5, min(2.0, (0.30 - et_dist) * 4.0)), 3)
 
             cont_bonus = 1.5 if m.get("scene_group") == last_group else 0.0
             stab_v = float(m.get("stability_score", 0.8))
@@ -3377,7 +4207,7 @@ def run_step4(
                 if scene_sids or (al_s is not None and al_e is not None):
                     code_align_adj = -12.0
             cont_part = (
-                size_bonus + cont_bonus + stab_bonus + sharp_bonus
+                size_bonus + eye_trace_bonus + cont_bonus + stab_bonus + sharp_bonus
                 + dur_bonus + live_bonus + reuse_adj + code_align_adj
                 - taboo_pen - same_media_pen - exhausted_pen - motion_pen - blur_shake_pen
             )
@@ -3877,7 +4707,8 @@ def run_step4(
             )
             sem_here = sem_of_choice(br, broll_sent, need_sec=seg_dur, agent_choice=forced_choice)
             sem_here["source"] = br_source
-            clips.append({
+            _ap_meta = _broll_take_meta.get((str(br["id"]), round(src_in, 4), round(src_out, 4)))
+            _broll_clip_obj: Dict[str, Any] = {
                 "clip_id": clip_id,
                 "track_role": eff_role,
                 "media_path": br["normalized_mp4"],
@@ -3908,7 +4739,19 @@ def run_step4(
                 "purpose": b_purpose,
                 "sem_match": sem_here,
                 "media_signal": describe_clip(br)[:160],
-            })
+                "shot_size": last_shot_size,
+            }
+            if isinstance(_ap_meta, dict):
+                _broll_clip_obj["action_peak_snap"] = {
+                    "snapped": bool(_ap_meta.get("snapped")),
+                    "peak_time_sec": _ap_meta.get("peak_time_sec"),
+                    "peak_energy": _ap_meta.get("peak_energy", 0.0),
+                    "avoided_scene_cut": bool(_ap_meta.get("avoided_scene_cut")),
+                    "rejected_shaky_peaks": int(_ap_meta.get("rejected_shaky_peaks") or 0),
+                }
+                if _ap_meta.get("visual_centroid"):
+                    _broll_clip_obj["visual_centroid"] = list(_ap_meta["visual_centroid"])
+            clips.append(_broll_clip_obj)
 
     # 跨源文件 A-roll/B-roll 衔接防冻尾：前镜源尾短缺 <=0.35s 且下一镜为不同源文件 A-roll 或有足够余量的 B-roll 时，
     # 由下一镜在句间气口提前进场接盘（严格保持在合法音频事件或 <=4 帧 L-cut 范围内），消灭冻帧拖尾。
@@ -6816,11 +7659,14 @@ def run_step4(
         sem_gate["pass"] = allow_broll_mismatch
     sem_summary["gate"] = sem_gate
 
+    eye_trace_diag = compute_eye_trace_and_shot_scale_diagnostics(clips, media_by_mp4)
+
     edl = {
         "step": "04_build_edl",
         "fps": fps,
         "tight": True,
         "style_id": style_id,
+        "creative_mode": eff_creative_mode,
         "choreography_applied": choreography_applied,
         "edit_profile": edit_profile,
         "canvas": {"width": CANVAS_WIDTH, "height": CANVAS_HEIGHT},
@@ -6862,6 +7708,9 @@ def run_step4(
         "ppt_warning": code_ratio > 0.30,
         "audio_only_masked_count": sum(1 for c in clips if c.get("audio_only_masked")),
         "taboo_blocked_count": taboo_blocked_count,
+        "talking_broll_blocked_count": len(talking_broll_rejected),
+        "talking_broll_rejected": talking_broll_rejected,
+        "eye_trace_diagnostics": eye_trace_diag,
         "deictic_gaps": deictic_gaps,
         "first_frame_density_ok": first_clip_ok,
         "first_3s_visual_changes": first_3s_changes,
@@ -6871,11 +7720,13 @@ def run_step4(
     }
     # 把「实际用的预算 vs 最终跑出来的指标」写进 EDL，下游与门禁都能直接读
     if gram is not None:
-        gate = check_edl(edl, gram)
+        gate = check_edl(edl, gram, creative_mode=eff_creative_mode)
         tgt = gate["targets"]
         act = gate["metrics"]
         edl["edit_grammar"] = {
             "mode": "style",
+            "creative_mode": eff_creative_mode,
+            "soft_guardrail": bool(gate.get("soft_guardrail")),
             "source_ref": gram.get("source_ref"),
             "target": {
                 "shots": tgt.get("shots"),
@@ -6886,7 +7737,8 @@ def run_step4(
                 "longest_cap_sec": tgt.get("longest_cap"),
                 "budget": ({k: shot_budget[k] for k in
                             ("target_shots", "shot_min_sec", "shot_max_sec", "median_sec",
-                             "fast_quota", "opening_cuts", "b_ratio_target", "b_band")}
+                             "fast_quota", "opening_cuts", "b_ratio_target", "b_band",
+                             "creative_mode", "soft_guardrail")}
                            if shot_budget else None),
             },
             "actual": {
@@ -6906,6 +7758,8 @@ def run_step4(
     else:
         edl["edit_grammar"] = {
             "mode": grammar_mode,
+            "creative_mode": eff_creative_mode,
+            "soft_guardrail": eff_creative_mode == "editorial",
             "target": None,
             "actual": {"shots": len(clips)},
             "notes": ["dynamic 模式：不读刀法真值，保留旧行为（逃生门）"] + grammar_notes,
@@ -6976,6 +7830,8 @@ def main() -> None:
     parser.add_argument("--prefer-broll-only", action="store_true", help="打断#3只改画面时可选切换纯B-roll混剪")
     parser.add_argument("--grammar", choices=["style", "dynamic"], default="style",
                         help="style=按风格刀法真值排切点（默认）；dynamic=不读刀法真值，保留旧行为")
+    parser.add_argument("--creative-mode", choices=["replica", "editorial"], default=None,
+                        help="创作模式：replica=100%% 复刻刀法；editorial=edit_grammar 降级为软护栏（默认读 style_spectrum_applied.json 回退 replica）")
     parser.add_argument("--allow-broll-mismatch", action="store_true",
                         help="显式放行 B-roll 语义对位不达标（默认 fail-closed：命中率低或无依据镜头超阈值即退出）")
     args = parser.parse_args()
@@ -6992,6 +7848,7 @@ def main() -> None:
             grammar=args.grammar,
             allow_broll_mismatch=args.allow_broll_mismatch,
             enforce_broll_gate=True,
+            creative_mode=args.creative_mode,
         )
     except BrollSemanticGateError as exc:
         # fail-closed：剪辑表已经写好了（带 gate 账本），但流程以非 0 退出码停下，

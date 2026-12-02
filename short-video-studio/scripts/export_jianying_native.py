@@ -343,15 +343,29 @@ def build_video_material(path: Path, dur_sec: float, root_uuid: str, draft_name:
     return mat, speed
 
 
-def build_video_segment(mat_id: str, speed_id: str, src_in: float, dur: float, tl_start: float) -> Dict[str, Any]:
+def build_video_segment(
+    mat_id: str,
+    speed_id: str,
+    src_in: float,
+    dur: float,
+    tl_start: float,
+    *,
+    render_index: int = 0,
+    track_render_index: int = 0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    transform_x: float = 0.0,
+    transform_y: float = 0.0,
+    volume: float = 1.0,
+) -> Dict[str, Any]:
     return {
         "cartoon": False,
         "clip": {
             "alpha": 1.0,
             "flip": {"horizontal": False, "vertical": False},
             "rotation": 0.0,
-            "scale": {"x": 1.0, "y": 1.0},
-            "transform": {"x": 0.0, "y": 0.0},
+            "scale": {"x": round(float(scale_x), 4), "y": round(float(scale_y), 4)},
+            "transform": {"x": round(float(transform_x), 4), "y": round(float(transform_y), 4)},
         },
         "common_keyframes": [],
         "enable_adjust": True,
@@ -372,9 +386,9 @@ def build_video_segment(mat_id: str, speed_id: str, src_in: float, dur: float, t
         "is_placeholder": False,
         "is_tone_modify": False,
         "keyframe_refs": [],
-        "last_nonzero_volume": 1.0,
+        "last_nonzero_volume": float(volume if volume > 0 else 1.0),
         "material_id": mat_id,
-        "render_index": 0,
+        "render_index": int(render_index),
         "responsive_layout": {"enable": False, "horizontal_pos_layout": 0, "target_follow": False, "vertical_pos_layout": 0},
         "render_timerange": {},
         "reverse": False,
@@ -385,11 +399,62 @@ def build_video_segment(mat_id: str, speed_id: str, src_in: float, dur: float, t
         "template_id": "",
         "template_scene": "default",
         "track_attribute": 0,
-        "track_render_index": 0,
-        "uniform_scale": {"on": True, "value": 1.0},
+        "track_render_index": int(track_render_index),
+        "uniform_scale": {"on": True, "value": round(float(scale_x), 4)},
         "visible": True,
-        "volume": 1.0,
+        "volume": float(volume),
     }
+
+
+def _apply_cutout_matting(mat: Dict[str, Any], pip_cfg: Dict[str, Any]) -> None:
+    """为 layered_cutout_over_broll 前景人像素材挂载剪映原生智能人像抠像属性（零隐私路径）。"""
+    outline_px = int(pip_cfg.get("outline_px") or 0)
+    outline_hex = str(pip_cfg.get("outline_hex") or "#FFFFFF")[:7]
+    strokes: List[Dict[str, Any]] = []
+    if outline_px > 0:
+        strokes.append({
+            "color": [*_hex_to_rgb01(outline_hex), 1.0],
+            "resource_name": "matting_stroke",
+            "adjust_params": [
+                {"name": "effects_adjust_size", "value": round(min(1.0, outline_px / 30.0), 4)},
+            ],
+        })
+    mat["matting"] = {
+        "custom_matting_id": "",
+        "enable_matting_stroke": bool(outline_px > 0),
+        "expansion": 0,
+        "feather": 0,
+        "flag": 2,
+        "has_use_quick_brush": False,
+        "has_use_quick_eraser": False,
+        "interactiveTime": [],
+        "path": "",
+        "reverse": False,
+        "strokes": strokes,
+    }
+
+
+def _is_behind_person_element(
+    el: Dict[str, Any],
+    layered_spans: List[Tuple[float, float]],
+    st: float,
+    en: float,
+) -> bool:
+    """按 behind_person / z_order 判定展示字/花字是否应夹在底层 B-roll 与前景抠像人像之间。"""
+    z_layer = str(el.get("z_layer") or "").strip().lower()
+    if z_layer == "foreground":
+        return False
+    if z_layer == "behind_person" or el.get("behind_person") is True:
+        return True
+    raw_zo = el.get("z_order")
+    if isinstance(raw_zo, str) and raw_zo.strip().lower() == "behind_person":
+        return True
+    if isinstance(raw_zo, (int, float)) and not isinstance(raw_zo, bool):
+        if 0 < float(raw_zo) < 30:
+            return True
+    if layered_spans and str(el.get("kind") or "") == "center_burst_title":
+        return any(min(en, le) - max(st, ls) > 0.04 for ls, le in layered_spans)
+    return False
 
 
 def build_audio_material(path: Path, dur_sec: float, root_uuid: str, name: str, category: str) -> Dict[str, Any]:
@@ -464,30 +529,41 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     root_uuid = _uid()
     total_sec = float(edl.get("total_duration_sec") or 0.0)
 
-    # 视频轨（单调微秒游标对齐：消除独立 round(..., 4) 导致的 100us 舍入重叠）
+    # 视频轨（单调微秒游标对齐；完整支持 layered_cutout_over_broll：主轨放底层 B-roll，独立叠加轨放带抠像属性前景人像）
     video_mats: List[Dict[str, Any]] = []
     speeds: List[Dict[str, Any]] = []
     video_segs: List[Dict[str, Any]] = []
+    fg_cutout_segs: List[Dict[str, Any]] = []
+    layered_spans: List[Tuple[float, float]] = []
     media_seen: Dict[str, str] = {}
+    used_dst_names: set = set()
     media_phys_dur_us: Dict[str, int] = {}
+
+    def _stage_video_file(src_path: Path) -> Tuple[str, int]:
+        src_key = str(src_path)
+        if src_key not in media_seen:
+            cand_name = src_path.name
+            if cand_name in used_dst_names:
+                cand_name = f"{src_path.stem}_{len(media_seen) + 1}{src_path.suffix}"
+            used_dst_names.add(cand_name)
+            dst = draft_dir / "materials" / "video" / cand_name
+            if not dst.exists():
+                shutil.copy2(src_path, dst)
+            media_seen[src_key] = cand_name
+        if src_key not in media_phys_dur_us:
+            phys_sec = 0.0
+            try:
+                phys_sec = float(media_duration_sec(ffprobe_media(src_path)) or 0.0)
+            except Exception:
+                phys_sec = 0.0
+            media_phys_dur_us[src_key] = _us(phys_sec) if phys_sec > 0.0 else 0
+        return media_seen[src_key], media_phys_dur_us[src_key]
+
     prev_end_us = 0
     for clip in edl.get("clips") or []:
         src = Path(str(clip.get("media_path") or ""))
         if not src.is_file():
             continue
-        src_key = str(src)
-        if src_key not in media_seen:
-            dst = draft_dir / "materials" / "video" / src.name
-            if not dst.exists():
-                shutil.copy2(src, dst)
-            media_seen[src_key] = dst.name
-        if src_key not in media_phys_dur_us:
-            phys_sec = 0.0
-            try:
-                phys_sec = float(media_duration_sec(ffprobe_media(src)) or 0.0)
-            except Exception:
-                phys_sec = 0.0
-            media_phys_dur_us[src_key] = _us(phys_sec) if phys_sec > 0.0 else 0
         tl_in = float(clip.get("timeline_in_sec") or 0.0)
         raw_dur = float(clip.get("duration_sec") or 0.0)
         tl_out = float(clip.get("timeline_out_sec") if clip.get("timeline_out_sec") is not None else (tl_in + raw_dur))
@@ -495,28 +571,88 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         tl_out_us = max(tl_in_us + 1, _us(tl_out))
         dur_us = tl_out_us - tl_in_us
         dur = dur_us / US
-        phys_dur_us = media_phys_dur_us[src_key]
-        if phys_dur_us <= 0:
-            src_dur_fb = float(clip.get("source_duration_sec") or 0.0)
-            phys_dur_us = _us(src_dur_fb) if src_dur_fb > 0.0 else dur_us
-        mat, spd = build_video_material(draft_dir / "materials" / "video" / media_seen[src_key], phys_dur_us / US, root_uuid, proj_name)
-        mat["duration"] = phys_dur_us
-        video_mats.append(mat)
-        speeds.append(spd)
-        vseg = build_video_segment(
-            mat["id"], spd["id"],
-            float(clip.get("source_in_sec") or 0.0), dur, tl_in_us / US,
-        )
-        vseg["source_timerange"]["duration"] = dur_us
-        vseg["target_timerange"]["start"] = tl_in_us
-        vseg["target_timerange"]["duration"] = dur_us
-        video_segs.append(vseg)
+
+        pip_cfg = clip.get("pip_layout") if isinstance(clip.get("pip_layout"), dict) else {}
+        is_layered = str(pip_cfg.get("mode") or "") == "layered_cutout_over_broll"
+        sec_path_str = str(pip_cfg.get("secondary_media_path") or "") if is_layered else ""
+        sec_path = Path(sec_path_str) if sec_path_str else None
+        if is_layered and sec_path is not None and sec_path.is_file():
+            # 1) 主视频轨（render_index=0）放底层 B-roll
+            bg_name, bg_phys_us = _stage_video_file(sec_path)
+            if bg_phys_us <= 0:
+                bg_phys_us = max(dur_us, _us(float(pip_cfg.get("secondary_out_sec") or 0.0)))
+            bg_mat, bg_spd = build_video_material(draft_dir / "materials" / "video" / bg_name, bg_phys_us / US, root_uuid, proj_name)
+            bg_mat["duration"] = bg_phys_us
+            video_mats.append(bg_mat)
+            speeds.append(bg_spd)
+            bg_seg = build_video_segment(
+                bg_mat["id"], bg_spd["id"],
+                float(pip_cfg.get("secondary_in_sec") or 0.0), dur, tl_in_us / US,
+                render_index=0, track_render_index=0, volume=0.0,
+            )
+            bg_seg["source_timerange"]["duration"] = dur_us
+            bg_seg["target_timerange"]["start"] = tl_in_us
+            bg_seg["target_timerange"]["duration"] = dur_us
+            video_segs.append(bg_seg)
+
+            # 2) 独立叠加视频轨（render_index=20 > behind_person_text 10 > bg 0）放带抠像属性的前景 A-roll 人像层
+            fg_name, fg_phys_us = _stage_video_file(src)
+            if fg_phys_us <= 0:
+                src_dur_fb = float(clip.get("source_duration_sec") or 0.0)
+                fg_phys_us = _us(src_dur_fb) if src_dur_fb > 0.0 else dur_us
+            fg_mat, fg_spd = build_video_material(draft_dir / "materials" / "video" / fg_name, fg_phys_us / US, root_uuid, proj_name)
+            fg_mat["duration"] = fg_phys_us
+            _apply_cutout_matting(fg_mat, pip_cfg)
+            video_mats.append(fg_mat)
+            speeds.append(fg_spd)
+            raw_scale = pip_cfg.get("fg_scale")
+            raw_tx = pip_cfg.get("fg_transform_x")
+            raw_ty = pip_cfg.get("fg_transform_y")
+            fg_scale = max(0.35, min(1.65, float(raw_scale) if raw_scale is not None else 1.2))
+            fg_tx = max(-0.6, min(0.6, float(raw_tx) if raw_tx is not None else 0.0))
+            fg_ty = max(-0.6, min(0.4, float(raw_ty) if raw_ty is not None else -0.10))
+            fg_seg = build_video_segment(
+                fg_mat["id"], fg_spd["id"],
+                float(clip.get("source_in_sec") or 0.0), dur, tl_in_us / US,
+                render_index=20, track_render_index=1,
+                scale_x=fg_scale, scale_y=fg_scale,
+                transform_x=fg_tx, transform_y=fg_ty,
+                volume=1.0,
+            )
+            fg_seg["source_timerange"]["duration"] = dur_us
+            fg_seg["target_timerange"]["start"] = tl_in_us
+            fg_seg["target_timerange"]["duration"] = dur_us
+            fg_cutout_segs.append(fg_seg)
+            layered_spans.append((tl_in_us / US, tl_out_us / US))
+        else:
+            dst_name, phys_dur_us = _stage_video_file(src)
+            if phys_dur_us <= 0:
+                src_dur_fb = float(clip.get("source_duration_sec") or 0.0)
+                phys_dur_us = _us(src_dur_fb) if src_dur_fb > 0.0 else dur_us
+            mat, spd = build_video_material(draft_dir / "materials" / "video" / dst_name, phys_dur_us / US, root_uuid, proj_name)
+            mat["duration"] = phys_dur_us
+            video_mats.append(mat)
+            speeds.append(spd)
+            vseg = build_video_segment(
+                mat["id"], spd["id"],
+                float(clip.get("source_in_sec") or 0.0), dur, tl_in_us / US,
+                render_index=0, track_render_index=0,
+            )
+            vseg["source_timerange"]["duration"] = dur_us
+            vseg["target_timerange"]["start"] = tl_in_us
+            vseg["target_timerange"]["duration"] = dur_us
+            video_segs.append(vseg)
         prev_end_us = tl_out_us
 
-    # 字幕轨 / 动态花字舞台多轨（真文字，可编辑）
+    has_layered_cutout = bool(fg_cutout_segs)
+    fg_text_render_idx = 30 if has_layered_cutout else 0
+    behind_text_render_idx = 10
+
+    # 字幕轨 / 动态花字舞台多轨（真文字，可编辑；支持 behind_person / z_order 夹在背景与前景人像之间）
     texts: List[Dict[str, Any]] = []
     sub_segs: List[Dict[str, Any]] = []
     ks_lanes_segs: Dict[int, List[Dict[str, Any]]] = {}
+    ks_behind_lanes_segs: Dict[int, List[Dict[str, Any]]] = {}
     ks_block = pkg.get("kinetic_stage") or {}
     if ks_block.get("enabled") and ks_block.get("items"):
         from render_template_overlays import kinetic_item_paint
@@ -572,7 +708,12 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
                     "pillar_badge": 0.05, "concept_card": 0.14, "semantic_diagram_card": 0.18, "editorial_ticker": 0.035,
                 }.get(variant, 0.075)
             texts.append(mat)
-            ks_lanes_segs.setdefault(lane, []).append(seg)
+            if has_layered_cutout and _is_behind_person_element(kit, layered_spans, kst, ken):
+                seg["render_index"] = behind_text_render_idx
+                ks_behind_lanes_segs.setdefault(lane, []).append(seg)
+            else:
+                seg["render_index"] = fg_text_render_idx
+                ks_lanes_segs.setdefault(lane, []).append(seg)
     else:
         for row in subs.get("entries") or []:
             if row.get("suppressed"):
@@ -584,12 +725,14 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
             if en <= st:
                 continue
             mat, seg = build_text_material(text, sub_spec, start_sec=st, end_sec=en)
+            seg["render_index"] = fg_text_render_idx
             texts.append(mat)
             sub_segs.append(seg)
 
-    # 花字轨（同样保留为文字素材）
+    # 花字轨（同样保留为文字素材；behind_person / z_order 元素排在 bg=0 与 fg_cutout=20 之间的 render_index=10）
     flower_texts: List[Dict[str, Any]] = []
     flower_segs: List[Dict[str, Any]] = []
+    behind_flower_segs: List[Dict[str, Any]] = []
     fps = int(edl.get("fps") or DEFAULT_FPS)
     for el in pkg.get("visual_elements") or []:
         label = str(el.get("text_or_asset") or "").strip()
@@ -607,7 +750,12 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
             stroke_hex=str(el.get("stroke_hex") or "") or None,
         )
         flower_texts.append(mat)
-        flower_segs.append(seg)
+        if _is_behind_person_element(el, layered_spans, st, en):
+            seg["render_index"] = behind_text_render_idx
+            behind_flower_segs.append(seg)
+        else:
+            seg["render_index"] = fg_text_render_idx
+            flower_segs.append(seg)
 
     # 音频轨：人声母带 / BGM / 音效（存在才挂）
     # 三端同源：走 common.resolve_audio_stems()，优先 08_voice_master / 08_bgm_ducked / 08_sfx_master，
@@ -640,8 +788,17 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         audio_tracks.append([build_audio_segment(mat["id"], dur, 0.0, 1.0)])
 
     tracks: List[Dict[str, Any]] = []
+    # 严格按 render_index 升序铺轨：主视频底图(0) -> 人后展示字/花字(10) -> 前景抠像叠加人像视频(20) -> 常规前景文字/字幕(30) -> 音频轨
     if video_segs:
         tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": True, "name": "", "segments": video_segs, "type": "video"})
+    if behind_flower_segs:
+        tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": "behind_person_text", "segments": behind_flower_segs, "type": "text"})
+    for lane in sorted(ks_behind_lanes_segs.keys()):
+        segs_bl = ks_behind_lanes_segs[lane]
+        if segs_bl:
+            tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": f"kinetic_behind_T{lane}", "segments": segs_bl, "type": "text"})
+    if fg_cutout_segs:
+        tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": False, "name": "layered_cutout_fg", "segments": fg_cutout_segs, "type": "video"})
     for segs in (sub_segs, flower_segs):
         if segs:
             tracks.append({"attribute": 0, "flag": 0, "id": _uid(), "is_default_name": True, "name": "", "segments": segs, "type": "text"})
@@ -793,15 +950,19 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         "4. 版式参数（字号/描边/底框/位置）按源草稿实测写入，改字不会跑版。",
         "",
         f"风格：{style_id}  {entry.get('style_name_cn', '')}",
-        f"时长：{total_sec:.2f}s  画面段：{len(video_segs)}  字幕条：{len(sub_segs)}  花字条：{len(flower_segs)}  音轨：{len(audios)}",
+        f"时长：{total_sec:.2f}s  画面段：{len(video_segs)}  "
+        + (f"分层抠像：{len(fg_cutout_segs)}  " if fg_cutout_segs else "")
+        + f"字幕条：{len(sub_segs)}  花字条：{len(flower_segs) + len(behind_flower_segs)}  音轨：{len(audios)}",
     ]) + "\n"
     (draft_dir / "README_原生草稿使用说明.txt").write_text(readme, encoding="utf-8")
 
-    ks_count = sum(len(v) for v in ks_lanes_segs.values())
+    ks_count = sum(len(v) for v in ks_lanes_segs.values()) + sum(len(v) for v in ks_behind_lanes_segs.values())
+    total_flower_count = len(flower_segs) + len(behind_flower_segs)
+    behind_text_count = len(behind_flower_segs) + sum(len(v) for v in ks_behind_lanes_segs.values())
     if ks_count > 0:
-        export_msg = f"原生剪映草稿导出成功：{len(video_segs)} 段画面 / {ks_count} 条动态花字（{len(ks_lanes_segs)} 轨可编辑），文字可编辑。"
+        export_msg = f"原生剪映草稿导出成功：{len(video_segs)} 段画面 / {ks_count} 条动态花字（{len(ks_lanes_segs) + len(ks_behind_lanes_segs)} 轨可编辑），文字可编辑。"
     else:
-        export_msg = f"原生剪映草稿导出成功：{len(video_segs)} 段画面 / {len(sub_segs)} 条字幕 / {len(flower_segs)} 条花字，文字可编辑。"
+        export_msg = f"原生剪映草稿导出成功：{len(video_segs)} 段画面 / {len(sub_segs)} 条字幕 / {total_flower_count} 条花字，文字可编辑。"
 
     status = {
         "status": "success",
@@ -813,10 +974,12 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         "style_id": style_id,
         "counts": {
             "video_segments": len(video_segs),
+            "layered_cutout_segments": len(fg_cutout_segs),
             "subtitle_segments": len(sub_segs),
-            "flower_segments": len(flower_segs),
+            "flower_segments": total_flower_count,
+            "behind_person_text_segments": behind_text_count,
             "kinetic_stage_segments": ks_count,
-            "kinetic_stage_tracks": len(ks_lanes_segs),
+            "kinetic_stage_tracks": len(ks_lanes_segs) + len(ks_behind_lanes_segs),
             "audio_tracks": len(audios),
         },
         "source_font_family": sub_spec.get("source_font_family") or sub_spec.get("font_family"),

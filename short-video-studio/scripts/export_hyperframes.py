@@ -163,10 +163,38 @@ def _stage_font(font_path: Optional[str], fonts_dir: Path) -> Optional[Tuple[str
     return f"media/fonts/{src.name}", fmt
 
 
-def _build_video_clips(pipeline: Path, draft: Path, edl: dict, fps: int, total: float,
-                       prepared_segments: bool) -> tuple[list[str], list[dict]]:
-    clips = []
-    items = []
+def _stage_source_file(
+    src_path: Path,
+    draft: Path,
+    sources: dict[str, str],
+    subdir: str = "sources",
+    prefix: str = "source",
+) -> str:
+    key = str(src_path)
+    if key in sources:
+        return sources[key]
+    ext = src_path.suffix.lower() or ".mp4"
+    dst = draft / "media" / subdir / f"{prefix}_{len(sources) + 1:03d}{ext}"
+    link_or_copy(src_path, dst)
+    url = _asset_url(dst, draft)
+    sources[key] = url
+    return url
+
+
+def _build_video_clips(
+    pipeline: Path,
+    draft: Path,
+    edl: dict,
+    fps: int,
+    total: float,
+    prepared_segments: bool,
+    *,
+    fg_track_index: int = 2,
+) -> tuple[list[str], list[str], list[dict], list[tuple[float, float]]]:
+    bg_clips: list[str] = []
+    fg_clips: list[str] = []
+    items: list[dict] = []
+    layered_spans: list[tuple[float, float]] = []
     color_path = pipeline / "07_color_plan.json"
     color = read_json(color_path) if color_path.is_file() else {}
     by_clip = {plan["clip_id"]: plan.get("vf_filter") for plan in color.get("clip_plans", [])
@@ -181,6 +209,7 @@ def _build_video_clips(pipeline: Path, draft: Path, edl: dict, fps: int, total: 
     if old_manifest.is_file():
         old_sources = {item["id"]: item for item in read_json(old_manifest).get("video", [])}
     sources: dict[str, str] = {}
+    mask_sources: dict[str, str] = {}
     ffmpeg = find_bin("ffmpeg")
 
     for index, shot in enumerate(edl.get("clips", []), 1):
@@ -196,12 +225,149 @@ def _build_video_clips(pipeline: Path, draft: Path, edl: dict, fps: int, total: 
         source_length = float(shot.get("source_out_sec", trim + length)) - trim
         vf = shot.get("color_filter") or by_clip.get(cid)
         pip_cfg = shot.get("pip_layout") if isinstance(shot.get("pip_layout"), dict) else None
+        pip_mode_str = str((pip_cfg or {}).get("mode") or "none")
+
+        # 三层合成（layered_cutout_over_broll）：独立导出底层 B-roll (z-index:10) + 顶层前景人像抠像层 (z-index:30)
+        sec_path_str = str((pip_cfg or {}).get("secondary_media_path") or "")
+        sec_source = Path(sec_path_str) if sec_path_str else None
+        is_layered = (
+            pip_mode_str == "layered_cutout_over_broll"
+            and sec_source is not None
+            and sec_source.is_file()
+            and source.is_file()
+        )
+        if is_layered:
+            assert pip_cfg is not None and sec_source is not None
+            bg_url = _stage_source_file(sec_source, draft, sources, subdir="sources", prefix="source")
+            bg_in = max(0.0, float(pip_cfg.get("secondary_in_sec") or 0.0))
+            bg_out = float(pip_cfg.get("secondary_out_sec") or (bg_in + length))
+            bg_label = f"分镜 {index:02d} 底图"
+            bg_attrs = _attrs(
+                id=stable_id,
+                class_="clip picture layered-bg",
+                src=bg_url,
+                style="z-index:10;",
+                data_start=f"{start:.4f}",
+                data_duration=f"{length:.4f}",
+                data_media_start=f"{bg_in:.4f}",
+                data_track_index=0,
+                data_label=bg_label,
+                data_pip_mode=pip_mode_str,
+                data_layer_role="background_broll",
+                data_z_index="10",
+            )
+            bg_clips.append(f'    <video {bg_attrs} muted playsinline preload="metadata"></video>')
+            items.append({
+                "id": stable_id,
+                "label": bg_label,
+                "src": bg_url,
+                "original_src": bg_url,
+                "original_in_sec": bg_in,
+                "original_out_sec": bg_out,
+                "start_sec": start,
+                "duration_sec": length,
+                "baked_picture": False,
+                "pip_mode": pip_mode_str,
+                "layer_role": "background_broll",
+                "z_index": 10,
+            })
+
+            # 顶层前景人像抠像层（z-index:30）：支持透明通道前景视频 / 蒙版 PNG 资产 / 定位缩放属性
+            alpha_video_str = str(pip_cfg.get("cutout_alpha_media_path") or "")
+            alpha_video_p = Path(alpha_video_str) if alpha_video_str else None
+            if alpha_video_p is not None and alpha_video_p.is_file():
+                fg_url = _stage_source_file(alpha_video_p, draft, sources, subdir="sources", prefix="cutout_fg")
+                mask_mode = "alpha_video"
+                fg_media_start = 0.0 if pip_cfg.get("cutout_alpha_is_trimmed") else trim
+            else:
+                fg_url = _stage_source_file(source, draft, sources, subdir="sources", prefix="source")
+                mask_mode = "portrait_alpha"
+                fg_media_start = trim
+
+            raw_scale = pip_cfg.get("fg_scale")
+            raw_tx = pip_cfg.get("fg_transform_x")
+            raw_ty = pip_cfg.get("fg_transform_y")
+            fg_scale = max(0.35, min(1.65, float(raw_scale) if raw_scale is not None else 1.2))
+            fg_tx = max(-0.6, min(0.6, float(raw_tx) if raw_tx is not None else 0.0))
+            fg_ty = max(-0.6, min(0.4, float(raw_ty) if raw_ty is not None else -0.10))
+            tx_pct = round(fg_tx * 50.0, 2) or 0.0
+            # 剪映 y 轴向上为正，CSS 向下为正：y_css = -fg_ty * 50%
+            ty_pct = round(-fg_ty * 50.0, 2) or 0.0
+            outline_px = int(pip_cfg.get("outline_px") or 0)
+            outline_hex = str(pip_cfg.get("outline_hex") or "#FFFFFF")[:7]
+
+            style_parts = [
+                "z-index:30;",
+                f"transform:translate({tx_pct:.2f}%, {ty_pct:.2f}%) scale({fg_scale:.4f});",
+                "transform-origin:50% 50%;",
+            ]
+            mask_url: Optional[str] = None
+            mask_path_str = str(pip_cfg.get("cutout_mask_path") or "")
+            mask_path = Path(mask_path_str) if mask_path_str else None
+            if mask_path is not None and mask_path.is_file():
+                mask_url = _stage_source_file(mask_path, draft, mask_sources, subdir="masks", prefix="mask")
+                mask_mode = "alpha_mask"
+                style_parts.append(
+                    f"mask-image:url({mask_url});-webkit-mask-image:url({mask_url});"
+                    "mask-size:cover;-webkit-mask-size:cover;mask-mode:luminance;"
+                )
+            if outline_px > 0:
+                style_parts.append(f"filter:drop-shadow(0 0 {outline_px}px {outline_hex});")
+
+            fg_id = f"{stable_id}-fg"
+            fg_label = f"分镜 {index:02d} 人像前景"
+            fg_attr_kwargs: Dict[str, Any] = dict(
+                id=fg_id,
+                class_="clip layered-fg",
+                src=fg_url,
+                style="".join(style_parts),
+                data_start=f"{start:.4f}",
+                data_duration=f"{length:.4f}",
+                data_media_start=f"{fg_media_start:.4f}",
+                data_track_index=fg_track_index,
+                data_label=fg_label,
+                data_pip_mode=pip_mode_str,
+                data_layer_role="foreground_cutout",
+                data_z_index="30",
+                data_cutout="true",
+                data_alpha_channel="true",
+                data_mask_mode=mask_mode,
+                data_fg_scale=f"{fg_scale:.4f}",
+                data_fg_tx=f"{fg_tx:.4f}",
+                data_fg_ty=f"{fg_ty:.4f}",
+            )
+            if mask_url:
+                fg_attr_kwargs["data_mask_src"] = mask_url
+            fg_attrs = _attrs(**fg_attr_kwargs)
+            fg_clips.append(f'    <video {fg_attrs} muted playsinline preload="metadata"></video>')
+            items.append({
+                "id": fg_id,
+                "label": fg_label,
+                "src": fg_url,
+                "original_src": fg_url,
+                "original_in_sec": fg_media_start,
+                "original_out_sec": shot.get("source_out_sec"),
+                "start_sec": start,
+                "duration_sec": length,
+                "baked_picture": False,
+                "pip_mode": pip_mode_str,
+                "layer_role": "foreground_cutout",
+                "z_index": 30,
+                "cutout": True,
+                "alpha_channel": True,
+                "mask_mode": mask_mode,
+                "mask_src": mask_url,
+                "fg_scale": fg_scale,
+                "fg_transform_x": fg_tx,
+                "fg_transform_y": fg_ty,
+            })
+            layered_spans.append((start, end))
+            continue
+
         needs_bake = bool(vf or shot.get("ken_burns") or shot.get("vf_extra") or pip_cfg or source_length < length - 0.01)
         original_url = sources.get(media_path)
         if not original_url and source.is_file():
-            original = draft / "media" / "sources" / f"source_{len(sources) + 1:03d}{source.suffix.lower()}"
-            link_or_copy(source, original)
-            original_url = sources[media_path] = _asset_url(original, draft)
+            original_url = _stage_source_file(source, draft, sources, subdir="sources", prefix="source")
         if not original_url:
             old_source = old_sources.get(stable_id, {}).get("original_src")
             original = pipeline / "hyperframes_draft" / str(old_source or "")
@@ -256,18 +422,17 @@ def _build_video_clips(pipeline: Path, draft: Path, edl: dict, fps: int, total: 
             active, media_start = original_url, trim
 
         label = f"分镜 {index:02d}"
-        pip_mode_str = str((pip_cfg or {}).get("mode") or "none")
         attrs = _attrs(id=stable_id, class_="clip picture", src=active, data_start=f"{start:.4f}",
                        data_duration=f"{length:.4f}", data_media_start=f"{media_start:.4f}",
                        data_track_index=0, data_label=label, data_pip_mode=pip_mode_str)
-        clips.append(f"    <video {attrs} muted playsinline preload=\"metadata\"></video>")
+        bg_clips.append(f"    <video {attrs} muted playsinline preload=\"metadata\"></video>")
         items.append({"id": stable_id, "label": label, "src": active, "original_src": original_url,
                       "original_in_sec": trim, "original_out_sec": shot.get("source_out_sec"),
                       "start_sec": start, "duration_sec": length, "baked_picture": needs_bake,
                       "pip_mode": pip_mode_str})
-    if not clips:
+    if not bg_clips:
         raise ValueError("HyperFrames 工程没有视频分镜")
-    return clips, items
+    return bg_clips, fg_clips, items, layered_spans
 
 
 def _position(bbox: dict, zone: dict, fallback: tuple[int, int], width: int, height: int) -> str:
@@ -275,8 +440,43 @@ def _position(bbox: dict, zone: dict, fallback: tuple[int, int], width: int, hei
     return f"left:{x}px;top:{y}px;width:{width}px;height:{height}px;"
 
 
-def _build_graphics(draft: Path, package: dict, fps: int, total: float, style_id: str) -> tuple[list[str], int]:
+def _resolve_graphic_z_index(
+    elem: dict,
+    layered_spans: list[tuple[float, float]],
+    start: float,
+    end: float,
+) -> tuple[int, str]:
+    """按 behind_person / z_order / 分层重叠判定中间信息/花字层 z-index（夹层为 20，显式前景为 35）。"""
+    z_layer = str(elem.get("z_layer") or "").strip().lower()
+    if z_layer == "foreground":
+        return (35 if layered_spans else 20), "foreground"
+    if z_layer == "behind_person" or elem.get("behind_person") is True:
+        return 20, "behind_person"
+    raw_zo = elem.get("z_order")
+    if isinstance(raw_zo, str) and raw_zo.strip().lower() == "behind_person":
+        return 20, "behind_person"
+    if isinstance(raw_zo, (int, float)) and not isinstance(raw_zo, bool):
+        zi = int(round(float(raw_zo)))
+        if 10 < zi < 30:
+            return 20, "behind_person"
+        if zi >= 30:
+            return min(39, zi), "foreground"
+    if layered_spans and any(min(end, le) - max(start, ls) > 0.04 for ls, le in layered_spans):
+        return 20, "behind_person"
+    return 20, "mid_graphics"
+
+
+def _build_graphics(
+    draft: Path,
+    package: dict,
+    fps: int,
+    total: float,
+    style_id: str,
+    *,
+    layered_spans: Optional[list[tuple[float, float]]] = None,
+) -> tuple[list[str], int]:
     elems = list(package.get("visual_elements") or [])
+    l_spans = list(layered_spans or [])
     pal = _resolve_packaging_palette(style_id)
     def color(name: str) -> str:
         return "#" + "".join(f"{part:02x}" for part in pal[name])
@@ -293,10 +493,13 @@ def _build_graphics(draft: Path, package: dict, fps: int, total: float, style_id
         bbox = elem.get("final_bbox") or elem.get("bbox") or {}
         width = max(1, min(SAFE_ZONE["x_max"] - SAFE_ZONE["x_min"], int(bbox.get("w") or 400)))
         height = max(1, min(SAFE_ZONE["y_max"] - SAFE_ZONE["y_min"], int(bbox.get("h") or 100)))
-        pos = _position(bbox, SAFE_ZONE, (88, 210), width, height)
+        z_idx, z_role = _resolve_graphic_z_index(elem, l_spans, start, end)
+        pos = _position(bbox, SAFE_ZONE, (88, 210), width, height) + f"z-index:{z_idx};"
         cid = f"graphics-{index:03d}-{_safe_id(str(elem.get('id') or 'item'))}"
         attrs = _attrs(id=cid, data_start=f"{start:.4f}", data_duration=f"{end-start:.4f}",
-                       data_track_index=1, data_track_kind="graphics", data_label=f"包装 {index:02d}")
+                       data_track_index=1, data_track_kind="graphics", data_label=f"包装 {index:02d}",
+                       data_z_layer=z_role, data_z_index=str(z_idx))
+        extra_cls = " graphic-behind-person" if z_role == "behind_person" else ""
         is_image_asset = bool(
             raw_img_ref
             or (image.suffix.lower() in {".svg", ".png", ".jpg", ".jpeg", ".webp"} and image.is_file())
@@ -306,7 +509,7 @@ def _build_graphics(draft: Path, package: dict, fps: int, total: float, style_id
                 raise FileNotFoundError(f"缺少包装素材 {image}")
             out = draft / "media" / "overlays" / f"graphic_{index:03d}{image.suffix.lower()}"
             link_or_copy(image, out)
-            built.append(f'    <img {attrs} class="clip graphic-image" style="{pos}" src="{_asset_url(out, draft)}" alt="">')
+            built.append(f'    <img {attrs} class="clip graphic-image{extra_cls}" style="{pos}" src="{_asset_url(out, draft)}" alt="">')
             continue
         if not text:
             continue
@@ -322,7 +525,7 @@ def _build_graphics(draft: Path, package: dict, fps: int, total: float, style_id
                 f"background:rgba(18,22,28,0.86);border:2px solid {fg_col};border-radius:999px;"
                 "padding:8px 24px;"
             )
-            built.append(f'    <div {attrs} class="clip graphic-text" style="{html.escape(pos + paint, quote=True)}">'
+            built.append(f'    <div {attrs} class="clip graphic-text{extra_cls}" style="{html.escape(pos + paint, quote=True)}">'
                          f'<span id="{cid}-text">{html.escape(text)}</span></div>')
             native_text += 1
             continue
@@ -372,7 +575,7 @@ def _build_graphics(draft: Path, package: dict, fps: int, total: float, style_id
                 f'border:2px solid {raw_fg};color:#fff;-webkit-text-stroke:0px;">{html.escape(tg)}</span>'
                 for tg in burst_tags[:3]
             ) + "</div>"
-        built.append(f'    <div {attrs}{extra_attrs} class="clip graphic-text" style="{html.escape(pos + paint + fill, quote=True)}">'
+        built.append(f'    <div {attrs}{extra_attrs} class="clip graphic-text{extra_cls}" style="{html.escape(pos + paint + fill, quote=True)}">'
                      f'{inner_html}{sub}{tags_html}</div>')
         native_text += 1
     return built, native_text
@@ -495,7 +698,16 @@ def _build_captions_track_html(
     return css, body_lines
 
 
-def _build_audio_clips(pipeline: Path, draft: Path, audio: dict, package: dict, mix: dict, total: float) -> tuple[list[str], list[dict]]:
+def _build_audio_clips(
+    pipeline: Path,
+    draft: Path,
+    audio: dict,
+    package: dict,
+    mix: dict,
+    total: float,
+    *,
+    base_track_index: int = 3,
+) -> tuple[list[str], list[dict]]:
     stems = dict(resolve_audio_stems(pipeline, audio_events=audio, mix_metrics=mix))
     anim_work = pipeline.parent / "animation" / "work"
     stem_fallbacks = {
@@ -522,7 +734,8 @@ def _build_audio_clips(pipeline: Path, draft: Path, audio: dict, package: dict, 
                     stems[role_k] = cand_p
                     break
     clips, inventory = [], []
-    for track, role, label in ((3, "voice", "人声"), (4, "bgm", "背景音乐"), (5, "sfx", "音效")):
+    for offset, role, label in ((0, "voice", "人声"), (1, "bgm", "背景音乐"), (2, "sfx", "音效")):
+        track = int(base_track_index) + offset
         source = stems.get(role)
         if not source:
             continue
@@ -593,11 +806,14 @@ def _build_root_index_html(proj_slug: str, total: float, fps: int, clips: list[s
     html, body {{ margin:0; width:{CANVAS_WIDTH}px; height:{CANVAS_HEIGHT}px; overflow:hidden; background:#000; }}
     #main {{ position:relative; width:100%; height:100%; overflow:hidden; font-family:CustomStudioFont,sans-serif; }}
     .clip {{ position:absolute; }}
-    .picture {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:1; }}
-    .graphic-image {{ object-fit:contain; z-index:30; }}
+    .picture {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:10; }}
+    .layered-bg {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:10; }}
+    .graphic-image {{ object-fit:contain; z-index:20; }}
     .graphic-text {{ display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center;
-                     padding:4px 8px; font-weight:800; line-height:1.08; paint-order:stroke fill; z-index:30; }}
+                     padding:4px 8px; font-weight:800; line-height:1.08; paint-order:stroke fill; z-index:20; }}
+    .graphic-behind-person {{ z-index:20; }}
     .graphic-subtext {{ font-size:0.52em; margin-top:4px; color:#fff; }}
+    .layered-fg {{ inset:0; width:100%; height:100%; object-fit:cover; z-index:30; pointer-events:none; }}
     .cap-clip {{ z-index:40; }}
 {captions_css}
   </style>
@@ -633,18 +849,30 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
         or subtitles.get("template_id")
         or "style_01"
     )
-    caption_css, captions = _build_captions_track_html(
-        subtitles, templates, 2, font, duration, pkg=package, style_id=style,
+    video_bg, video_fg, shots, layered_spans = _build_video_clips(
+        pipeline, draft, edl, fps, duration, prepared_segments, fg_track_index=2,
     )
-    graphics, graphic_texts = _build_graphics(draft, package, fps, duration, style)
-    video, shots = _build_video_clips(pipeline, draft, edl, fps, duration, prepared_segments)
+    has_layered = bool(video_fg)
+    captions_track_idx = 3 if has_layered else 2
+    audio_base_idx = 4 if has_layered else 3
+    caption_css, captions = _build_captions_track_html(
+        subtitles, templates, captions_track_idx, font, duration, pkg=package, style_id=style,
+    )
+    graphics, graphic_texts = _build_graphics(
+        draft, package, fps, duration, style, layered_spans=layered_spans,
+    )
     audios, audio_items = _build_audio_clips(
-        pipeline, draft, load("03_audio_events.json"), package, load("08_mix_metrics.json"), duration
+        pipeline, draft, load("03_audio_events.json"), package, load("08_mix_metrics.json"), duration,
+        base_track_index=audio_base_idx,
     )
 
     name = pipeline.parent.name if pipeline.name == "pipeline" else pipeline.name
     entry = draft / "index.html"
-    entry.write_text(_build_root_index_html(name, duration, fps, video + graphics + captions + audios, caption_css), encoding="utf-8")
+    # 严格三层 DOM + z-index 顺序：底层视频(10) -> 中间信息/花字(20) -> 顶层人像抠像前景(30) -> 字幕(40) -> 音频
+    entry.write_text(
+        _build_root_index_html(name, duration, fps, video_bg + graphics + video_fg + captions + audios, caption_css),
+        encoding="utf-8",
+    )
     write_json(draft / "hyperframes.json", {
         "$schema": "https://hyperframes.heygen.com/schema/hyperframes.json",
         "paths": {"blocks": "compositions", "components": "compositions/components", "assets": "media"},
@@ -656,6 +884,7 @@ def _write_project(pipeline: Path, draft: Path, prepared_segments: bool) -> dict
     receipt = {
         "format": "svs-hyperframes-studio-v2", "cli_version": HYPERFRAMES_VERSION,
         "entry_sha256": sha256_file(entry), "duration_sec": duration, "fps": fps, "counts": counts,
+        "layered_cutout_count": len(video_fg),
         "video": shots, "audio": audio_items,
     }
     (draft / "README_HyperFrames使用说明.txt").write_text(
@@ -707,7 +936,8 @@ def export_hyperframes_draft(pipeline_dir: Path, simulate_failure: bool = False,
             "status": "success", "degraded_to_mp4_only": False, "offline_zero_cdn": True,
             "format": receipt["format"], "draft_dir": str(draft_dir.resolve()),
             "index_html": str((draft_dir / "index.html").resolve()),
-            "segments_count": counts["video"], "captions_count": counts["captions"],
+            "segments_count": counts["video"], "layered_cutout_count": int(receipt.get("layered_cutout_count") or 0),
+            "captions_count": counts["captions"],
             "flower_texts_count": counts["graphic_text"], "audio_tracks_count": len({item["role"] for item in receipt["audio"]}),
             "audio_clips_count": counts["audio"], "previous_backup": str(backup_path) if backup_path else None,
             "message": f"已导出 Studio 工程，含 {counts['video']} 段画面、{counts['captions']} 条字幕和 {counts['audio']} 段音频。",
