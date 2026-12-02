@@ -637,11 +637,79 @@ def verify_first_frame_cover_blackbox(
     return measure_first_frame_cover_match(f0_p, cov_jpg_p, cov_meta)
 
 
+def _normalize_hold_spans(raw_items: Any) -> List[Tuple[float, float]]:
+    spans: List[Tuple[float, float]] = []
+    if not isinstance(raw_items, (list, tuple)):
+        return spans
+    for item in raw_items:
+        a: Optional[float] = None
+        b: Optional[float] = None
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                a, b = float(item[0]), float(item[1])
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(item, dict):
+            st = item.get("start_sec")
+            if st is None:
+                st = item.get("start", item.get("t0", item.get("t")))
+            en = item.get("end_sec")
+            if en is None:
+                en = item.get("end", item.get("t1"))
+            if st is not None and en is not None:
+                try:
+                    a, b = float(st), float(en)
+                except (TypeError, ValueError):
+                    continue
+        if a is not None and b is not None and b > a:
+            spans.append((max(0.0, a), b))
+    return spans
+
+
+def _load_declared_holds(
+    pipeline_dir: Optional[Path],
+    explicit_holds: Optional[List[Any]] = None,
+) -> List[Tuple[float, float]]:
+    """收集显式声明的合法视觉停顿区间（来自入参、00_treatment.json、动画审片报告或 04_edl.json）。"""
+    spans: List[Tuple[float, float]] = []
+    if explicit_holds:
+        spans.extend(_normalize_hold_spans(explicit_holds))
+    if pipeline_dir and pipeline_dir.exists():
+        for fname in ("00_treatment.json", "10_anim_audit.json", "09_anim_audit.json", "anim_audit.json", "04_edl.json"):
+            fp = pipeline_dir / fname
+            if not fp.is_file():
+                continue
+            try:
+                doc = read_json(fp)
+            except Exception:
+                continue
+            if not isinstance(doc, dict):
+                continue
+            for key in ("holds", "declared_holds", "title_holds", "silence_holds"):
+                spans.extend(_normalize_hold_spans(doc.get(key)))
+            for list_key in ("scenes", "acts"):
+                items = doc.get(list_key)
+                if not isinstance(items, list):
+                    continue
+                for sc in items:
+                    if not isinstance(sc, dict):
+                        continue
+                    if sc.get("hold_range") is not None:
+                        spans.extend(_normalize_hold_spans([sc.get("hold_range")]))
+                    if sc.get("holds") is not None:
+                        spans.extend(_normalize_hold_spans(sc.get("holds")))
+    if not spans:
+        return []
+    uniq = sorted({(round(a, 4), round(b, 4)) for a, b in spans})
+    return uniq
+
+
 def verify_visual_and_subtitle_blackbox(
     video_path: Path,
     tmp_dir: Path,
     speech_spans: List[Tuple[float, float]],
     pipeline_dir: Optional[Path] = None,
+    declared_holds: Optional[List[Tuple[float, float]]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
@@ -1172,11 +1240,19 @@ def verify_visual_and_subtitle_blackbox(
                     f"'{ent['text'][:10]}' 宽度{box['w']}px 超出对称安全带 640px"
                 )
 
-    # #18 屏蔽字幕带后的连续 >3s 视觉静止黑盒检测
+    # #18 屏蔽字幕带后的连续 >3s 视觉静止黑盒检测（温和尊重显式合法 holds 区间；无声明时 100% 保持原逻辑）
+    hold_spans = _load_declared_holds(pipeline_dir, declared_holds)
     freeze_end_idx = max(1, len(masked_thumbs) - 2)
     cur_static_steps = 0
     max_static_steps = 0
+    exempted_hold_steps = 0
     for ti in range(1, freeze_end_idx):
+        if hold_spans and ti < len(frame_times):
+            t_mid = 0.5 * (float(frame_times[ti - 1]) + float(frame_times[ti]))
+            if any((a - 0.05) <= t_mid <= (b + 0.05) for a, b in hold_spans):
+                cur_static_steps = 0
+                exempted_hold_steps += 1
+                continue
         diff_arr = np.abs(masked_thumbs[ti] - masked_thumbs[ti - 1])
         mad = float(np.mean(diff_arr))
         p95 = float(np.percentile(diff_arr, 95))
@@ -1186,12 +1262,15 @@ def verify_visual_and_subtitle_blackbox(
         else:
             cur_static_steps = 0
     max_static_sec = round(max_static_steps * 0.5, 2)
-    freeze_res = {
+    freeze_res: Dict[str, Any] = {
         "status": "PASS" if max_static_sec <= static_limit else "FAIL",
         "passed": max_static_sec <= static_limit,
         "max_static_sec": max_static_sec,
         "threshold_sec": static_limit,
     }
+    if hold_spans:
+        freeze_res["declared_holds"] = [[round(a, 2), round(b, 2)] for a, b in hold_spans]
+        freeze_res["exempted_hold_steps"] = exempted_hold_steps
 
     uniq_backends = sorted(set(frame_backends)) if frame_backends else ["none"]
     ocr_backend = uniq_backends[0] if len(uniq_backends) == 1 else ",".join(uniq_backends)
@@ -4810,6 +4889,7 @@ def run_blackbox_verification(
     strict_asr: bool = False,
     precomputed_audio: Optional[Dict[str, Any]] = None,
     export_mode: str = "auto",
+    declared_holds: Optional[List[Tuple[float, float]]] = None,
 ) -> Dict[str, Any]:
     if not video_path.exists():
         raise FileNotFoundError(f"待验收成片不存在: {video_path}")
@@ -4819,7 +4899,7 @@ def run_blackbox_verification(
         audio_ctx = precomputed_audio or extract_audio_context_once(video_path, td_path)
         audio_res = verify_audio_blackbox(video_path, td_path, pipeline_dir=pipeline_dir, audio_ctx=audio_ctx)
         sub_sync_res, read_res, color_res, meta_leak_res, freeze_res = verify_visual_and_subtitle_blackbox(
-            video_path, td_path, audio_res["speech_spans"], pipeline_dir=pipeline_dir
+            video_path, td_path, audio_res["speech_spans"], pipeline_dir=pipeline_dir, declared_holds=declared_holds
         )
         spot_res = verify_cut_spot_blackbox(video_path, pipeline_dir, td_path)
         sfx_res = verify_sfx_in_window_blackbox(audio_ctx, pipeline_dir)
