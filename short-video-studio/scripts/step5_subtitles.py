@@ -47,6 +47,16 @@ from common import (
 )
 import element_rules
 import glyph_fallback as glyph_gate
+from text_utils import (
+    DANGLING_TAIL_CHARS as _TU_DANGLING_TAIL_CHARS,
+    DANGLING_TAIL_WORDS as _TU_DANGLING_TAIL_WORDS,
+    cut_at_word_boundary as _tu_cut_at_word_boundary,
+    strip_dangling_tail as _tu_strip_dangling_tail,
+    strip_trailing_punct as _tu_strip_trailing_punct,
+)
+
+SEMANTIC_TASKS_FILENAME = "05a_semantic_subtitle_tasks.json"
+SEMANTIC_SUBTITLES_FILENAME = "05a_semantic_subtitles.json"
 
 # 仅保留夹在数字间的小数点/冒号/千分位逗号(如 3.5 / 18:30 / 1,200)以及数字后的%，彻底清掉紧贴数字的中文逗号句号！
 _NON_CORE_PUNCT_RE = re.compile(
@@ -57,7 +67,11 @@ _NON_CORE_PUNCT_RE = re.compile(
 )
 
 _DP_NO_LEAD_CHARS = set("的了呢吗吧啊呀哦哇啦嘛着过么嘅咗啲哋咧啰之得地")
-_DP_NO_TAIL_CHARS = set("的嘅地得之了咗着过把被从跟比在对向给俾让和与及是将用为喺有系都真很太最更也就才还仲唔不没呢哪这那嗰𠮶某每各能要会想敢该种")
+# 复用 Wave 0 单一真源 text_utils.DANGLING_TAIL_CHARS，补齐字幕 DP 专属悬空尾字并保留句末语气词自由度
+_DP_NO_TAIL_CHARS = (
+    set(_TU_DANGLING_TAIL_CHARS - frozenset("吗吧啊呀哦哇啦嘛么係又"))
+    | set("之俾是有真仲嗰𠮶能要会想敢该种")
+)
 _DP_MID_CLAUSE_NO_TAIL_ASPECT = frozenset("了咗着过住")
 _DP_UNIT_AFTER_NUM = set("倍度年多万亿%％岁个次米元块斤克天月时分秒件家店条步项位层种平张台间人只杯碗盘之遍回趟场套组批名款道首篇集期页行句字词点折成半单匹节颗粒片支根盏扇口头亩瓦伏安")
 _CANTONESE_NE_DEMO_PREFIXES = (
@@ -821,7 +835,12 @@ def split_semantic_two_lines(
         if sep in t:
             parts = [p.strip() for p in t.split(sep, 1) if p.strip()]
             if len(parts) == 2:
-                return (parts[0][:max_first] if max_first else parts[0]), parts[1]
+                first_line = (
+                    _tu_cut_at_word_boundary(parts[0], max_first)
+                    if (max_first and len(parts[0]) > max_first)
+                    else parts[0]
+                )
+                return first_line, parts[1]
     if len(t) < 5 or (max_first is not None and len(t) <= max_first and len(t) < 6):
         return t, ""
 
@@ -1894,12 +1913,15 @@ def _clean_display_keywords(raw_kws: Sequence[Any], sentence_text: str) -> List[
         pos_at_end[cur_p] = f_p
 
     _bad_head = set("是的了咗在把被从跟比和与让给俾那这呢嗰𠮶")
-    _bad_tail = set("的嘅了咗呢吗吧啊呀么啲喺在把被从跟比和与")
+    _bad_tail = (
+        set(_TU_DANGLING_TAIL_CHARS)
+        - set("很太最更也还都才又这那哪每各某不没唔就将用为系係得地着过给向对让哦哇啦嘛")
+    ) | set("的嘅了咗呢吗吧啊呀么啲喺在把被从跟比和与")
     _bad_pos = {"u", "uj", "ug", "ud", "ul", "uz", "p", "c", "y", "e", "o"}
     out: List[str] = []
     for k in (raw_kws or []):
         ks = re.sub(r"\s+", "", str(k or ""))
-        if not ks or ks in _STOP_KEYWORDS or len(ks) < 2:
+        if not ks or ks in _STOP_KEYWORDS or ks in _TU_DANGLING_TAIL_WORDS or len(ks) < 2:
             continue
         if ks in txt:
             m_frac = re.search(
@@ -3662,9 +3684,13 @@ def _apply_phrase_end_highlights(
         tok_src = "".join(re.sub(r"\s+", "", str(w.get("word") or "")) for w in new_ws)
         if not tok_src:
             continue
-        # 先剥除句尾纯语气助词（「嘅/啲/啦/嘛/的/了」），再按整词边界锁定句尾实词（2–4字）
-        # 绝不从词中间硬切片造出「0多万」「情差」「司名」「百平」等脏碎片！
-        core_src = tok_src.rstrip("".join(_TAIL_FILLER_CHARS))
+        # 先经 text_utils.strip_dangling_tail 剥除句尾纯语气助词/悬空虚词（「嘅/啲/啦/嘛/的/了」等），
+        # 再按整词边界锁定句尾实词（2–4字），绝不从词中间硬切片造出「0多万」「情差」「司名」「百平」等脏碎片！
+        core_src = _tu_strip_dangling_tail(
+            _tu_strip_trailing_punct(tok_src),
+            min_len=2,
+            extra_chars=_TAIL_FILLER_CHARS,
+        )
         if len(core_src) < 2:
             continue
         sem_toks = tokenize_semantic_words(core_src, terms=protected_terms)
@@ -3775,33 +3801,86 @@ def _build_safe_ass_style(raw_ass_style: str, font_path: Optional[str], font_siz
     return ",".join(parts)
 
 
-def _load_semantic_subtitle_override(
+def export_semantic_subtitle_tasks(
     pipeline_dir: Path,
+    out_path: Optional[Path] = None,
+    template_id: Optional[str] = None,
+    track: str = "store",
+) -> Path:
+    """
+    导出精简高信噪比的 `05a_semantic_subtitle_tasks.json`，供宿主大模型一键产出
+    `05a_semantic_subtitles.json`（严格保持单一真源，绝不改写原话或引入旁路覆写）。
+    """
+    pdir = Path(pipeline_dir)
+    audio_events = read_json(pdir / "03_audio_events.json")
+    edl_p = pdir / "04_edl.json"
+    edl = read_json(edl_p) if edl_p.is_file() else {}
+    templates = load_subtitle_templates()
+    eff_tid = template_id if (template_id and template_id in templates) else (
+        load_style_applied(pdir) or str(edl.get("style_id") or "")
+    )
+    if not eff_tid or eff_tid not in templates:
+        eff_tid = "store_bold_yellow" if track == "store" else "creator_clean_white"
+    base_tpl = dict(templates[eff_tid])
+    tpl_char_cap = max(8, int(base_tpl.get("max_chars_hard", 96)))
+    base_fs = int(base_tpl.get("font_size", 62))
+    chars_by_font = max(4, int(SUBTITLE_SYMMETRIC_MAX_W // max(1, base_fs)))
+    cfg_max_chars = int(base_tpl.get("max_chars_per_line", 10))
+    max_chars_per_line = max(4, min(tpl_char_cap, cfg_max_chars, chars_by_font))
+    strip_punct = bool(base_tpl.get("punct_stripped", True))
+
+    raw_intel_p = pdir / "00_raw_intel.json"
+    raw_pain_kws = [
+        str(k).strip()
+        for k in ((read_json(raw_intel_p).get("pain_keywords") or []) if raw_intel_p.is_file() else [])
+        if str(k).strip()
+    ]
+    prot_terms = load_protected_terms(_terms_file_for(pdir), extra_terms=raw_pain_kws)
+
+    compact_sentences: List[Dict[str, Any]] = []
+    for sent in audio_events.get("sentences") or []:
+        txt = str(sent.get("text") or "").strip()
+        if not txt:
+            continue
+        compact_sentences.append({
+            "id": str(sent.get("id") or ""),
+            "start_sec": round(float(sent.get("start_sec") or 0.0), 3),
+            "end_sec": round(float(sent.get("end_sec") or 0.0), 3),
+            "text": txt,
+            "keywords": _clean_display_keywords(list(sent.get("keywords") or []), txt),
+        })
+
+    task_doc: Dict[str, Any] = {
+        "step": "05a_semantic_subtitle_tasks",
+        "target_output": SEMANTIC_SUBTITLES_FILENAME,
+        "template_id": eff_tid,
+        "max_chars_per_line": max_chars_per_line,
+        "dual_line_banner": bool(base_tpl.get("dual_line_banner")),
+        "strip_punct": strip_punct,
+        "protected_terms": prot_terms,
+        "rules": [
+            "严格忠实原话逐字内容，禁止增删改写或编造未说过的词，只做自然意群断句与关键词标出。",
+            f"单条短句建议不超过 {max_chars_per_line} 字，严禁劈开 protected_terms、数字+单位或把「的/嘅/了/在/把」挂在句尾。",
+            f"请将结果写入 pipeline/{SEMANTIC_SUBTITLES_FILENAME}，后续 Step 5 将直通主干并标记 subtitle_source='llm_semantic'。",
+        ],
+        "sentences": compact_sentences,
+        "output_schema": {
+            "source": "llm_semantic",
+            "segments": [
+                {"text": "单条自然意群短句", "keywords": ["本条内的高信息量实词"]},
+            ],
+        },
+    }
+    target = Path(out_path) if out_path is not None else (pdir / SEMANTIC_TASKS_FILENAME)
+    write_json(target, task_doc)
+    return target
+
+
+def _align_semantic_subtitle_items(
+    raw_items: Any,
     audio_events: Dict[str, Any],
     strip_punct: bool = True,
 ) -> Optional[List[Dict[str, Any]]]:
-    """
-    V11.0 大模型语义精修字幕直通通道：
-    当 pipeline 目录下存在 `05a_semantic_subtitles.json`（或 `03b_director_plan.json` 含 `semantic_subtitles`）时，
-    将大模型规划的人类级意群分句与关键词，按字符级精确对齐到 `03_audio_events.json` 的扁平逐字时间戳流。
-    要求纯文本字符覆盖率 >= 0.90（杜绝篡改口播原话），时间轴严格单调不重叠，原话一字不差。
-    """
-    raw_items: Any = None
-    sem_p = Path(pipeline_dir) / "05a_semantic_subtitles.json"
-    if sem_p.is_file():
-        try:
-            doc = read_json(sem_p)
-            raw_items = doc.get("segments") if isinstance(doc, dict) else doc
-        except Exception:
-            raw_items = None
-    if not raw_items:
-        dp_p = Path(pipeline_dir) / "03b_director_plan.json"
-        if dp_p.is_file():
-            try:
-                dp_doc = read_json(dp_p)
-                raw_items = dp_doc.get("semantic_subtitles") if isinstance(dp_doc, dict) else None
-            except Exception:
-                raw_items = None
     if not isinstance(raw_items, list) or not raw_items:
         return None
 
@@ -3951,6 +4030,72 @@ def _load_semantic_subtitle_override(
             chunk_rec["merged_sentence_ids"] = covered_sids
         out_chunks.append(chunk_rec)
     return out_chunks if out_chunks else None
+
+
+def _load_semantic_subtitle_override_with_meta(
+    pipeline_dir: Path,
+    audio_events: Dict[str, Any],
+    strip_punct: bool = True,
+) -> Tuple[Optional[List[Dict[str, Any]]], Dict[str, Any]]:
+    """
+    大模型语义精修字幕直通通道（带来源元数据）：
+    1) 优先消费 `05a_semantic_subtitles.json`（宿主大模型基于 `05a_semantic_subtitle_tasks.json` 生成）；
+    2) 其次消费 `03b_director_plan.json` 的 `semantic_subtitles`；
+    3) 严格区分 `llm_semantic` 与 `offline_fallback`（确定性总谱回退）。
+    """
+    candidates: List[Tuple[str, Any, str]] = []
+    sem_p = Path(pipeline_dir) / SEMANTIC_SUBTITLES_FILENAME
+    if sem_p.is_file():
+        try:
+            doc = read_json(sem_p)
+            if isinstance(doc, dict):
+                raw_items = doc.get("segments") or doc.get("semantic_subtitles")
+                raw_src = str(doc.get("source") or "llm_semantic").strip().lower()
+                req_src = "offline_fallback" if raw_src in ("offline_fallback", "fallback_deterministic", "dp_fallback") else "llm_semantic"
+            else:
+                raw_items = doc
+                req_src = "llm_semantic"
+            if isinstance(raw_items, list) and raw_items:
+                candidates.append(("05a_semantic_subtitles", raw_items, req_src))
+        except Exception:
+            pass
+
+    dp_p = Path(pipeline_dir) / "03b_director_plan.json"
+    if dp_p.is_file():
+        try:
+            dp_doc = read_json(dp_p)
+            if isinstance(dp_doc, dict):
+                dp_items = dp_doc.get("semantic_subtitles")
+                if isinstance(dp_items, list) and dp_items:
+                    dp_src = str(dp_doc.get("source") or "agent").strip().lower()
+                    req_src = "offline_fallback" if dp_src in ("fallback_deterministic", "offline_fallback") else "llm_semantic"
+                    candidates.append(("director_plan", dp_items, req_src))
+        except Exception:
+            pass
+
+    for origin, raw_items, req_src in candidates:
+        chunks = _align_semantic_subtitle_items(raw_items, audio_events, strip_punct=strip_punct)
+        if chunks:
+            return chunks, {"origin": origin, "requested_source": req_src}
+
+    return None, {"origin": None, "requested_source": "offline_fallback"}
+
+
+def _load_semantic_subtitle_override(
+    pipeline_dir: Path,
+    audio_events: Dict[str, Any],
+    strip_punct: bool = True,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    V11.0 大模型语义精修字幕直通通道：
+    当 pipeline 目录下存在 `05a_semantic_subtitles.json`（或 `03b_director_plan.json` 含 `semantic_subtitles`）时，
+    将大模型规划的人类级意群分句与关键词，按字符级精确对齐到 `03_audio_events.json` 的扁平逐字时间戳流。
+    要求纯文本字符覆盖率 >= 0.90（杜绝篡改口播原话），时间轴严格单调不重叠，原话一字不差。
+    """
+    chunks, _ = _load_semantic_subtitle_override_with_meta(
+        pipeline_dir, audio_events, strip_punct=strip_punct,
+    )
+    return chunks
 
 
 _SEM_AUX_HEAD_ALLOW = (
@@ -4759,7 +4904,11 @@ def run_step5(
 
     # V11.0 大模型语义精修字幕直通检查：若项目含合法 `05a_semantic_subtitles.json` 或 `director_plan.semantic_subtitles`，
     # 直接使用人类剪辑师级精修语义分句 + 原话逐字毫秒级对齐时间戳；但对任何拆破保护词或出现挂尾/动貌割裂的句子立即回退重切。
-    _sem_override_chunks = _load_semantic_subtitle_override(pipeline_dir, audio_events, strip_punct=strip_punct)
+    _sem_override_chunks, _sem_override_meta = _load_semantic_subtitle_override_with_meta(
+        pipeline_dir, audio_events, strip_punct=strip_punct,
+    )
+    subtitle_source = "offline_fallback"
+    semantic_override_origin: Optional[str] = None
     if _sem_override_chunks:
         _sem_override_chunks = _validate_and_repair_sem_override_chunks(
             _sem_override_chunks,
@@ -4774,6 +4923,10 @@ def run_step5(
             script_lines_punct=script_lines_punct,
             raw_pain_kws=raw_pain_kws,
         )
+        semantic_override_origin = _sem_override_meta.get("origin")
+        curated_n = sum(1 for ch in _sem_override_chunks if ch.get("semantic_curated", True))
+        if _sem_override_meta.get("requested_source") == "llm_semantic" and curated_n > 0:
+            subtitle_source = "llm_semantic"
         for ch in _sem_override_chunks:
             st_sec = round(float(ch["start_sec"]), 4)
             en_sec = round(float(ch["end_sec"]), 4)
@@ -5132,6 +5285,8 @@ def run_step5(
 
     out_json = {
         "step": "05_subtitles",
+        "subtitle_source": subtitle_source,
+        "semantic_override_origin": semantic_override_origin,
         "template_id": template_id,
         "template_name": base_tpl["name"],
         "font_path": font_path,
@@ -5205,8 +5360,23 @@ def main() -> None:
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--template", help="字幕模板ID")
     parser.add_argument("--corrected-text", help="可选：人工校对后的纯文本文件，字符级回填逐字时间戳后重排字幕")
+    parser.add_argument(
+        "--export-semantic-tasks",
+        action="store_true",
+        help="仅导出精简 05a_semantic_subtitle_tasks.json 供宿主大模型生成语义断句后退出",
+    )
+    parser.add_argument("--tasks-out", type=Path, default=None, help="可选：自定义语义字幕任务包输出路径")
     args = parser.parse_args()
     pdir = Path(args.pipeline_dir)
+    if args.export_semantic_tasks:
+        out_p = export_semantic_subtitle_tasks(
+            pdir,
+            out_path=args.tasks_out,
+            template_id=args.template,
+            track=args.track,
+        )
+        print(out_p)
+        return
     if args.corrected_text and Path(args.corrected_text).is_file():
         ae_p = pdir / "03_audio_events.json"
         if ae_p.is_file():

@@ -18,7 +18,18 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from common import read_json, write_json
 
 TASKS_FILENAME = "03b_director_tasks.json"
+COMPACT_TASKS_FILENAME = "03b_director_compact_tasks.json"
 PLAN_FILENAME = "03b_director_plan.json"
+COMPACT_ACT_FIELDS = (
+    "sentence_ids",
+    "role",
+    "camera",
+    "broll_policy",
+    "broll_keywords",
+    "visual_headline",
+    "music_cue",
+    "three_track_hook",
+)
 STYLE_02_UNIFIED_PRIMITIVES = (
     "opening_triad", "left_right_punch", "giant_anchor_sub",
     "pain_slam_danmaku", "stacked_dual_color", "list_gather_depth",
@@ -356,6 +367,425 @@ def _render_director_prompt_md(
         "",
     ])
     return "\n".join(lines)
+
+
+def build_compact_director_tasks(
+    pipeline_dir: Path,
+    style_id: str = "style_02",
+    out_path: Optional[Path] = None,
+) -> Path:
+    """导出精简高信噪比紧凑导演任务包 (`03b_director_compact_tasks.json`)，供宿主大模型只填 8 个核心字段。"""
+    pipeline_dir = Path(pipeline_dir)
+    audio_events = read_json(pipeline_dir / _AUDIO_FILENAME)
+    sentences, total = _timeline(audio_events)
+    prosody = _sentence_prosody_metrics(sentences, audio_events)
+    profile = _optional_document(pipeline_dir, _COMPOSITION_FILENAME)
+    pool = _broll_pool(
+        _optional_document(pipeline_dir, _INVENTORY_FILENAME),
+        _optional_document(pipeline_dir, "00_visual_index.json"),
+    )
+    raw_intel = _optional_document(pipeline_dir, "00_raw_intel.json") or {}
+    intel_facts: List[str] = []
+    for item in (raw_intel.get("verifiable_facts_ledger") or []):
+        txt = (
+            str(item.get("fact") or item.get("text") or item.get("claim") or "").strip()
+            if isinstance(item, dict) else str(item or "").strip()
+        )
+        if txt and txt not in intel_facts:
+            intel_facts.append(txt)
+    for obj in (raw_intel.get("objection_graph") or []):
+        if isinstance(obj, dict):
+            raw_ev = obj.get("concrete_evidence")
+            if isinstance(raw_ev, (list, tuple)):
+                ev_items = [str(x or "").strip() for x in raw_ev if str(x or "").strip()]
+            elif isinstance(raw_ev, str) and raw_ev.strip():
+                ev_items = [raw_ev.strip()]
+            else:
+                ev_items = []
+            if not ev_items:
+                cq = str(obj.get("customer_quote") or "").strip()
+                if cq:
+                    ev_items = [cq]
+            for ev in ev_items:
+                if ev and ev not in intel_facts:
+                    intel_facts.append(ev)
+    for pa in (raw_intel.get("proof_assets") or []):
+        if isinstance(pa, dict):
+            for num in (pa.get("extracted_numbers") or []):
+                ns = str(num or "").strip()
+                if ns and ns not in intel_facts:
+                    intel_facts.append(ns)
+            for fct in (pa.get("extracted_facts") or []):
+                fs = str(fct or "").strip()
+                if fs and fs not in intel_facts:
+                    intel_facts.append(fs)
+
+    compact_payload: Dict[str, Any] = {
+        "step": "03b_director_compact_tasks",
+        "schema_mode": "compact_ir",
+        "target_output": PLAN_FILENAME,
+        "style_id": style_id,
+        "locked_duration_sec": round(total, 4),
+        "allow_behind_person": _allows_behind_person(profile, sentences),
+        "sentences": [
+            {
+                "id": s["id"],
+                "start_sec": round(float(s["start_sec"]), 3),
+                "end_sec": round(float(s["end_sec"]), 3),
+                "text": str(s.get("text") or "").strip(),
+                "pause_after_sec": round(float((prosody.get(s["id"]) or {}).get("pause_after") or 0.0), 3),
+                "emphasis": bool((prosody.get(s["id"]) or {}).get("acoustic_emphasis")),
+            }
+            for s in sentences
+        ],
+        "broll_clips": [
+            {
+                "filename": c["filename"],
+                "tags": list(c.get("tags") or [])[:8],
+                "description": str(c.get("description") or "")[:90],
+            }
+            for c in pool[:80]
+        ],
+        "raw_intel_facts": intel_facts[:12],
+        "allowed": {
+            "role": list(_ROLES),
+            "camera": list(_CAMERAS),
+            "broll_policy": list(_BROLL_POLICIES),
+            "music_cue": list(_MUSIC_CUES),
+        },
+        "compact_act_fields": list(COMPACT_ACT_FIELDS),
+        "output_example": {
+            "schema_mode": "compact_ir",
+            "style_id": style_id,
+            "three_track_hook": {
+                "visual_cue": "首帧吸睛画面锚点（与口播错位）",
+                "opening_text": "具体数字或反常识结果短标",
+                "audio_line": str(sentences[0].get("text") or "") if sentences else "",
+            },
+            "acts": [
+                {
+                    "sentence_ids": [sentences[0]["id"]] if sentences else ["s001"],
+                    "role": "hook",
+                    "camera": "slow_push_115",
+                    "broll_policy": "lock_aroll",
+                    "broll_keywords": [],
+                    "visual_headline": "≤7字且出自本幕原句",
+                    "music_cue": "delay_entry",
+                    "three_track_hook": {
+                        "visual_cue": "主体特写或物证画面",
+                        "opening_text": "与第一句口播互补的锚点词",
+                    },
+                }
+            ],
+        },
+        "rules": [
+            "按锁定时间顺序为每一句分配且仅分配一幕，严禁漏句、重句或乱序。",
+            "visual_headline 移除装饰符后 ≤7 字，所有词与数字必须可从该幕 sentence_ids 原句溯源。",
+            "黄金前 3 秒必须填写 three_track_hook（画面/大字/口播三轨错位互补，严禁大字照抄第一句口播）。",
+            "写回后运行 director_plan.py apply-plan 或调用 expand_compact_director_plan 无损展开并校验为完整 03b_director_plan.json。",
+        ],
+    }
+    target = Path(out_path) if out_path is not None else (pipeline_dir / COMPACT_TASKS_FILENAME)
+    return write_json(target, compact_payload)
+
+
+def is_compact_director_plan(plan: Any) -> bool:
+    """判断输入对象是否为紧凑 Schema IR（每幕仅填 8 个精简字段）。"""
+    if not isinstance(plan, dict):
+        return False
+    if str(plan.get("schema_mode") or "").strip().lower() == "compact_ir":
+        return True
+    if str(plan.get("step") or "").strip() == "03b_director_compact_plan":
+        return True
+    acts = plan.get("acts")
+    if isinstance(acts, list) and acts:
+        compact_keys = {"role", "camera", "visual_headline", "music_cue", "three_track_hook"}
+        for act in acts:
+            if not isinstance(act, dict):
+                continue
+            if ("primitive" not in act or "camera_intent" not in act) and (compact_keys & set(act.keys())):
+                return True
+    return False
+
+
+def expand_compact_director_plan(
+    compact_plan: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    *,
+    style_id: Optional[str] = None,
+    composition_profile: Optional[Dict[str, Any]] = None,
+    inventory: Optional[Dict[str, Any]] = None,
+    visual_index: Optional[Dict[str, Any]] = None,
+    pipeline_dir: Optional[Path] = None,
+    valid_broll_names: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """
+    将宿主大模型输出的紧凑导演 IR 无损展开并严格校验为完整 `03b_director_plan.json`：
+    - 若输入已是完整 schema，直接走 `validate_director_plan` 保持 100% 兼容；
+    - 严守不修改调用方原始 dict，且任何幻觉词、缺句、越界时间或非法枚举均会被硬拦下。
+    """
+    if not isinstance(compact_plan, dict):
+        raise ValueError("紧凑导演总谱必须是 JSON 对象")
+
+    if not is_compact_director_plan(compact_plan):
+        checked_full = validate_director_plan(
+            compact_plan, audio_events, composition_profile, valid_broll_names=valid_broll_names,
+        )
+        if not checked_full["ok"]:
+            raise ValueError("；".join(checked_full["errors"]))
+        return checked_full["sanitized_plan"]
+
+    sentences, total = _timeline(audio_events)
+    by_id = {s["id"]: s for s in sentences}
+    pool = _broll_pool(inventory, visual_index)
+    if valid_broll_names is None and pool:
+        valid_broll_names = {
+            n for item in pool for n in (item.get("filename"), _media_name(item.get("filename"))) if n
+        }
+
+    eff_style = str(style_id or compact_plan.get("style_id") or "style_02").strip() or "style_02"
+    raw_theme = str(compact_plan.get("theme_profile") or "").strip()
+    store_cues = set(_STORE_TERMS.findall("，".join(str(s.get("text") or "") for s in sentences)))
+    theme_hint = (composition_profile or {}).get("theme_hint")
+    store = (
+        len(store_cues) >= 3
+        or bool(store_cues and (len(pool) >= 2 or theme_hint == "store_vibrant"))
+        or bool(len(store_cues) >= 2 and pool)
+    )
+    if raw_theme in THEME_PROFILES:
+        theme_profile = raw_theme
+    elif eff_style == "style_02":
+        theme_profile = "style_02_unified"
+    else:
+        theme_profile = "store_vibrant" if store else "business_editorial"
+    use_unified = (eff_style == "style_02" and theme_profile == "style_02_unified")
+    native_mode = (
+        bool(compact_plan["native_style_mode"])
+        if isinstance(compact_plan.get("native_style_mode"), bool)
+        else (eff_style != "style_02")
+    )
+
+    raw_acts = compact_plan.get("acts")
+    if not isinstance(raw_acts, list) or not raw_acts:
+        raise ValueError("紧凑导演总谱缺少非空 acts 列表")
+
+    role_intensity = {
+        "hook": 0.86,
+        "twist": 0.92,
+        "framework": 0.78,
+        "proof": 0.80,
+        "cta": 0.74,
+        "setup": 0.25,
+    }
+    expanded_acts: List[Dict[str, Any]] = []
+    expanded_cues: List[Dict[str, Any]] = []
+    if isinstance(compact_plan.get("music_cues"), list):
+        expanded_cues.extend(dict(c) if isinstance(c, dict) else c for c in compact_plan["music_cues"])
+
+    top_hook = compact_plan.get("three_track_hook")
+    occupied_cue_until = 0.0
+    prev_was_breath = False
+
+    for idx, cact in enumerate(raw_acts):
+        if not isinstance(cact, dict):
+            raise ValueError(f"acts[{idx}] 必须是对象")
+        sids = list(cact.get("sentence_ids") or []) if isinstance(cact.get("sentence_ids"), list) else cact.get("sentence_ids")
+        anchored = [by_id[sid] for sid in (sids or []) if isinstance(sid, str) and sid in by_id]
+        group_txt = _group_text(anchored) if anchored else ""
+        act_start, act_end = _span(anchored) if anchored else (0.0, min(total, 1.0))
+
+        role = str(cact.get("role") if "role" in cact else cact.get("dramatic_role", "setup")).strip() or "setup"
+        camera = str(cact.get("camera") if "camera" in cact else cact.get("camera_intent", "steady_hold")).strip() or "steady_hold"
+        broll_policy = str(cact.get("broll_policy") or "lock_aroll").strip() or "lock_aroll"
+        raw_bkws = cact.get("broll_keywords")
+
+        raw_vc = cact.get("visual_copy")
+        if isinstance(raw_vc, dict):
+            headline = str(raw_vc.get("headline") or cact.get("visual_headline") or "").strip()
+            items_list = [str(x).strip() for x in (raw_vc.get("items") or []) if str(x).strip()]
+            accent_tok = str(raw_vc.get("accent_token") or cact.get("accent_token") or "").strip()
+            footnote = str(raw_vc.get("footnote") or "").strip()
+        else:
+            headline = str(cact.get("visual_headline") or "").strip()
+            raw_items = cact.get("items") if isinstance(cact.get("items"), list) else cact.get("visual_items")
+            items_list = [str(x).strip() for x in (raw_items or []) if str(x).strip()] if isinstance(raw_items, list) else []
+            accent_tok = str(cact.get("accent_token") or "").strip()
+            footnote = str(cact.get("footnote") or "").strip()
+
+        has_copy = bool(headline or items_list or accent_tok)
+        explicit_prim = str(cact.get("primitive") or "").strip()
+        if explicit_prim:
+            primitive = explicit_prim
+        elif not has_copy:
+            if role == "setup" and not prev_was_breath:
+                primitive = "clean_breath"
+            else:
+                primitive = "plain_bridge"
+        else:
+            if role == "hook":
+                primitive = "hero_intro_pop"
+            elif role == "twist":
+                if camera == "side_shift_card" or _CONTRAST.search(group_txt) or "≠" in group_txt:
+                    primitive = "concept_split_card"
+                else:
+                    primitive = "negation_strike"
+            elif role == "framework":
+                primitive = "framework_pillar"
+            elif role == "proof":
+                num_h, num_acc = _numeric_focus(headline or group_txt)
+                if num_h:
+                    primitive = "num_anchor_dim_overlay"
+                    if not accent_tok and num_acc and (num_acc in headline or num_acc in group_txt):
+                        accent_tok = num_acc
+                elif len(items_list) >= 2:
+                    primitive = "list_build_gather_dim_overlay"
+                else:
+                    primitive = "entity_stack_plus_top"
+            elif role == "cta":
+                primitive = "inline_emphasis_cta"
+            else:
+                primitive = "hero_intro_pop"
+            if use_unified and primitive not in _QUIET_PRIMITIVES:
+                primitive = _LEGACY_TO_UNIFIED_PRIMITIVE.get(primitive, primitive)
+
+        prev_was_breath = (primitive == "clean_breath")
+        visual_copy = {
+            "headline": "" if primitive == "clean_breath" else headline,
+            "items": [] if primitive == "clean_breath" else items_list,
+            "accent_token": "" if primitive == "clean_breath" else accent_tok,
+            "footnote": "" if primitive == "clean_breath" else footnote,
+        }
+        intensity = (
+            float(cact["emotion_intensity"])
+            if _finite_number(cact.get("emotion_intensity"))
+            else (0.18 if primitive == "clean_breath" else (0.30 if primitive == "plain_bridge" else role_intensity.get(role, 0.72)))
+        )
+        sfx_budget = (
+            int(cact["sfx_budget"])
+            if type(cact.get("sfx_budget")) is int and int(cact["sfx_budget"]) >= 0
+            else (0 if primitive in _QUIET_PRIMITIVES else 1)
+        )
+
+        act_out: Dict[str, Any] = {
+            "act_id": str(cact.get("act_id") or f"act_{idx + 1:02d}"),
+            "sentence_ids": sids,
+            "dramatic_role": role,
+            "emotion_intensity": intensity,
+            "primitive": primitive,
+            "visual_copy": visual_copy,
+            "camera_intent": camera,
+            "broll_policy": broll_policy,
+            "sfx_budget": sfx_budget,
+        }
+        if raw_bkws is not None:
+            act_out["broll_keywords"] = list(raw_bkws) if isinstance(raw_bkws, list) else raw_bkws
+        if cact.get("broll_clips") is not None:
+            act_out["broll_clips"] = list(cact["broll_clips"]) if isinstance(cact["broll_clips"], list) else cact["broll_clips"]
+        if camera == "side_shift_card" and anchored:
+            act_out["side_shift_x"] = (
+                cact["side_shift_x"]
+                if cact.get("side_shift_x") is not None
+                else _resolve_side_shift_x(composition_profile, anchored)
+            )
+        act_hook = cact.get("three_track_hook")
+        if act_hook is not None:
+            act_out["three_track_hook"] = dict(act_hook) if isinstance(act_hook, dict) else act_hook
+            if top_hook is None:
+                top_hook = act_out["three_track_hook"]
+        expanded_acts.append(act_out)
+
+        raw_mc = cact.get("music_cue")
+        if raw_mc not in (None, "", "none", "None"):
+            if isinstance(raw_mc, dict):
+                mc_type = str(raw_mc.get("type") or "").strip()
+                mc_start = raw_mc.get("start_sec")
+                mc_end = raw_mc.get("end_sec")
+                mc_depth = raw_mc.get("depth_db")
+                mc_fade = raw_mc.get("fade_ms", 80)
+                mc_reason = str(raw_mc.get("reason") or f"{act_out['act_id']} 紧凑指令配乐动作")
+            elif isinstance(raw_mc, str):
+                mc_type = raw_mc.strip()
+                mc_start = mc_end = mc_depth = None
+                mc_fade = 80
+                mc_reason = f"{act_out['act_id']} 紧凑指令配乐动作"
+            else:
+                mc_type = str(raw_mc)
+                mc_start = mc_end = mc_depth = None
+                mc_fade = 80
+                mc_reason = ""
+
+            if mc_start is None or mc_end is None:
+                if mc_type == "delay_entry":
+                    s_c = 0.0
+                    e_c = round(min(total, max(0.3, min(2.9, act_end))), 4)
+                    d_c = -28.0 if mc_depth is None else mc_depth
+                elif mc_type == "silence_drop":
+                    s_c = round(max(0.0, occupied_cue_until, min(act_start, max(0.0, total - 0.45))), 4)
+                    e_c = round(min(total, s_c + 0.45), 4)
+                    if e_c <= s_c and total >= 0.3:
+                        s_c = round(max(0.0, total - 0.45), 4)
+                        e_c = round(total, 4)
+                    d_c = -28.0 if mc_depth is None else mc_depth
+                elif mc_type == "section_swell":
+                    s_c = round(max(0.0, min(act_start, max(0.0, total - 0.5))), 4)
+                    e_c = round(min(total, s_c + min(3.0, max(0.5, act_end - act_start))), 4)
+                    d_c = 2.2 if mc_depth is None else mc_depth
+                    mc_fade = 160 if isinstance(raw_mc, str) else mc_fade
+                else:
+                    s_c = round(max(0.0, act_start), 4)
+                    e_c = round(min(total, max(s_c + 0.3, act_end)), 4)
+                    d_c = -20.0 if mc_depth is None else mc_depth
+                if e_c > s_c:
+                    expanded_cues.append({
+                        "type": mc_type,
+                        "start_sec": s_c,
+                        "end_sec": e_c,
+                        "depth_db": d_c,
+                        "fade_ms": mc_fade,
+                        "reason": mc_reason,
+                    })
+                    occupied_cue_until = max(occupied_cue_until, e_c)
+            else:
+                expanded_cues.append({
+                    "type": mc_type,
+                    "start_sec": mc_start,
+                    "end_sec": mc_end,
+                    "depth_db": mc_depth if mc_depth is not None else (-28.0 if mc_type in ("delay_entry", "silence_drop") else 2.0),
+                    "fade_ms": mc_fade,
+                    "reason": mc_reason,
+                })
+
+    full_plan: Dict[str, Any] = {
+        "step": "03b_director_plan",
+        "source": str(compact_plan.get("source") or "agent"),
+        "style_id": eff_style,
+        "native_style_mode": native_mode,
+        "theme_profile": theme_profile,
+        "compact_ir_expanded": True,
+        "acts": expanded_acts,
+        "music_cues": expanded_cues,
+    }
+    if top_hook is not None:
+        full_plan["three_track_hook"] = dict(top_hook) if isinstance(top_hook, dict) else top_hook
+
+    for opt_k in ("cover_copy", "gbro_cover_spec", "gbro_cover_3x4_path", "gbro_cover_9x16_path", "semantic_subtitles", "style_scene_beats", "style_callouts"):
+        if opt_k in compact_plan and compact_plan.get(opt_k) is not None:
+            full_plan[opt_k] = compact_plan[opt_k]
+
+    if "cover_copy" not in full_plan and sentences:
+        prot_terms = _load_pipeline_protected_terms(audio_events, pipeline_dir=pipeline_dir, inventory=inventory)
+        cov_copy, gbro_spec = _build_cover_and_gbro_spec(
+            eff_style, _rebalance_sentences_for_planning(sentences), expanded_acts, pool, store, prot_terms=prot_terms,
+        )
+        full_plan["cover_copy"] = cov_copy
+        full_plan.setdefault("gbro_cover_spec", gbro_spec)
+
+    checked = validate_director_plan(
+        full_plan, audio_events, composition_profile, valid_broll_names=valid_broll_names,
+    )
+    if not checked["ok"]:
+        raise ValueError("；".join(checked["errors"]))
+    return checked["sanitized_plan"]
 
 
 def build_director_tasks(
@@ -4303,10 +4733,24 @@ def load_or_build_director_plan(
             )
             plan = None
     if plan is not None:
-        result = validate_director_plan(plan, audio, profile)
-        if result["ok"]:
-            return result["sanitized_plan"]
-        print(f"[director_plan] [WARN] {PLAN_FILENAME} 校验失败（{'；'.join(result['errors'])}）", file=sys.stderr)
+        if is_compact_director_plan(plan):
+            try:
+                return expand_compact_director_plan(
+                    plan,
+                    audio,
+                    style_id=style_id,
+                    composition_profile=profile,
+                    inventory=_optional_document(pipeline_dir, _INVENTORY_FILENAME),
+                    visual_index=_optional_document(pipeline_dir, "00_visual_index.json"),
+                    pipeline_dir=pipeline_dir,
+                )
+            except ValueError as exc:
+                print(f"[director_plan] [WARN] 紧凑 {PLAN_FILENAME} 展开校验失败（{exc}）", file=sys.stderr)
+        else:
+            result = validate_director_plan(plan, audio, profile)
+            if result["ok"]:
+                return result["sanitized_plan"]
+            print(f"[director_plan] [WARN] {PLAN_FILENAME} 校验失败（{'；'.join(result['errors'])}）", file=sys.stderr)
     if generate_fallback:
         try:
             return generate_deterministic_director_plan(
@@ -4325,12 +4769,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     tasks = commands.add_parser("build-tasks", help="生成供 Agent 审阅的任务清单")
-    apply = commands.add_parser("apply-plan", help="校验 Agent 编写的总谱并保存")
+    compact_tasks = commands.add_parser("build-compact-tasks", help="生成精简高信噪比紧凑 IR 导演任务包")
+    apply = commands.add_parser("apply-plan", help="校验 Agent 编写的总谱并保存（支持完整与紧凑 IR）")
     fallback = commands.add_parser("fallback", help="用锁定原话离线生成并保存总谱")
-    for command in (tasks, apply, fallback):
+    for command in (tasks, compact_tasks, apply, fallback):
         command.add_argument("--pipeline-dir", type=Path, required=True)
         command.add_argument("--out", type=Path)
     tasks.add_argument("--style-id", default="style_02")
+    compact_tasks.add_argument("--style-id", default="style_02")
     fallback.add_argument("--style-id", default="style_02")
     apply.add_argument("--plan", "--plan-path", type=Path, help=f"默认从 {PLAN_FILENAME} 读取")
     args = parser.parse_args()
@@ -4339,6 +4785,9 @@ def main() -> None:
     try:
         if args.command == "build-tasks":
             print(build_director_tasks(pipeline_dir, args.style_id, args.out))
+            return
+        if args.command == "build-compact-tasks":
+            print(build_compact_director_tasks(pipeline_dir, args.style_id, args.out))
             return
         audio = read_json(pipeline_dir / _AUDIO_FILENAME)
         profile = _optional_document(pipeline_dir, _COMPOSITION_FILENAME)
@@ -4352,6 +4801,19 @@ def main() -> None:
         output = args.out if args.out is not None else pipeline_dir / PLAN_FILENAME
         if args.command == "apply-plan":
             plan = read_json(args.plan if args.plan is not None else pipeline_dir / PLAN_FILENAME)
+            if is_compact_director_plan(plan):
+                expanded = expand_compact_director_plan(
+                    plan,
+                    audio,
+                    style_id=plan.get("style_id"),
+                    composition_profile=profile,
+                    inventory=inv_doc,
+                    visual_index=vi_doc,
+                    pipeline_dir=pipeline_dir,
+                    valid_broll_names=valid_broll_names,
+                )
+                print(write_json(output, expanded))
+                return
         else:
             plan = generate_deterministic_director_plan(
                 audio, args.style_id,

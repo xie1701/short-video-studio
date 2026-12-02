@@ -350,6 +350,10 @@ def write_confirm_plan_doc(
     mf = read_json(pipeline_dir / "01_manifest.json") if (pipeline_dir / "01_manifest.json").is_file() else {}
     tr = read_json(pipeline_dir / "02_transcript.json") if (pipeline_dir / "02_transcript.json").is_file() else {}
     inv = read_json(pipeline_dir / "00_inventory.json") if (pipeline_dir / "00_inventory.json").is_file() else {}
+    _ri_p = pipeline_dir / "00_raw_intel.json"
+    _ri_doc = read_json(_ri_p) if _ri_p.is_file() else None
+    _track = str((_ri_doc or {}).get("track") or "store")
+    style_label = _safe_style_label(style_id, _track)
 
     items = mf.get("items") or inv.get("clips") or []
     aroll_items = [x for x in items if x.get("role") == "a_roll" and x.get("video_grade", "usable") != "ng" and x.get("usable", True) is not False]
@@ -383,7 +387,7 @@ def write_confirm_plan_doc(
         f"- **真人出镜口播素材**：{len(aroll_items)} 段",
         f"- **实拍空镜/特写素材**：{len(broll_items)} 段",
         f"- **已拦截/标记作废镜头**：{len(ng_items)} 段（不会进入成片）",
-        f"- **本次默认采用画面风格**：`{style_id}`（可随时要求更换其他款式）",
+        f"- **本次默认采用画面风格**：{style_label}（可随时要求更换其他款式）",
         f"- **预计开剪后耗时**：**{eta_summary.get('eta_cn', '约 1～2 分钟')}**（{eta_summary.get('note', '含声音修顺、配画面、字幕与导出')}）",
         (f"- **文案口径**：Agent 已按「去口癖、合并半句、不改事实」整理过，共 **{len(polished_lines)} 句**"
          f"（原始逐字稿 {len(tr.get('segments') or [])} 句），说满 **{final_doc.get('total_dur', 0):.0f} 秒**"
@@ -435,18 +439,24 @@ def write_confirm_plan_doc(
         for ln in polished_lines:
             t_ln = str(ln.get("text") or "").strip()
             if t_ln:
-                lint_items.append({"text": t_ln, "say": t_ln})
+                rec_ln: Dict[str, Any] = {"text": t_ln, "say": t_ln}
+                if ln.get("dur") is not None:
+                    rec_ln["dur"] = ln.get("dur")
+                lint_items.append(rec_ln)
     else:
         for seg in raw_segs:
             t_seg = str(seg.get("text") or "").strip()
             if t_seg:
-                lint_items.append({"text": t_seg, "say": t_seg})
+                rec_seg: Dict[str, Any] = {"text": t_seg, "say": t_seg}
+                if seg.get("start_sec") is not None:
+                    rec_seg["start_sec"] = seg.get("start_sec")
+                if seg.get("end_sec") is not None:
+                    rec_seg["end_sec"] = seg.get("end_sec")
+                lint_items.append(rec_seg)
     lint_issues: List[Dict[str, Any]] = []
     if lint_items:
         try:
             from raw_intel_ingest import lint_script as _lint_script
-            _ri_p = pipeline_dir / "00_raw_intel.json"
-            _ri_doc = read_json(_ri_p) if _ri_p.is_file() else None
             _lint_res = _lint_script(lint_items, raw_intel=_ri_doc)
             lint_issues = list(_lint_res.get("issues") or [])
         except Exception:
@@ -462,6 +472,25 @@ def write_confirm_plan_doc(
             msg_s = str(iss.get("message") or "")
             lines.append(f"- ⚠️ 第 {ln_no} 句「{txt_s}」：{msg_s}")
         next_sec += 1
+
+    # 一手实证与开头兑现自检 + 节奏与时长止损建议（有 00_raw_intel.json 或检出干瘪/注水/空话风险时展示）
+    inv_for_pacing = inv if inv.get("clips") else (mf if mf.get("items") else None)
+    from raw_intel_ingest import render_confirm_plan_intel_sections as _render_intel_sections
+    extra_intel_lines, next_sec, _ = _render_intel_sections(
+        start_sec_no=next_sec,
+        raw_intel=_ri_doc,
+        script_items=lint_items,
+        inventory=inv_for_pacing,
+        track=_track,
+    )
+    if extra_intel_lines:
+        try:
+            from plan_account_calendar import validate_plain_cn as _validate_plain_cn
+        except ImportError:
+            _validate_plain_cn = None
+        if _validate_plain_cn is not None:
+            _validate_plain_cn("\n".join(extra_intel_lines), "00_confirm_plan.md 一手实证与时长止损小节")
+        lines.extend(extra_intel_lines)
 
     lines.extend([
         "",

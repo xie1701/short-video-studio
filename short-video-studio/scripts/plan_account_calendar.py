@@ -35,35 +35,27 @@ if __name__ == "__main__":
 
 from generate_shot_card import generate_shot_card
 from raw_intel_ingest import (
+    _sanitize_plain_cn_display,
     export_script_deliverables,
     lint_script,
+    render_confirm_plan_intel_sections,
     render_lint_markdown,
 )
 
-# 严禁出现在面向用户交付物中的内部方法论黑话与英文缩写
+# 严禁出现在面向用户交付物中的中文内部方法论黑话（英文缩写统一由下方带词界正则精确拦截，避免误杀正常英文词与 snake_case 键名）
 JARGON_BLACKLIST: Tuple[str, ...] = (
     "水桶流",
     "漏斗流",
-    "5A",
     "人设",
-    "A-roll",
-    "B-roll",
-    "LUFS",
-    "LUT",
     "钩子",
     "爆点前置",
-    "J-cut",
-    "L-cut",
-    "Room Tone",
     "完播率",
-    "Micro-Hook",
-    "OCR",
 )
 _JARGON_REGEXES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("5A阶段缩写", re.compile(r"(?<![A-Za-z0-9])A[1-5](?![A-Za-z0-9])", re.IGNORECASE)),
-    ("内部风格编号", re.compile(r"(?<![A-Za-z0-9])style[_-]?\d+(?![A-Za-z0-9])", re.IGNORECASE)),
-    ("英文轨道缩写", re.compile(r"(?<![A-Za-z0-9])[AB]-?roll(?![A-Za-z0-9])", re.IGNORECASE)),
-    ("音画术语缩写", re.compile(r"(?<![A-Za-z0-9])(?:LUFS|LUT|OCR|J-cut|L-cut|Room\s*Tone|Micro-Hook)(?![A-Za-z0-9])", re.IGNORECASE)),
+    ("5A阶段缩写", re.compile(r"(?<![A-Za-z0-9_])(?:5A|A[1-5])(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("内部风格编号", re.compile(r"(?<![A-Za-z0-9_])style[_-]?\d+(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("英文轨道缩写", re.compile(r"(?<![A-Za-z0-9_])[AB]-?roll(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("音画术语缩写", re.compile(r"(?<![A-Za-z0-9_])(?:LUFS|LUT|OCR|J-cut|L-cut|Room\s*Tone|Micro-Hook)(?![A-Za-z0-9_])", re.IGNORECASE)),
 )
 
 STAGE_RATIOS: Dict[int, List[Tuple[str, float]]] = {
@@ -506,7 +498,11 @@ def _default_calendar_templates(
     pain = ind["pain"]
     focus = str(topic or offer or ind["offer"]).strip()
     cust_qs = [str(q).strip() for q in ((raw_intel or {}).get("customer_questions") or []) if str(q).strip()]
-    q0 = cust_qs[0] if cust_qs else f"大家最常问的「{pain}」到底怎么分辨"
+    if not cust_qs:
+        for node in ((raw_intel or {}).get("objection_graph") or []):
+            if isinstance(node, dict) and str(node.get("customer_quote") or "").strip():
+                cust_qs.append(str(node["customer_quote"]).strip())
+    q0 = _sanitize_plain_cn_display(cust_qs[0]) if cust_qs else f"大家最常问的「{pain}」到底怎么分辨"
 
     if track == "creator":
         return {
@@ -1050,6 +1046,9 @@ def _write_entry_new_confirm_plan(
     lint_res: Dict[str, Any],
     style_label: str,
     shot_count: int,
+    raw_intel: Optional[Dict[str, Any]] = None,
+    script_items: Optional[List[Dict[str, Any]]] = None,
+    inventory: Optional[Dict[str, Any]] = None,
 ) -> Path:
     hp = positioning.get("homepage_four_pieces") or {}
     eta = estimate_task_eta("inventory", duration_sec=25.0, clip_count=shot_count)
@@ -1089,13 +1088,26 @@ def _write_entry_new_confirm_plan(
         "## 4. 手机拍摄任务卡已备好",
         f"- 已按这套台词准备 **{shot_count} 个镜头** 拍摄清单（`shot_card.md` + `shot_sketches/*.svg` 构图示意）。",
         "- 建议拍法：" + str(first_item.get("shooting_suggestion") or "边干活边拍"),
+    ]
+
+    next_sec = 5
+    extra_lines, next_sec, _ = render_confirm_plan_intel_sections(
+        start_sec_no=next_sec,
+        raw_intel=raw_intel,
+        script_items=script_items if script_items is not None else [{"text": ln} for ln in pure_lines],
+        inventory=inventory,
+        track=track,
+    )
+    lines.extend(extra_lines)
+
+    lines.extend([
         "",
-        "## 5. 下一步只需要回一个字母",
+        f"## {next_sec}. 下一步只需要回一个字母",
         "- **回 A**：账号定位、4 周计划和第一条台词没问题，我这就照着 `shot_card.md` 去拍",
         "- **回 B**：想改掉哪几条选题或修改口播里的某几句话，直接告诉我",
         "- **回 C**：不想真人出镜拍了，改走全画面特写或动态图解路线",
         "",
-    ]
+    ])
     md_text = "\n".join(lines)
     validate_plain_cn(md_text, "00_confirm_plan.md")
     out_p = pipeline_dir / "00_confirm_plan.md"
@@ -1133,6 +1145,8 @@ def run_entry_new_planning(
         "pain_keywords": [],
         "customer_questions": [],
         "proof_assets": [],
+        "objection_graph": [],
+        "verifiable_facts_ledger": [],
     }
     if raw_intel_path and Path(raw_intel_path).is_file():
         dst_intel = pipeline_dir / "00_raw_intel.json"
@@ -1264,6 +1278,7 @@ def run_entry_new_planning(
         })
 
     eff_style_id = style_id or default_style_id(track)
+    inv_doc = read_json(pipeline_dir / "00_inventory.json") if (pipeline_dir / "00_inventory.json").is_file() else None
     confirm_md = _write_entry_new_confirm_plan(
         pipeline_dir,
         positioning=positioning,
@@ -1273,6 +1288,9 @@ def run_entry_new_planning(
         lint_res=lint_res,
         style_label=_safe_style_label(eff_style_id, track),
         shot_count=len(shots),
+        raw_intel=raw_intel,
+        script_items=script_items,
+        inventory=inv_doc,
     )
 
     return {

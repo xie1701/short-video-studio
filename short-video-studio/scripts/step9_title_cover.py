@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -427,6 +427,536 @@ def write_publish_ops_doc(
     return out_p
 
 
+MARKETING_CLICHE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"做好[「“\"].*?[」”\"][，,]?\s*(?:这处|先盯紧|少走弯路)"),
+    re.compile(r"为什么大家总在[「“\"].*?[」”\"]上吃亏"),
+    re.compile(r"看完就明白"),
+    re.compile(r"收藏备用\s*[｜|]"),
+    re.compile(r"一次看懂"),
+    re.compile(r"1️⃣\s*先看核心现象"),
+    re.compile(r"2️⃣\s*再看容易忽略的细节"),
+    re.compile(r"建议先收藏[，,]?\s*下次真用到"),
+    re.compile(r"很多人问过[「“\"].*?[」”\"]到底怎么判断"),
+    re.compile(r"围绕[「“\"].*?[」”\"]讲透"),
+    re.compile(r"做[「“\"].*?[」”\"]别忽略"),
+    re.compile(r"本期视频按真实细节逐层拆解"),
+    re.compile(r"【深度拆解】"),
+    re.compile(r"从原理到细节讲透"),
+    re.compile(r"用可核验细节还原真相"),
+    re.compile(r"完整过程与常见误区"),
+    re.compile(r"附核对清单"),
+    re.compile(r"你平时遇到过类似情况吗[？?]\s*评论区聊聊"),
+    re.compile(r"下期优先拆解"),
+    re.compile(r"关于[^，,。！？!?]{1,12}[，,]?\s*很多人忽略这步"),
+    re.compile(r"这处[「“\"].*?[」”\"]细节最关键"),
+)
+
+_FACT_NUMBER_RE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)?\s*(?:万|亿|%|％|倍|度|平|平米|平方米|斤|克|公斤|元|块|年|个月|月|天|小时|分钟|秒|次|道|步|条|家|间|人|折|成|米|厘米|毫米|毫升|升|分贝|帧|fps|dB|Hz|kHz|MHz|GHz|GB|TB|W|V|K|k|mAh)"
+    r"|[一二两三四五六七八九十百千万亿]{1,5}(?:万|亿|倍|度|平|斤|元|块|年|个月|天|小时|分钟|次|道|步|条|家|间|折|成))"
+)
+_CONTRAST_CLAUSE_RE = re.compile(
+    r"(?:不是|并非|唔系|唔係|而是|其实|反而|居然|竟然|结果|差了|相差|省了|省下|亏了|赔了|少了|多了|才发现|真相|别再|千万别|≠|超过|不到|只要|只需)"
+)
+
+
+def contains_marketing_cliche(text: str) -> Optional[str]:
+    """检测文本是否命中营销号废话模板；命中返回匹配片段，干净返回 None。"""
+    s = str(text or "")
+    for pat in MARKETING_CLICHE_PATTERNS:
+        m = pat.search(s)
+        if m:
+            return m.group(0)
+    return None
+
+
+def _norm_track_text(text: str) -> str:
+    """归一化用于视/听/文三轨重合度审计的纯字符流。"""
+    s = str(text or "").strip().lower()
+    s = re.sub(r"[\s,，。！？!?、；;：:·|｜/\\\-_—「」『』“”\"'()（）【】\[\]✕✓≠→]+", "", s)
+    return s
+
+
+def _longest_common_substring_len(a: str, b: str) -> int:
+    if not a or not b:
+        return 0
+    prev = [0] * (len(b) + 1)
+    best = 0
+    for ca in a:
+        curr = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, 1):
+            if ca == cb:
+                v = prev[j - 1] + 1
+                curr[j] = v
+                if v > best:
+                    best = v
+        prev = curr
+    return best
+
+
+def _char_jaccard(a: str, b: str) -> float:
+    sa, sb = set(a), set(b)
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / float(len(sa | sb))
+
+
+def _extract_fact_signals(
+    sentences: Sequence[Dict[str, Any]],
+    raw_intel: Optional[Dict[str, Any]] = None,
+    keywords: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    从 `00_raw_intel.json`（一手客诉原话 / 物证数字 / Objection Graph / 可核验事实台账）
+    与 `03_audio_events.json` 中提取高信噪比的事实、具体数字与冲突事件短句，
+    作为去模板化标题、正文与黄金 3 秒三轨互补改写的唯一真实料源。
+    """
+    intel = raw_intel if isinstance(raw_intel, dict) else {}
+    sents = [s for s in (sentences or []) if isinstance(s, dict) and str(s.get("text") or "").strip()]
+    clean_clauses = _extract_clean_clauses(list(sents), max_sentences=max(8, len(sents)))
+    clean_kws = _clean_cover_keywords(list(sents), list(keywords) if keywords else None)
+
+    customer_quotes: List[str] = []
+    evidence_items: List[str] = []
+    intel_numbers: List[str] = []
+
+    def _push_unique(bucket: List[str], val: Any, max_len: int = 36) -> None:
+        raw_s = str(val or "").strip()
+        if not raw_s:
+            return
+        cleaned = _strip_cover_dangling_tail(
+            _trim_sentence_boundary(_strip_leading_meta_intro(_normalize_unpunctuated_copula(raw_s)), max_len),
+            min_len=2,
+        )
+        if not cleaned or len(cleaned) < 2:
+            return
+        if contains_marketing_cliche(cleaned):
+            return
+        if cleaned not in bucket:
+            bucket.append(cleaned)
+
+    for obj in (intel.get("objection_graph") or []):
+        if not isinstance(obj, dict):
+            continue
+        _push_unique(customer_quotes, obj.get("customer_quote"), max_len=26)
+        raw_ev = obj.get("concrete_evidence")
+        if isinstance(raw_ev, (list, tuple)):
+            ev_list = [str(x or "").strip() for x in raw_ev if str(x or "").strip()]
+        elif isinstance(raw_ev, str) and raw_ev.strip():
+            ev_list = [raw_ev.strip()]
+        else:
+            ev_list = []
+        for ev_item in ev_list:
+            _push_unique(evidence_items, ev_item, max_len=32)
+            for m in _FACT_NUMBER_RE.finditer(ev_item):
+                tok = m.group(0).strip()
+                if tok and tok not in intel_numbers:
+                    intel_numbers.append(tok)
+
+    for q in (intel.get("customer_questions") or []):
+        _push_unique(customer_quotes, q, max_len=26)
+    for rp in (intel.get("raw_pain_phrases") or []):
+        if isinstance(rp, dict):
+            _push_unique(customer_quotes, rp.get("quote"), max_len=26)
+        elif isinstance(rp, str):
+            _push_unique(customer_quotes, rp, max_len=26)
+
+    for item in (intel.get("verifiable_facts_ledger") or []):
+        txt_f = (
+            str(item.get("fact") or item.get("text") or item.get("claim") or item.get("evidence") or "").strip()
+            if isinstance(item, dict) else str(item or "").strip()
+        )
+        _push_unique(evidence_items, txt_f, max_len=34)
+        for m in _FACT_NUMBER_RE.finditer(txt_f):
+            tok = m.group(0).strip()
+            if tok and tok not in intel_numbers:
+                intel_numbers.append(tok)
+
+    for pa in (intel.get("proof_assets") or []):
+        if not isinstance(pa, dict):
+            continue
+        for num in (pa.get("extracted_numbers") or []):
+            ns = str(num or "").strip()
+            if ns and ns not in intel_numbers:
+                intel_numbers.append(ns)
+        for fct in (pa.get("extracted_facts") or []):
+            fs = str(fct or "").strip()
+            _push_unique(evidence_items, fs, max_len=34)
+            for m in _FACT_NUMBER_RE.finditer(fs):
+                tok = m.group(0).strip()
+                if tok and tok not in intel_numbers:
+                    intel_numbers.append(tok)
+
+    script_numbers: List[Tuple[str, str]] = []
+    contrast_clauses: List[str] = []
+    question_clauses: List[str] = []
+    event_clauses: List[str] = []
+
+    for s in sents:
+        raw_t = str(s.get("text") or "").strip()
+        if not raw_t:
+            continue
+        if ("?" in raw_t or "？" in raw_t) and len(raw_t) >= 5:
+            _push_unique(question_clauses, raw_t, max_len=28)
+        for part in re.split(r"[。！？!?\n]+", raw_t):
+            p = part.strip()
+            if not p:
+                continue
+            cleaned_p = _strip_cover_dangling_tail(
+                _trim_sentence_boundary(_strip_leading_meta_intro(_normalize_unpunctuated_copula(p)), 30),
+                min_len=3,
+            )
+            if not cleaned_p or len(cleaned_p) < 3 or _is_weak_cover_line(cleaned_p, sentences=list(sents)):
+                continue
+            if cleaned_p not in event_clauses:
+                event_clauses.append(cleaned_p)
+            if _CONTRAST_CLAUSE_RE.search(cleaned_p) and cleaned_p not in contrast_clauses:
+                contrast_clauses.append(cleaned_p)
+            for m in _FACT_NUMBER_RE.finditer(cleaned_p):
+                tok = m.group(0).strip()
+                if tok and all(x[0] != tok for x in script_numbers):
+                    script_numbers.append((tok, cleaned_p))
+
+    for cl in clean_clauses:
+        if cl and cl not in event_clauses and not _is_weak_cover_line(cl, sentences=list(sents)):
+            event_clauses.append(cl)
+        if cl and _CONTRAST_CLAUSE_RE.search(cl) and cl not in contrast_clauses:
+            contrast_clauses.append(cl)
+
+    pain_keywords = [
+        str(k).strip() for k in (intel.get("pain_keywords") or [])
+        if str(k).strip() and len(str(k).strip()) >= 2
+    ]
+
+    return {
+        "customer_quotes": customer_quotes,
+        "evidence_items": evidence_items,
+        "intel_numbers": intel_numbers,
+        "script_numbers": script_numbers,
+        "contrast_clauses": contrast_clauses,
+        "question_clauses": question_clauses,
+        "event_clauses": event_clauses,
+        "keywords": clean_kws,
+        "pain_keywords": pain_keywords,
+    }
+
+
+def audit_three_track_complementarity(
+    visual_cue: str,
+    opening_text: str,
+    first_spoken_line: str,
+    *,
+    sentences: Optional[List[Dict[str, Any]]] = None,
+    raw_intel: Optional[Dict[str, Any]] = None,
+    max_jaccard: float = 0.50,
+    max_lcs_ratio: float = 0.55,
+) -> Dict[str, Any]:
+    """
+    黄金 3 秒「视 / 听 / 文三轨错位互补协议」审计与自动纠偏：
+    - 计算首帧大字 (`opening_text`) 与第一句口播 (`first_spoken_line`) 的字符 Jaccard、
+      最长公共子串重合率 (`lcs_ratio`) 及直接子串复读；
+    - 当重合率超标（画面大字沦为第一句口播的逐字复读机）时，自动优先用
+      「真实数字/物证 -> 后段反常识结果 -> 信息缺口悬念锚点」改写首帧大字，
+      强制在视/听/文之间制造信息缺口，并将审计结果落盘 `09_title_cover.json`。
+    """
+    vis_str = str(visual_cue or "").strip()
+    orig_open = str(opening_text or "").strip()
+    spoken_str = str(first_spoken_line or "").strip()
+
+    def _measure_pair(open_s: str, spk_s: str) -> Tuple[float, float, bool]:
+        na = _norm_track_text(open_s)
+        nb = _norm_track_text(spk_s)
+        if not na or not nb:
+            return 0.0, 0.0, False
+        jac = _char_jaccard(na, nb)
+        lcs = _longest_common_substring_len(na, nb)
+        lcs_r = lcs / float(max(1, min(len(na), len(nb))))
+        is_sub = len(na) >= 3 and (na in nb or nb in na)
+        return jac, lcs_r, is_sub
+
+    jac0, lcs0, sub0 = _measure_pair(orig_open, spoken_str)
+    vis_jac = _char_jaccard(_norm_track_text(vis_str), _norm_track_text(orig_open))
+    overlap_detected = bool(
+        orig_open and spoken_str and (jac0 >= max_jaccard or lcs0 >= max_lcs_ratio or sub0)
+    )
+
+    if not overlap_detected:
+        return {
+            "passed": True,
+            "overlap_detected": False,
+            "rewritten": False,
+            "original_opening_text": orig_open,
+            "final_opening_text": orig_open,
+            "visual_cue": vis_str,
+            "first_spoken_line": spoken_str,
+            "char_jaccard": round(jac0, 4),
+            "lcs_ratio": round(lcs0, 4),
+            "final_char_jaccard": round(jac0, 4),
+            "final_lcs_ratio": round(lcs0, 4),
+            "visual_text_jaccard": round(vis_jac, 4),
+            "rewrite_strategy": "none",
+            "reason": "首帧大字与首句口播已形成错位互补，未出现三轨复读",
+        }
+
+    def _passes(cand: str) -> bool:
+        c = str(cand or "").strip()
+        if not c or len(_norm_track_text(c)) < 2 or len(c) > 12:
+            return False
+        if contains_marketing_cliche(c):
+            return False
+        cj, cl, csub = _measure_pair(c, spoken_str)
+        return cj < max_jaccard and cl < max_lcs_ratio and not csub
+
+    later_sents = list(sentences[1:]) if sentences and len(sentences) > 1 else []
+    sig_later = _extract_fact_signals(later_sents, raw_intel=raw_intel)
+    sig_all = _extract_fact_signals(list(sentences or []), raw_intel=raw_intel)
+
+    chosen = ""
+    strategy = "none"
+
+    # 策略 1：一手物证/片中后段具体数字锚点（不出现在第一句口播里的真实数字最能制造悬念缺口）
+    num_cands: List[str] = []
+    for num_tok in sig_later["intel_numbers"]:
+        num_cands.append(_semantic_phrase_trim(f"实测{num_tok}" if len(num_tok) <= 4 else num_tok, 9))
+        num_cands.append(_semantic_phrase_trim(num_tok, 9))
+    for num_tok, clause in sig_later["script_numbers"]:
+        short_cl = _semantic_phrase_trim(clause, 9)
+        if short_cl:
+            num_cands.append(short_cl)
+        num_cands.append(_semantic_phrase_trim(f"{num_tok}真相" if len(num_tok) <= 5 else num_tok, 9))
+    for ev in sig_later["evidence_items"]:
+        num_cands.append(_semantic_phrase_trim(ev, 9))
+    for cand in num_cands:
+        if _passes(cand):
+            chosen = cand
+            strategy = "number_anchor"
+            break
+
+    # 策略 2：后段反常识结果或对比结论短标
+    if not chosen:
+        result_cands: List[str] = []
+        for cl in sig_later["contrast_clauses"] + sig_later["event_clauses"]:
+            trimmed = _strip_cover_dangling_tail(_semantic_phrase_trim(_strip_leading_quantifier(cl), 9), min_len=3)
+            if trimmed:
+                result_cands.append(trimmed)
+        for q in sig_all["customer_quotes"]:
+            trimmed_q = _strip_cover_dangling_tail(_semantic_phrase_trim(q, 9), min_len=3)
+            if trimmed_q:
+                result_cands.append(trimmed_q)
+        for cand in result_cands:
+            if _passes(cand):
+                chosen = cand
+                strategy = "contrarian_result"
+                break
+
+    # 策略 3：结合视觉物证/具体数字构造互补悬念锚点（保证零复读）
+    if not chosen:
+        all_nums = [tok for tok, _ in sig_all["script_numbers"]] + list(sig_all["intel_numbers"])
+        gap_pool: List[str] = []
+        for nt in all_nums:
+            if _norm_track_text(nt) not in _norm_track_text(spoken_str):
+                gap_pool.append(_semantic_phrase_trim(f"{nt}实测账", 9))
+            else:
+                gap_pool.append("算清这笔账")
+        if vis_str:
+            vis_short = _strip_cover_dangling_tail(_semantic_phrase_trim(vis_str, 7), min_len=2)
+            if vis_short and len(vis_short) >= 2:
+                gap_pool.append(_semantic_phrase_trim(f"{vis_short}实测", 9))
+        gap_pool.extend(["实测账单真相", "真实结果对比", "差价出在哪", "看清关键账", "现场实拍实证"])
+        for cand in gap_pool:
+            if _passes(cand):
+                chosen = cand
+                strategy = "visual_gap_anchor"
+                break
+
+    final_open = chosen or orig_open
+    jac1, lcs1, sub1 = _measure_pair(final_open, spoken_str)
+    passed_final = bool(final_open and jac1 < max_jaccard and lcs1 < max_lcs_ratio and not sub1)
+    return {
+        "passed": passed_final,
+        "overlap_detected": True,
+        "rewritten": final_open != orig_open,
+        "original_opening_text": orig_open,
+        "final_opening_text": final_open,
+        "visual_cue": vis_str,
+        "first_spoken_line": spoken_str,
+        "char_jaccard": round(jac0, 4),
+        "lcs_ratio": round(lcs0, 4),
+        "final_char_jaccard": round(jac1, 4),
+        "final_lcs_ratio": round(lcs1, 4),
+        "visual_text_jaccard": round(_char_jaccard(_norm_track_text(vis_str), _norm_track_text(final_open)), 4),
+        "rewrite_strategy": strategy,
+        "reason": (
+            f"检测到首帧大字与首句口播高度重合(Jaccard={jac0:.2f}, LCS={lcs0:.2f})，已按 {strategy} 自动改写为「{final_open}」制造信息缺口"
+            if final_open != orig_open
+            else f"首帧大字与首句口播重合(Jaccard={jac0:.2f}, LCS={lcs0:.2f})，需人工微调"
+        ),
+    }
+
+
+def measure_360px_thumb_contrast(
+    image_or_path: Any,
+    eval_box: Optional[Tuple[int, int, int, int]] = None,
+) -> Dict[str, Any]:
+    """
+    在 360px 手机信息流缩略宽度下实测封面/首帧文字区前后景相对亮度对比度。
+    输入可为 PIL.Image 或图片路径，eval_box 为原图坐标 (x0, y0, x1, y1)。
+    """
+    if isinstance(image_or_path, (str, Path)):
+        with Image.open(image_or_path) as im_f:
+            img = im_f.convert("RGB")
+    else:
+        img = image_or_path.convert("RGB")
+    orig_w, orig_h = img.size
+    target_w = 360
+    target_h = max(64, int(round(orig_h * target_w / float(max(1, orig_w)))))
+    thumb = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    if eval_box is None:
+        box_orig = (60, 140, max(120, orig_w - 60), min(orig_h, int(orig_h * 0.55)))
+    else:
+        box_orig = eval_box
+    x0 = max(0, min(target_w - 8, int(round(box_orig[0] * target_w / float(max(1, orig_w))))))
+    y0 = max(0, min(target_h - 8, int(round(box_orig[1] * target_h / float(max(1, orig_h))))))
+    x1 = max(x0 + 8, min(target_w, int(round(box_orig[2] * target_w / float(max(1, orig_w))))))
+    y1 = max(y0 + 8, min(target_h, int(round(box_orig[3] * target_h / float(max(1, orig_h))))))
+    patch = np.asarray(thumb.crop((x0, y0, x1, y1)), dtype=np.float32)
+    luma = 0.2126 * patch[:, :, 0] + 0.7152 * patch[:, :, 1] + 0.0722 * patch[:, :, 2]
+    luma_std = float(np.std(luma))
+    lin = np.clip(luma / 255.0, 0.0, 1.0)
+    lin = np.where(lin <= 0.03928, lin / 12.92, ((lin + 0.055) / 1.055) ** 2.4)
+    ratio = round(float((np.percentile(lin, 96) + 0.05) / (np.percentile(lin, 8) + 0.05)), 2)
+    return {
+        "width_px": target_w,
+        "height_px": target_h,
+        "contrast_ratio": ratio,
+        "luma_std": round(luma_std, 2),
+        "legible_ok": bool(ratio >= 3.8 and luma_std >= 16.0),
+    }
+
+
+def _build_fact_driven_titles(
+    signals: Dict[str, Any],
+    *,
+    clean_hook: str,
+    clean_seed: str,
+    core_line: str,
+    top_kw: str,
+    sec_kw: str,
+    max_chars: int,
+    style: str,
+) -> List[str]:
+    """基于真实数字、一手客诉原话、反常识结论与具体事件短句生成 3 条零模板差异化标题。"""
+    quotes = list(signals.get("customer_quotes") or [])
+    evidences = list(signals.get("evidence_items") or [])
+    nums = list(signals.get("script_numbers") or [])
+    intel_nums = list(signals.get("intel_numbers") or [])
+    contrasts = list(signals.get("contrast_clauses") or [])
+    events = list(signals.get("event_clauses") or [])
+    questions = list(signals.get("question_clauses") or [])
+
+    raw_pool: List[str] = []
+    if style == "douyin":
+        if clean_seed:
+            raw_pool.append(clean_seed)
+        if nums:
+            raw_pool.append(nums[0][1])
+        if contrasts:
+            raw_pool.append(contrasts[0])
+        if quotes:
+            raw_pool.append(quotes[0])
+        if evidences:
+            raw_pool.append(evidences[0])
+        for ev in events:
+            raw_pool.append(ev)
+        if clean_hook:
+            raw_pool.append(clean_hook)
+        if core_line:
+            raw_pool.append(core_line)
+        if nums and core_line:
+            raw_pool.append(f"{nums[0][0]}，{core_line}")
+        if intel_nums and top_kw:
+            raw_pool.append(f"{top_kw}实测数据：{intel_nums[0]}")
+        if top_kw and sec_kw:
+            raw_pool.append(f"{top_kw}和{sec_kw}的真实差别")
+        if top_kw:
+            raw_pool.append(f"{top_kw}一线实拍记录")
+            raw_pool.append(f"拍清{top_kw}的真实账")
+    elif style == "xhs":
+        if quotes:
+            raw_pool.append(quotes[0])
+        if nums:
+            raw_pool.append(f"{nums[0][0]}｜{_semantic_phrase_trim(nums[0][1], max(6, max_chars - len(nums[0][0]) - 1))}")
+            raw_pool.append(nums[0][1])
+        if intel_nums and top_kw:
+            raw_pool.append(f"{top_kw}{intel_nums[0]}实拍记录")
+        if evidences:
+            raw_pool.append(evidences[0])
+        if contrasts:
+            raw_pool.append(contrasts[0])
+        if questions:
+            raw_pool.append(questions[0])
+        for ev in events:
+            raw_pool.append(ev)
+        if clean_hook:
+            raw_pool.append(clean_hook)
+        if core_line:
+            raw_pool.append(core_line)
+        if top_kw and sec_kw:
+            raw_pool.append(f"{top_kw}与{sec_kw}对照")
+        if top_kw:
+            raw_pool.append(f"{top_kw}实拍笔记")
+            raw_pool.append(f"真看清{top_kw}")
+    else:  # bilibili (<=40字：事实 + 冲突/结果/物证组合)
+        if clean_hook and contrasts and contrasts[0] != clean_hook:
+            raw_pool.append(f"{_trim_sentence_boundary(clean_hook, 19)}：{_trim_sentence_boundary(contrasts[0], 19)}")
+        if nums and evidences:
+            raw_pool.append(f"{_trim_sentence_boundary(nums[0][1], 20)}｜{_trim_sentence_boundary(evidences[0], 18)}")
+        if quotes and core_line:
+            raw_pool.append(f"{_trim_sentence_boundary(quotes[0], 18)}？{_trim_sentence_boundary(core_line, 19)}")
+        if clean_seed and core_line and clean_seed != core_line:
+            raw_pool.append(f"{_trim_sentence_boundary(clean_seed, 19)}，{_trim_sentence_boundary(core_line, 19)}")
+        if len(events) >= 2:
+            raw_pool.append(f"{_trim_sentence_boundary(events[0], 19)}｜{_trim_sentence_boundary(events[1], 19)}")
+        if contrasts:
+            raw_pool.append(contrasts[0])
+        if evidences:
+            raw_pool.append(evidences[0])
+        for ev in events:
+            raw_pool.append(ev)
+        if top_kw and sec_kw:
+            raw_pool.append(f"{top_kw}和{sec_kw}到底差在哪？实拍全过程记录")
+        if top_kw:
+            raw_pool.append(f"{top_kw}现场实拍：把账和过程拍明白")
+
+    out: List[str] = []
+    seen_norm: set[str] = set()
+    for raw_t in raw_pool:
+        cand = _strip_cover_dangling_tail(_trim_sentence_boundary(str(raw_t or "").strip(), max_chars), min_len=3)
+        if not cand or len(cand) < 3 or contains_marketing_cliche(cand):
+            continue
+        nk = _norm_track_text(cand)
+        if not nk or nk in seen_norm:
+            continue
+        seen_norm.add(nk)
+        out.append(cand)
+        if len(out) >= 3:
+            break
+
+    fallbacks = [
+        _trim_sentence_boundary(f"{top_kw}现场实拍记录", max_chars),
+        _trim_sentence_boundary(f"{top_kw}具体数据实测", max_chars),
+        _trim_sentence_boundary(f"{top_kw}前后结果对照", max_chars),
+    ]
+    for fb in fallbacks:
+        if len(out) >= 3:
+            break
+        nk = _norm_track_text(fb)
+        if fb and nk not in seen_norm and not contains_marketing_cliche(fb):
+            seen_norm.add(nk)
+            out.append(fb)
+    return out[:3]
+
+
 def build_publish_copy_pack(
     pipeline_dir: Path,
     title_seed: str,
@@ -438,22 +968,32 @@ def build_publish_copy_pack(
     cover_sub: str = "",
     has_4k_covers: bool = False,
     attribution_code: str = "",
+    raw_intel: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     生成分平台差异化发布文案交付包（09_publish_copy_pack.md/.json）：
-    同一份素材按不同平台消费场景重写标题钩子、正文节奏与互动引导，绝不一键群发同质文案。
+    基于 00_raw_intel.json（一手客诉原话、物证数字、异议图谱）与 03_audio_events.json 真实事实/数字/冲突事件生成，
+    彻底清零营销号废话模板，绝不一键群发同质文案。
     """
-    clean_kws = _clean_cover_keywords(sentences, keywords)
-    clean_clauses = _extract_clean_clauses(sentences, max_sentences=6)
-    raw_hook_str = _recover_complete_clause(str(hook_text or title_seed or "真实拆解"), sentences)
+    if raw_intel is None:
+        intel_p = Path(pipeline_dir) / "00_raw_intel.json"
+        if intel_p.is_file():
+            try:
+                raw_intel = read_json(intel_p)
+            except Exception:
+                raw_intel = {}
+    signals = _extract_fact_signals(sentences, raw_intel=raw_intel, keywords=keywords)
+    clean_kws = signals["keywords"]
+    clean_clauses = signals["event_clauses"] or _extract_clean_clauses(sentences, max_sentences=6)
+    raw_hook_str = _recover_complete_clause(str(hook_text or title_seed or "现场实拍记录"), sentences)
     raw_hook_norm = _strip_leading_meta_intro(_normalize_unpunctuated_copula(raw_hook_str))
     clean_hook = _strip_cover_dangling_tail(
-        _trim_sentence_boundary(raw_hook_norm, 28) or (clean_clauses[0] if clean_clauses else "真实拆解"),
+        _trim_sentence_boundary(raw_hook_norm, 28) or (clean_clauses[0] if clean_clauses else "现场实拍记录"),
         min_len=3,
     )
     if _is_weak_cover_line(clean_hook, sentences=sentences):
-        clean_hook = (clean_clauses[0] if clean_clauses else "") or "真实拆解"
-    top_kw = _semantic_phrase_trim(clean_kws[0], 8) if clean_kws else (_semantic_phrase_trim(clean_hook, 6) or "核心要点")
+        clean_hook = (clean_clauses[0] if clean_clauses else "") or "现场实拍记录"
+    top_kw = _semantic_phrase_trim(clean_kws[0], 8) if clean_kws else (_semantic_phrase_trim(clean_hook, 6) or "核心事实")
     sec_kw = _semantic_phrase_trim(
         next((k for k in clean_kws[1:] if k != top_kw and k not in top_kw and top_kw not in k), ""),
         8,
@@ -491,50 +1031,109 @@ def build_publish_copy_pack(
         _trim_sentence_boundary(_strip_leading_meta_intro(_normalize_unpunctuated_copula(raw_seed_str)), 28),
         min_len=3,
     )
-    if _is_weak_cover_line(clean_seed, sentences=sentences):
+    if _is_weak_cover_line(clean_seed, sentences=sentences) or contains_marketing_cliche(clean_seed):
         clean_seed = ""
-    primary_dy = clean_seed or clean_hook
-    dy_t2 = (
-        _trim_sentence_boundary(f"做好「{top_kw}」，这处「{sec_kw}」细节最关键", 28)
-        if sec_kw
-        else _trim_sentence_boundary(f"做好「{top_kw}」，先盯紧最关键这步", 28)
+
+    dy_titles = _build_fact_driven_titles(
+        signals,
+        clean_hook=clean_hook,
+        clean_seed=clean_seed,
+        core_line=core_line,
+        top_kw=top_kw,
+        sec_kw=sec_kw,
+        max_chars=28,
+        style="douyin",
     )
-    dy_t3 = _trim_sentence_boundary(f"为什么大家总在「{top_kw}」上吃亏？看完就明白", 28)
-    dy_titles = list(dict.fromkeys([t for t in (primary_dy, dy_t2, dy_t3) if t]))
-    while len(dy_titles) < 3:
-        dy_titles.append(_trim_sentence_boundary(f"关于「{top_kw}」的真实实操细节拆解", 28))
+    xhs_titles = _build_fact_driven_titles(
+        signals,
+        clean_hook=clean_hook,
+        clean_seed=clean_seed,
+        core_line=core_line,
+        top_kw=top_kw,
+        sec_kw=sec_kw,
+        max_chars=20,
+        style="xhs",
+    )
+    bili_titles = _build_fact_driven_titles(
+        signals,
+        clean_hook=clean_hook,
+        clean_seed=clean_seed,
+        core_line=core_line,
+        top_kw=top_kw,
+        sec_kw=sec_kw,
+        max_chars=40,
+        style="bilibili",
+    )
 
-    xhs_titles = [
-        _trim_sentence_boundary(f"收藏备用｜{top_kw}一次看懂", 20),
-        _trim_sentence_boundary(f"关于{top_kw}，很多人忽略这步", 20),
-        _trim_sentence_boundary(f"{_trim_sentence_boundary(clean_hook, 13)}（附核对清单）", 20),
-    ]
-    bili_titles = [
-        _trim_sentence_boundary(f"【深度拆解】{_trim_sentence_boundary(clean_hook, 24)}？从原理到细节讲透", 40),
-        _trim_sentence_boundary(f"为什么「{top_kw}」和直觉相反？用可核验细节还原真相", 40),
-        _trim_sentence_boundary(f"{_trim_sentence_boundary(clean_seed or clean_hook, 22)}：完整过程与常见误区", 40),
-    ]
+    lead_quote = signals["customer_quotes"][0] if signals["customer_quotes"] else ""
+    lead_evidence = signals["evidence_items"][0] if signals["evidence_items"] else ""
+    lead_num_tok, lead_num_clause = (
+        signals["script_numbers"][0]
+        if signals["script_numbers"]
+        else ((signals["intel_numbers"][0], lead_evidence or clean_hook) if signals["intel_numbers"] else ("", ""))
+    )
+    lead_contrast = signals["contrast_clauses"][0] if signals["contrast_clauses"] else ""
+    third_fact = next(
+        (
+            cl for cl in [*signals["evidence_items"], *signals["contrast_clauses"], *clean_clauses]
+            if cl and cl != clean_hook and cl != core_line and cl not in clean_hook and cl not in core_line
+        ),
+        "",
+    )
 
+    # 抖音/视频号正文：≤100 字，口语短句直给真实事实/数字/客诉原话
+    dy_parts: List[str] = []
+    if lead_quote:
+        dy_parts.append(_trim_sentence_boundary(lead_quote, 32))
+    if lead_num_clause and lead_num_clause not in dy_parts:
+        dy_parts.append(_trim_sentence_boundary(lead_num_clause, 36))
+    if not dy_parts:
+        dy_parts.append(_trim_sentence_boundary(clean_hook, 38))
+    if core_line and core_line not in dy_parts[0] and len("。".join(dy_parts)) < 60:
+        dy_parts.append(_trim_sentence_boundary(core_line, 36))
+    if lead_evidence and lead_evidence not in "。".join(dy_parts) and len("。".join(dy_parts)) < 68:
+        dy_parts.append(_trim_sentence_boundary(lead_evidence, 30))
+    dy_anchor = lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw)
+    dy_tail = f"关于「{dy_anchor}」，你实际碰到的数据或情况是多少？" if len("。".join(dy_parts)) <= 72 else ""
     dy_body = _trim_sentence_boundary(
-        f"{_trim_sentence_boundary(clean_hook, 38)}。{_trim_sentence_boundary(core_line, 40)}。你平时遇到过类似情况吗？评论区聊聊。",
+        "。".join([p.rstrip("。！？!?") for p in dy_parts if p]) + ("。" + dy_tail if dy_tail else "。"),
         100,
     )
-    xhs_paragraphs = [
-        f"很多人问过「{top_kw}」到底怎么判断，今天直接把最关键的细节拆开讲清楚。",
-        f"1️⃣ 先看核心现象：{clean_hook}。",
-        f"2️⃣ 再看容易忽略的细节：{core_line}。",
-        "建议先收藏，下次真用到的时候照着核对一遍，不容易走弯路。",
-    ]
-    bili_pair = f"「{top_kw}」与「{sec_kw}」" if sec_kw else f"「{top_kw}」"
-    bili_desc = (
-        f"{clean_hook}。本期视频按真实细节逐层拆解{bili_pair}背后的关键差别，"
-        f"并附上可直接核对的实操要点。如果你有不同看法或补充案例，欢迎在评论区讨论。"
-    )
-    bili_pinned = f"置顶互动：你对「{top_kw}」最在意哪一点？在评论区告诉我，下期优先拆解。"
 
-    tags_dy = "#真实记录 #实用干货 #细节拆解 #日常避坑" if track == "creator" else "#同城探店 #实体店日常 #本地生活 #真实记录"
-    tags_xhs = "#涨知识 #实用经验 #生活技巧 #避坑指南 #干货收藏" if track == "creator" else "#本地好店 #同城推荐 #实体店实拍 #门店日常 #真实测评"
-    tags_bili = f"#{top_kw} #知识科普 #深度拆解 #实用技巧 #真实体验 #逻辑思维 #避坑指南 #细节控"
+    # 小红书正文：真实笔记口吻，零 emoji 序号/零营销号套话
+    xhs_paragraphs: List[str] = []
+    if lead_quote:
+        xhs_paragraphs.append(f"先说真实常被问到的一句：「{lead_quote.rstrip('。')}」。")
+    else:
+        xhs_paragraphs.append(f"{clean_hook.rstrip('。')}。")
+    if lead_evidence:
+        xhs_paragraphs.append(f"现场能直接核对到的事实：{lead_evidence.rstrip('。')}。")
+    elif lead_num_clause and lead_num_clause != clean_hook:
+        xhs_paragraphs.append(f"实测数字记在这里：{lead_num_clause.rstrip('。')}。")
+    elif core_line and core_line != clean_hook:
+        xhs_paragraphs.append(f"{core_line.rstrip('。')}。")
+    if lead_contrast and all(lead_contrast not in p for p in xhs_paragraphs):
+        xhs_paragraphs.append(f"实际反差落在这一处：{lead_contrast.rstrip('。')}。")
+    elif third_fact and all(third_fact not in p for p in xhs_paragraphs):
+        xhs_paragraphs.append(f"{third_fact.rstrip('。')}。")
+    xhs_anchor = lead_num_tok or sec_kw or top_kw
+    xhs_paragraphs.append(f"把这组「{xhs_anchor}」实拍细节记下来，有不一样的一线情况可以直接在底下补充。")
+
+    # B 站简介与置顶评论：信息密度优先，零套话
+    bili_bits = [clean_hook.rstrip("。")]
+    if core_line and core_line != clean_hook:
+        bili_bits.append(core_line.rstrip("。"))
+    if lead_evidence and lead_evidence not in "。".join(bili_bits):
+        bili_bits.append(f"可核验依据：{lead_evidence.rstrip('。')}")
+    elif third_fact and third_fact not in "。".join(bili_bits):
+        bili_bits.append(third_fact.rstrip("。"))
+    bili_desc = "。".join(bili_bits) + "。"
+    bili_anchor = lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw)
+    bili_pinned = f"片里拍到的「{bili_anchor}」，你们平时碰到的是什么版本？评论里直接报数字对比。"
+
+    tags_dy = f"#{top_kw} #真实记录 #一线实拍" + (f" #{sec_kw}" if sec_kw else "") if track == "creator" else f"#{top_kw} #同城探店 #实体店日常 #真实记录"
+    tags_xhs = f"#{top_kw} #真实体验 #实测记录" + (f" #{sec_kw}" if sec_kw else "") if track == "creator" else f"#{top_kw} #本地好店 #实体店实拍 #真实体验"
+    tags_bili = f"#{top_kw}" + (f" #{sec_kw}" if sec_kw else "") + " #真实记录 #实测数据 #一线实拍"
 
     pack = {
         "attribution_code": attribution_code,
@@ -2450,48 +3049,40 @@ def run_step9(
         alt_st = _semantic_phrase_trim(top_kw if sub_topic == sec_kw else sec_kw, 8)
         sub_topic = alt_st if alt_st and not _is_weak_cover_line(alt_st, script_blob=script_blob, sentences=sentences) else ""
 
+    fact_signals = _extract_fact_signals(sentences, raw_intel=raw_intel, keywords=keywords)
+    seed_for_titles = (
+        _trim_sentence_boundary(fact_signals["customer_quotes"][0], 26)
+        if fact_signals["customer_quotes"]
+        else (
+            _trim_sentence_boundary(f"{t_c1}，{t_c2}", 26)
+            if (t_c2 and t_c2 != t_c1)
+            else _trim_sentence_boundary(hook_for_copy, 26)
+        )
+    )
+    titles = _build_fact_driven_titles(
+        fact_signals,
+        clean_hook=hook_for_copy,
+        clean_seed=seed_for_titles,
+        core_line=t_c2_colon or t_c1,
+        top_kw=top_kw,
+        sec_kw=sec_kw,
+        max_chars=28,
+        style="douyin",
+    )
     if track == "store":
-        q_lead = (
-            f"被问最多的问题：{_trim_sentence_boundary(raw_qs[0], 18)}"
-            if raw_qs
-            else (_trim_sentence_boundary(f"{t_c1}，{t_c2}", 26) if (t_c2 and t_c2 != t_c1) else _trim_sentence_boundary(hook_for_copy, 26))
-        )
-        t_2 = (
-            _trim_sentence_boundary(f"围绕「{top_kw}」讲透{sec_kw or '核心标准'}，门店一线实拍说明白", 28)
-            if top_kw
-            else t_c1
-        )
-        t_3 = _trim_sentence_boundary(f"做好「{top_kw}」少走弯路：{t_c2_colon or t_c1}", 28)
-        titles = list(dict.fromkeys([t for t in (q_lead, t_2, t_3) if t]))
-        while len(titles) < 3:
-            titles.append(_trim_sentence_boundary(f"门店实拍：把「{top_kw}」标准讲透", 28))
         cover_sub = (
             _semantic_phrase_trim(f"门店实拍 · {pain_phrase}", 14)
             if pain_phrase
             else (f"实拍纪实 · {sub_topic}" if sub_topic and sub_topic not in (cover_main_l1, cover_main_l2) else default_sub_fallback)
         )
-        hashtags = "#同城探店 #实体店日常 #本地生活 #真实记录 #一线实拍"
+        hashtags = f"#{top_kw} #同城探店 #实体店日常 #本地生活 #真实记录"
     else:
-        q_lead = (
-            f"大家常问：{_trim_sentence_boundary(raw_qs[0], 18)}"
-            if raw_qs
-            else (_trim_sentence_boundary(f"{t_c1}，{t_c2}", 26) if (t_c2 and t_c2 != t_c1) else _trim_sentence_boundary(hook_for_copy, 26))
-        )
-        t_2 = (
-            _trim_sentence_boundary(f"做「{top_kw}」别忽略{sec_kw or '这个关键细节'}，完整实操思路拆给你看", 28)
-            if top_kw
-            else t_c1
-        )
-        t_3 = _trim_sentence_boundary(f"「{top_kw}」想留住人：{t_c2_colon or t_c1}", 28)
-        titles = list(dict.fromkeys([t for t in (q_lead, t_2, t_3) if t]))
-        while len(titles) < 3:
-            titles.append(_trim_sentence_boundary(f"围绕「{top_kw}」的完整实操拆解", 28))
         cover_sub = (
             f"实操复盘 · {sub_topic}"
             if sub_topic and sub_topic not in (cover_main_l1, cover_main_l2)
             else default_sub_fallback
         )
-        hashtags = "#短视频实操 #创作复盘 #内容拆解 #经验分享 #干货"
+        hashtags = f"#{top_kw} #真实记录 #一线实拍 #实测数据"
 
     if is_code_video:
         raw_spec_title = str(code_spec_doc.get("title") or "").strip()
@@ -2635,6 +3226,47 @@ def run_step9(
             cover_main_l2 = cand_b or _semantic_phrase_trim(sent2_clean, 9) or default_sub_fallback
 
     titles = [_strip_cover_dangling_tail(str(t).rstrip("。"), min_len=3) for t in titles if str(t).strip()]
+
+    # 黄金 3 秒「视 / 听 / 文三轨错位互补协议」强制审计：杜绝首帧大字照抄第一句口播
+    dp_tth = dir_plan.get("three_track_hook") if isinstance(dir_plan.get("three_track_hook"), dict) else {}
+    edl_clips = list(edl.get("clips") or [])
+    first_clip_cue = str((edl_clips[0].get("purpose") or edl_clips[0].get("track_role") or "") if edl_clips else "").strip()
+    visual_cue_for_audit = str(
+        dp_tth.get("visual_cue")
+        or (cov_spec.get("dish_or_subject") if isinstance(cov_spec, dict) else "")
+        or first_clip_cue
+        or top_kw
+        or "主讲人实拍特写"
+    ).strip()
+    if dp_tth.get("opening_text") and not is_code_video:
+        dp_open = _semantic_phrase_trim(str(dp_tth["opening_text"]).strip(), 10)
+        if dp_open and not _is_weak_cover_line(dp_open, script_blob=script_blob, sentences=sentences):
+            cover_main_l1 = dp_open
+    first_spoken_line = str(sentences[0].get("text") or "").strip() if sentences else ""
+    three_track_audit = audit_three_track_complementarity(
+        visual_cue_for_audit,
+        cover_main_l1,
+        first_spoken_line,
+        sentences=sentences,
+        raw_intel=raw_intel,
+    )
+    if three_track_audit.get("rewritten") and three_track_audit.get("final_opening_text"):
+        new_l1 = str(three_track_audit["final_opening_text"]).strip()
+        if new_l1 and new_l1 != cover_main_l1:
+            cover_main_l1 = new_l1
+            if cover_main_l2 == cover_main_l1 or cover_main_l1 in cover_main_l2 or cover_main_l2 in cover_main_l1:
+                alt_l2 = next(
+                    (
+                        _semantic_phrase_trim(cl, 9)
+                        for cl in (fact_signals["contrast_clauses"] + fact_signals["evidence_items"] + clean_clauses[1:])
+                        if _semantic_phrase_trim(cl, 9)
+                        and _semantic_phrase_trim(cl, 9) != cover_main_l1
+                        and cover_main_l1 not in _semantic_phrase_trim(cl, 9)
+                    ),
+                    default_sub_fallback,
+                )
+                cover_main_l2 = alt_l2 or default_sub_fallback
+
     cover_main = f"{cover_main_l1}\n{cover_main_l2}"
     cover_path = pipeline_dir / "09_cover.jpg"
     cover_3x4_path = pipeline_dir / "09_cover_3x4.jpg"
@@ -3408,6 +4040,7 @@ def run_step9(
     lin_l = np.where(lin_l <= 0.03928, lin_l / 12.92, ((lin_l + 0.055) / 1.055) ** 2.4)
     measured_cover_wcag = round(float((np.percentile(lin_l, 96) + 0.05) / (np.percentile(lin_l, 8) + 0.05)), 2)
     thumb_180_legible_ok = bool(measured_cover_wcag >= 3.8 and thumb_luma_std >= 18.0)
+    thumb_360px_metrics = measure_360px_thumb_contrast(composed, eval_box=thumb_eval_box)
 
     md_content = "\n".join([
         "# 标题与黄金封面交付方案",
@@ -3416,6 +4049,7 @@ def run_step9(
         f"- **黄金封面选帧**：{best_meta.get('detail', '首帧回退')} (综合分 `{best_meta.get('score', 0)}` | 卡片Y={card_y} | 调色同步={'是' if best_meta.get('graded_matched') else '否'} | 180px缩略图={'通过' if thumb_180_legible_ok else '偏低'})",
         f"- **封面主大字**：`{cover_main.replace(chr(10), ' / ')}`",
         f"- **封面副标签**：`{fit_sub}`",
+        f"- **首帧大字与口播配合**：{'已错位互补（不复读首句）' if three_track_audit.get('passed') else '建议微调大字避免与第一句口播重复'}",
         f"- **双构图封面**：`{cover_path.name}` (9:16 首帧) & `{cover_3x4_path.name}` (3:4 主页网格) & `{ui_preview_path.name}` (平台UI遮罩预览)",
         "",
         "## 备选发布标题（3 选 1，已去 AI 套话）",
@@ -3462,6 +4096,7 @@ def run_step9(
         cover_sub=fit_sub,
         has_4k_covers=has_4k,
         attribution_code=attr_code,
+        raw_intel=raw_intel,
     )
     ops_path = write_publish_ops_doc(
         pipeline_dir,
@@ -3496,12 +4131,14 @@ def run_step9(
         "titles": titles,
         "cover_main": cover_main,
         "cover_sub": fit_sub,
+        "three_track_audit": three_track_audit,
         "hashtags": hashtags,
         "best_frame_meta": best_meta,
         "card_y": card_y,
         "thumb_180_legible_ok": thumb_180_legible_ok,
         "measured_cover_wcag": measured_cover_wcag,
         "thumb_180_contrast_ratio": measured_cover_wcag,
+        "thumb_360px_contrast": thumb_360px_metrics,
         "person_cutout_applied": person_cutout_applied,
         "cover_mode": cover_mode,
         "cover_aspect": cover_aspect,
