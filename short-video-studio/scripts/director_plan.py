@@ -18,7 +18,18 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from common import read_json, write_json
 
 TASKS_FILENAME = "03b_director_tasks.json"
+COMPACT_TASKS_FILENAME = "03b_director_compact_tasks.json"
 PLAN_FILENAME = "03b_director_plan.json"
+COMPACT_ACT_FIELDS = (
+    "sentence_ids",
+    "role",
+    "camera",
+    "broll_policy",
+    "broll_keywords",
+    "visual_headline",
+    "music_cue",
+    "three_track_hook",
+)
 STYLE_02_UNIFIED_PRIMITIVES = (
     "opening_triad", "left_right_punch", "giant_anchor_sub",
     "pain_slam_danmaku", "stacked_dual_color", "list_gather_depth",
@@ -37,7 +48,11 @@ GBRO_STYLES = tuple(f"style-{i:02d}" for i in range(1, 11))
 _AUDIO_FILENAME = "03_audio_events.json"
 _COMPOSITION_FILENAME = "01b_composition_profile.json"
 _INVENTORY_FILENAME = "00_inventory.json"
-_GENERIC_FRAME8_MARKERS = ("夫妻店到" + "雇人断层", "夫妻店到" + "雇人", "01/02" + "/03")
+_GENERIC_PLACEHOLDER_PATTERNS = (
+    re.compile(r"01\s*/\s*02\s*/\s*03"),
+    re.compile(r"(?i)\b(?:todo|tbd|placeholder)\b"),
+    re.compile(r"(?:通用黑卡|标题占位|文案占位|示例标题|待填写)"),
+)
 _BOUND_NOUN_SUFFIX_BEFORE_COPULA = frozenset("感性度率力化者员师家型制法")
 _HIGH_DENSITY_BEAT_STYLES = frozenset({"style_09", "style_15", "style_16", "style_19", "style_22", "style_24"})
 _DANGLING_HARD_PARTICLES = frozenset("的嘅地得之把被从向给和与在喺是系係")
@@ -57,7 +72,7 @@ _HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]+")
 _LATIN = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")
 _CONNECTIVES = "的地得和与與及以并並跟也都再在就了着著嘅"
 _ENTITY_END = re.compile(r"(?:集团|集團|公司|银行|銀行|资本|資本|科技|基金|证券|證券|大学|大學|"
-                         r"学院|學院|医院|醫院|茶楼|茶樓|餐厅|餐廳|酒店|品牌|先生|女士)$")
+                         r"学院|學院|医院|醫院|餐厅|餐廳|酒店|门店|門店|会馆|會館|品牌|先生|女士)$")
 
 _CN_DIGITS = "零〇一二两兩三四五六七八九"
 _CN_TO_DIGITS = str.maketrans(_CN_DIGITS + "點点萬億", "0012223456789..万亿")
@@ -119,13 +134,18 @@ _CONCLUSION_WEAK_START = frozenset("的地得了是在把他你我她它您咱�
 _LIST_LEAD = re.compile(r"(?P<count>[二两兩三四五六七八九2-9])大(?:天王|招牌|特色|单品|單品|品类|品類|款式)"
                         r"|主要有|包括|分为|分為")
 _LIST_JOIN = re.compile(r"[,，、；;：:]|同埋|以及|还有|還有|加埋")
-_STORE_TERMS = re.compile(r"探店|实体店|實體店|门店|門店|店铺|店舖|门市|門市|展厅|展廳|茶楼|茶樓|点心|點心|"
+_STORE_TERMS = re.compile(r"探店|实体店|實體店|门店|門店|店铺|店舖|门市|門市|展厅|展廳|食府|工坊|工作室|"
                           r"招牌|主打|后厨|後廚|餐厅|餐廳|菜单|菜單|到店|开店|開店|"
-                          r"四大天王|[百千0-9]平")
+                          r"大厅|大堂|包间|包厢|[百千0-9]平")
 _STORE_INTRO = re.compile(r"探店|(?:带|帶)大家(?:逛|睇|看)|走[进進]")
 _SHOWCASE = re.compile(r"(?:招牌|主打|特色)(?:菜|产品|產品|项目|項目)?(?:\s*(?:就)?[是系係]|[：:])")
+_VENUE_NAME_SUFFIX = (
+    r"(?:[门門]店|餐[厅廳]|酒[楼樓店吧]|展[厅廳]|工坊|工作室|品牌|公司|中心|店|"
+    r"[^\s，,。！？!?、；;：:一了着过就也都再的嘅这那下个进進到来來去逛看拍搜点點给給帮幫支收留关關评評私]{1,2}"
+    r"(?:[楼樓]|[馆館]|[厅廳]|坊|堂|[铺舖]|居|[轩軒]|[庄莊]|[厂廠]|屋|院|城))"
+)
 _CTA = re.compile(
-    r"评论区|評論區|留言|关注|關注|(?:点赞|點讚)(?!\s*(?:茶[楼樓]|餐[厅廳]|[门門]店|店))"
+    rf"评论区|評論區|留言|关注|關注|(?:点赞|點讚)(?!\s*{_VENUE_NAME_SUFFIX})"
     r"|收藏|私信|主页|主頁|预约|預約|领取|領取|点击|點擊"
 )
 
@@ -347,6 +367,425 @@ def _render_director_prompt_md(
         "",
     ])
     return "\n".join(lines)
+
+
+def build_compact_director_tasks(
+    pipeline_dir: Path,
+    style_id: str = "style_02",
+    out_path: Optional[Path] = None,
+) -> Path:
+    """导出精简高信噪比紧凑导演任务包 (`03b_director_compact_tasks.json`)，供宿主大模型只填 8 个核心字段。"""
+    pipeline_dir = Path(pipeline_dir)
+    audio_events = read_json(pipeline_dir / _AUDIO_FILENAME)
+    sentences, total = _timeline(audio_events)
+    prosody = _sentence_prosody_metrics(sentences, audio_events)
+    profile = _optional_document(pipeline_dir, _COMPOSITION_FILENAME)
+    pool = _broll_pool(
+        _optional_document(pipeline_dir, _INVENTORY_FILENAME),
+        _optional_document(pipeline_dir, "00_visual_index.json"),
+    )
+    raw_intel = _optional_document(pipeline_dir, "00_raw_intel.json") or {}
+    intel_facts: List[str] = []
+    for item in (raw_intel.get("verifiable_facts_ledger") or []):
+        txt = (
+            str(item.get("fact") or item.get("text") or item.get("claim") or "").strip()
+            if isinstance(item, dict) else str(item or "").strip()
+        )
+        if txt and txt not in intel_facts:
+            intel_facts.append(txt)
+    for obj in (raw_intel.get("objection_graph") or []):
+        if isinstance(obj, dict):
+            raw_ev = obj.get("concrete_evidence")
+            if isinstance(raw_ev, (list, tuple)):
+                ev_items = [str(x or "").strip() for x in raw_ev if str(x or "").strip()]
+            elif isinstance(raw_ev, str) and raw_ev.strip():
+                ev_items = [raw_ev.strip()]
+            else:
+                ev_items = []
+            if not ev_items:
+                cq = str(obj.get("customer_quote") or "").strip()
+                if cq:
+                    ev_items = [cq]
+            for ev in ev_items:
+                if ev and ev not in intel_facts:
+                    intel_facts.append(ev)
+    for pa in (raw_intel.get("proof_assets") or []):
+        if isinstance(pa, dict):
+            for num in (pa.get("extracted_numbers") or []):
+                ns = str(num or "").strip()
+                if ns and ns not in intel_facts:
+                    intel_facts.append(ns)
+            for fct in (pa.get("extracted_facts") or []):
+                fs = str(fct or "").strip()
+                if fs and fs not in intel_facts:
+                    intel_facts.append(fs)
+
+    compact_payload: Dict[str, Any] = {
+        "step": "03b_director_compact_tasks",
+        "schema_mode": "compact_ir",
+        "target_output": PLAN_FILENAME,
+        "style_id": style_id,
+        "locked_duration_sec": round(total, 4),
+        "allow_behind_person": _allows_behind_person(profile, sentences),
+        "sentences": [
+            {
+                "id": s["id"],
+                "start_sec": round(float(s["start_sec"]), 3),
+                "end_sec": round(float(s["end_sec"]), 3),
+                "text": str(s.get("text") or "").strip(),
+                "pause_after_sec": round(float((prosody.get(s["id"]) or {}).get("pause_after") or 0.0), 3),
+                "emphasis": bool((prosody.get(s["id"]) or {}).get("acoustic_emphasis")),
+            }
+            for s in sentences
+        ],
+        "broll_clips": [
+            {
+                "filename": c["filename"],
+                "tags": list(c.get("tags") or [])[:8],
+                "description": str(c.get("description") or "")[:90],
+            }
+            for c in pool[:80]
+        ],
+        "raw_intel_facts": intel_facts[:12],
+        "allowed": {
+            "role": list(_ROLES),
+            "camera": list(_CAMERAS),
+            "broll_policy": list(_BROLL_POLICIES),
+            "music_cue": list(_MUSIC_CUES),
+        },
+        "compact_act_fields": list(COMPACT_ACT_FIELDS),
+        "output_example": {
+            "schema_mode": "compact_ir",
+            "style_id": style_id,
+            "three_track_hook": {
+                "visual_cue": "首帧吸睛画面锚点（与口播错位）",
+                "opening_text": "具体数字或反常识结果短标",
+                "audio_line": str(sentences[0].get("text") or "") if sentences else "",
+            },
+            "acts": [
+                {
+                    "sentence_ids": [sentences[0]["id"]] if sentences else ["s001"],
+                    "role": "hook",
+                    "camera": "slow_push_115",
+                    "broll_policy": "lock_aroll",
+                    "broll_keywords": [],
+                    "visual_headline": "≤7字且出自本幕原句",
+                    "music_cue": "delay_entry",
+                    "three_track_hook": {
+                        "visual_cue": "主体特写或物证画面",
+                        "opening_text": "与第一句口播互补的锚点词",
+                    },
+                }
+            ],
+        },
+        "rules": [
+            "按锁定时间顺序为每一句分配且仅分配一幕，严禁漏句、重句或乱序。",
+            "visual_headline 移除装饰符后 ≤7 字，所有词与数字必须可从该幕 sentence_ids 原句溯源。",
+            "黄金前 3 秒必须填写 three_track_hook（画面/大字/口播三轨错位互补，严禁大字照抄第一句口播）。",
+            "写回后运行 director_plan.py apply-plan 或调用 expand_compact_director_plan 无损展开并校验为完整 03b_director_plan.json。",
+        ],
+    }
+    target = Path(out_path) if out_path is not None else (pipeline_dir / COMPACT_TASKS_FILENAME)
+    return write_json(target, compact_payload)
+
+
+def is_compact_director_plan(plan: Any) -> bool:
+    """判断输入对象是否为紧凑 Schema IR（每幕仅填 8 个精简字段）。"""
+    if not isinstance(plan, dict):
+        return False
+    if str(plan.get("schema_mode") or "").strip().lower() == "compact_ir":
+        return True
+    if str(plan.get("step") or "").strip() == "03b_director_compact_plan":
+        return True
+    acts = plan.get("acts")
+    if isinstance(acts, list) and acts:
+        compact_keys = {"role", "camera", "visual_headline", "music_cue", "three_track_hook"}
+        for act in acts:
+            if not isinstance(act, dict):
+                continue
+            if ("primitive" not in act or "camera_intent" not in act) and (compact_keys & set(act.keys())):
+                return True
+    return False
+
+
+def expand_compact_director_plan(
+    compact_plan: Dict[str, Any],
+    audio_events: Dict[str, Any],
+    *,
+    style_id: Optional[str] = None,
+    composition_profile: Optional[Dict[str, Any]] = None,
+    inventory: Optional[Dict[str, Any]] = None,
+    visual_index: Optional[Dict[str, Any]] = None,
+    pipeline_dir: Optional[Path] = None,
+    valid_broll_names: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """
+    将宿主大模型输出的紧凑导演 IR 无损展开并严格校验为完整 `03b_director_plan.json`：
+    - 若输入已是完整 schema，直接走 `validate_director_plan` 保持 100% 兼容；
+    - 严守不修改调用方原始 dict，且任何幻觉词、缺句、越界时间或非法枚举均会被硬拦下。
+    """
+    if not isinstance(compact_plan, dict):
+        raise ValueError("紧凑导演总谱必须是 JSON 对象")
+
+    if not is_compact_director_plan(compact_plan):
+        checked_full = validate_director_plan(
+            compact_plan, audio_events, composition_profile, valid_broll_names=valid_broll_names,
+        )
+        if not checked_full["ok"]:
+            raise ValueError("；".join(checked_full["errors"]))
+        return checked_full["sanitized_plan"]
+
+    sentences, total = _timeline(audio_events)
+    by_id = {s["id"]: s for s in sentences}
+    pool = _broll_pool(inventory, visual_index)
+    if valid_broll_names is None and pool:
+        valid_broll_names = {
+            n for item in pool for n in (item.get("filename"), _media_name(item.get("filename"))) if n
+        }
+
+    eff_style = str(style_id or compact_plan.get("style_id") or "style_02").strip() or "style_02"
+    raw_theme = str(compact_plan.get("theme_profile") or "").strip()
+    store_cues = set(_STORE_TERMS.findall("，".join(str(s.get("text") or "") for s in sentences)))
+    theme_hint = (composition_profile or {}).get("theme_hint")
+    store = (
+        len(store_cues) >= 3
+        or bool(store_cues and (len(pool) >= 2 or theme_hint == "store_vibrant"))
+        or bool(len(store_cues) >= 2 and pool)
+    )
+    if raw_theme in THEME_PROFILES:
+        theme_profile = raw_theme
+    elif eff_style == "style_02":
+        theme_profile = "style_02_unified"
+    else:
+        theme_profile = "store_vibrant" if store else "business_editorial"
+    use_unified = (eff_style == "style_02" and theme_profile == "style_02_unified")
+    native_mode = (
+        bool(compact_plan["native_style_mode"])
+        if isinstance(compact_plan.get("native_style_mode"), bool)
+        else (eff_style != "style_02")
+    )
+
+    raw_acts = compact_plan.get("acts")
+    if not isinstance(raw_acts, list) or not raw_acts:
+        raise ValueError("紧凑导演总谱缺少非空 acts 列表")
+
+    role_intensity = {
+        "hook": 0.86,
+        "twist": 0.92,
+        "framework": 0.78,
+        "proof": 0.80,
+        "cta": 0.74,
+        "setup": 0.25,
+    }
+    expanded_acts: List[Dict[str, Any]] = []
+    expanded_cues: List[Dict[str, Any]] = []
+    if isinstance(compact_plan.get("music_cues"), list):
+        expanded_cues.extend(dict(c) if isinstance(c, dict) else c for c in compact_plan["music_cues"])
+
+    top_hook = compact_plan.get("three_track_hook")
+    occupied_cue_until = 0.0
+    prev_was_breath = False
+
+    for idx, cact in enumerate(raw_acts):
+        if not isinstance(cact, dict):
+            raise ValueError(f"acts[{idx}] 必须是对象")
+        sids = list(cact.get("sentence_ids") or []) if isinstance(cact.get("sentence_ids"), list) else cact.get("sentence_ids")
+        anchored = [by_id[sid] for sid in (sids or []) if isinstance(sid, str) and sid in by_id]
+        group_txt = _group_text(anchored) if anchored else ""
+        act_start, act_end = _span(anchored) if anchored else (0.0, min(total, 1.0))
+
+        role = str(cact.get("role") if "role" in cact else cact.get("dramatic_role", "setup")).strip() or "setup"
+        camera = str(cact.get("camera") if "camera" in cact else cact.get("camera_intent", "steady_hold")).strip() or "steady_hold"
+        broll_policy = str(cact.get("broll_policy") or "lock_aroll").strip() or "lock_aroll"
+        raw_bkws = cact.get("broll_keywords")
+
+        raw_vc = cact.get("visual_copy")
+        if isinstance(raw_vc, dict):
+            headline = str(raw_vc.get("headline") or cact.get("visual_headline") or "").strip()
+            items_list = [str(x).strip() for x in (raw_vc.get("items") or []) if str(x).strip()]
+            accent_tok = str(raw_vc.get("accent_token") or cact.get("accent_token") or "").strip()
+            footnote = str(raw_vc.get("footnote") or "").strip()
+        else:
+            headline = str(cact.get("visual_headline") or "").strip()
+            raw_items = cact.get("items") if isinstance(cact.get("items"), list) else cact.get("visual_items")
+            items_list = [str(x).strip() for x in (raw_items or []) if str(x).strip()] if isinstance(raw_items, list) else []
+            accent_tok = str(cact.get("accent_token") or "").strip()
+            footnote = str(cact.get("footnote") or "").strip()
+
+        has_copy = bool(headline or items_list or accent_tok)
+        explicit_prim = str(cact.get("primitive") or "").strip()
+        if explicit_prim:
+            primitive = explicit_prim
+        elif not has_copy:
+            if role == "setup" and not prev_was_breath:
+                primitive = "clean_breath"
+            else:
+                primitive = "plain_bridge"
+        else:
+            if role == "hook":
+                primitive = "hero_intro_pop"
+            elif role == "twist":
+                if camera == "side_shift_card" or _CONTRAST.search(group_txt) or "≠" in group_txt:
+                    primitive = "concept_split_card"
+                else:
+                    primitive = "negation_strike"
+            elif role == "framework":
+                primitive = "framework_pillar"
+            elif role == "proof":
+                num_h, num_acc = _numeric_focus(headline or group_txt)
+                if num_h:
+                    primitive = "num_anchor_dim_overlay"
+                    if not accent_tok and num_acc and (num_acc in headline or num_acc in group_txt):
+                        accent_tok = num_acc
+                elif len(items_list) >= 2:
+                    primitive = "list_build_gather_dim_overlay"
+                else:
+                    primitive = "entity_stack_plus_top"
+            elif role == "cta":
+                primitive = "inline_emphasis_cta"
+            else:
+                primitive = "hero_intro_pop"
+            if use_unified and primitive not in _QUIET_PRIMITIVES:
+                primitive = _LEGACY_TO_UNIFIED_PRIMITIVE.get(primitive, primitive)
+
+        prev_was_breath = (primitive == "clean_breath")
+        visual_copy = {
+            "headline": "" if primitive == "clean_breath" else headline,
+            "items": [] if primitive == "clean_breath" else items_list,
+            "accent_token": "" if primitive == "clean_breath" else accent_tok,
+            "footnote": "" if primitive == "clean_breath" else footnote,
+        }
+        intensity = (
+            float(cact["emotion_intensity"])
+            if _finite_number(cact.get("emotion_intensity"))
+            else (0.18 if primitive == "clean_breath" else (0.30 if primitive == "plain_bridge" else role_intensity.get(role, 0.72)))
+        )
+        sfx_budget = (
+            int(cact["sfx_budget"])
+            if type(cact.get("sfx_budget")) is int and int(cact["sfx_budget"]) >= 0
+            else (0 if primitive in _QUIET_PRIMITIVES else 1)
+        )
+
+        act_out: Dict[str, Any] = {
+            "act_id": str(cact.get("act_id") or f"act_{idx + 1:02d}"),
+            "sentence_ids": sids,
+            "dramatic_role": role,
+            "emotion_intensity": intensity,
+            "primitive": primitive,
+            "visual_copy": visual_copy,
+            "camera_intent": camera,
+            "broll_policy": broll_policy,
+            "sfx_budget": sfx_budget,
+        }
+        if raw_bkws is not None:
+            act_out["broll_keywords"] = list(raw_bkws) if isinstance(raw_bkws, list) else raw_bkws
+        if cact.get("broll_clips") is not None:
+            act_out["broll_clips"] = list(cact["broll_clips"]) if isinstance(cact["broll_clips"], list) else cact["broll_clips"]
+        if camera == "side_shift_card" and anchored:
+            act_out["side_shift_x"] = (
+                cact["side_shift_x"]
+                if cact.get("side_shift_x") is not None
+                else _resolve_side_shift_x(composition_profile, anchored)
+            )
+        act_hook = cact.get("three_track_hook")
+        if act_hook is not None:
+            act_out["three_track_hook"] = dict(act_hook) if isinstance(act_hook, dict) else act_hook
+            if top_hook is None:
+                top_hook = act_out["three_track_hook"]
+        expanded_acts.append(act_out)
+
+        raw_mc = cact.get("music_cue")
+        if raw_mc not in (None, "", "none", "None"):
+            if isinstance(raw_mc, dict):
+                mc_type = str(raw_mc.get("type") or "").strip()
+                mc_start = raw_mc.get("start_sec")
+                mc_end = raw_mc.get("end_sec")
+                mc_depth = raw_mc.get("depth_db")
+                mc_fade = raw_mc.get("fade_ms", 80)
+                mc_reason = str(raw_mc.get("reason") or f"{act_out['act_id']} 紧凑指令配乐动作")
+            elif isinstance(raw_mc, str):
+                mc_type = raw_mc.strip()
+                mc_start = mc_end = mc_depth = None
+                mc_fade = 80
+                mc_reason = f"{act_out['act_id']} 紧凑指令配乐动作"
+            else:
+                mc_type = str(raw_mc)
+                mc_start = mc_end = mc_depth = None
+                mc_fade = 80
+                mc_reason = ""
+
+            if mc_start is None or mc_end is None:
+                if mc_type == "delay_entry":
+                    s_c = 0.0
+                    e_c = round(min(total, max(0.3, min(2.9, act_end))), 4)
+                    d_c = -28.0 if mc_depth is None else mc_depth
+                elif mc_type == "silence_drop":
+                    s_c = round(max(0.0, occupied_cue_until, min(act_start, max(0.0, total - 0.45))), 4)
+                    e_c = round(min(total, s_c + 0.45), 4)
+                    if e_c <= s_c and total >= 0.3:
+                        s_c = round(max(0.0, total - 0.45), 4)
+                        e_c = round(total, 4)
+                    d_c = -28.0 if mc_depth is None else mc_depth
+                elif mc_type == "section_swell":
+                    s_c = round(max(0.0, min(act_start, max(0.0, total - 0.5))), 4)
+                    e_c = round(min(total, s_c + min(3.0, max(0.5, act_end - act_start))), 4)
+                    d_c = 2.2 if mc_depth is None else mc_depth
+                    mc_fade = 160 if isinstance(raw_mc, str) else mc_fade
+                else:
+                    s_c = round(max(0.0, act_start), 4)
+                    e_c = round(min(total, max(s_c + 0.3, act_end)), 4)
+                    d_c = -20.0 if mc_depth is None else mc_depth
+                if e_c > s_c:
+                    expanded_cues.append({
+                        "type": mc_type,
+                        "start_sec": s_c,
+                        "end_sec": e_c,
+                        "depth_db": d_c,
+                        "fade_ms": mc_fade,
+                        "reason": mc_reason,
+                    })
+                    occupied_cue_until = max(occupied_cue_until, e_c)
+            else:
+                expanded_cues.append({
+                    "type": mc_type,
+                    "start_sec": mc_start,
+                    "end_sec": mc_end,
+                    "depth_db": mc_depth if mc_depth is not None else (-28.0 if mc_type in ("delay_entry", "silence_drop") else 2.0),
+                    "fade_ms": mc_fade,
+                    "reason": mc_reason,
+                })
+
+    full_plan: Dict[str, Any] = {
+        "step": "03b_director_plan",
+        "source": str(compact_plan.get("source") or "agent"),
+        "style_id": eff_style,
+        "native_style_mode": native_mode,
+        "theme_profile": theme_profile,
+        "compact_ir_expanded": True,
+        "acts": expanded_acts,
+        "music_cues": expanded_cues,
+    }
+    if top_hook is not None:
+        full_plan["three_track_hook"] = dict(top_hook) if isinstance(top_hook, dict) else top_hook
+
+    for opt_k in ("cover_copy", "gbro_cover_spec", "gbro_cover_3x4_path", "gbro_cover_9x16_path", "semantic_subtitles", "style_scene_beats", "style_callouts"):
+        if opt_k in compact_plan and compact_plan.get(opt_k) is not None:
+            full_plan[opt_k] = compact_plan[opt_k]
+
+    if "cover_copy" not in full_plan and sentences:
+        prot_terms = _load_pipeline_protected_terms(audio_events, pipeline_dir=pipeline_dir, inventory=inventory)
+        cov_copy, gbro_spec = _build_cover_and_gbro_spec(
+            eff_style, _rebalance_sentences_for_planning(sentences), expanded_acts, pool, store, prot_terms=prot_terms,
+        )
+        full_plan["cover_copy"] = cov_copy
+        full_plan.setdefault("gbro_cover_spec", gbro_spec)
+
+    checked = validate_director_plan(
+        full_plan, audio_events, composition_profile, valid_broll_names=valid_broll_names,
+    )
+    if not checked["ok"]:
+        raise ValueError("；".join(checked["errors"]))
+    return checked["sanitized_plan"]
 
 
 def build_director_tasks(
@@ -638,9 +1077,10 @@ def _contains_frame8_marker(obj: Any) -> Optional[str]:
         blob = json.dumps(obj, ensure_ascii=False)
     except Exception:
         blob = str(obj)
-    for marker in _GENERIC_FRAME8_MARKERS:
-        if marker in blob:
-            return marker
+    for pat in _GENERIC_PLACEHOLDER_PATTERNS:
+        m = pat.search(blob)
+        if m:
+            return m.group(0)
     return None
 
 
@@ -1580,7 +2020,7 @@ def _extract_trio_diagram(
     gp: Dict[str, Any],
     extra_terms: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """捕获「三元并列 + 反转结果」结构（如 `分工·计酬·监督` -> `一雇人 / ✕ 三样全碎`）。"""
+    """捕获「三元并列 + 反转结果」结构（如 `选品·定价·复购` -> `一提价 / ✕ 三项失衡`）。"""
     clean = re.sub(r"[，。！？、；：,.!?;:\s]+", "", text)
     if len(clean) < 10 or _NEGATION.search(text) or _ordinals(text):
         return None
@@ -2309,7 +2749,7 @@ def _is_trivial_lead_or_ordinal(phrase: str, full_text: str = "") -> bool:
         raw_pairs = _raw_pseg_tokens(p)
         if raw_pairs and all(f in (_NON_ENTITY_POS | {"m", "q", "mq", "v", "vg", "a"}) for _, f in raw_pairs):
             if not any(f in _NOUN_ENTITY_POS for _, f in raw_pairs):
-                # 保留真正包含双字实词的短语（如「点赞茶楼」含「茶楼」n），剔除纯虚词/方位/动词碎片
+                # 保留真正包含双字实词的短语（如「招牌老店」含「老店」n），剔除纯虚词/方位/动词碎片
                 if len(p) <= 3 or all(f in (_NON_ENTITY_POS | {"v", "vg", "a"}) for _, f in raw_pairs):
                     return True
         if len(p) <= 3 and p[-1] in _DANGLING_ASPECT_PARTICLES and not any(f in _NOUN_ENTITY_POS for _, f in pairs):
@@ -3854,7 +4294,7 @@ def _build_cover_and_gbro_spec(
     style_m = re.search(r"(\d+)", str(style_id or "style_01"))
     style_num = int(style_m.group(1)) if style_m else 1
 
-    # 跳过纯自我介绍短开场（如“我系牛哥”），取实质性吸睛句
+    # 跳过纯自我介绍短开场（如“我是小李”），取实质性吸睛句
     hook_cand_sents = list(sentences[:3])
     if (
         len(hook_cand_sents) >= 2
@@ -4293,10 +4733,24 @@ def load_or_build_director_plan(
             )
             plan = None
     if plan is not None:
-        result = validate_director_plan(plan, audio, profile)
-        if result["ok"]:
-            return result["sanitized_plan"]
-        print(f"[director_plan] [WARN] {PLAN_FILENAME} 校验失败（{'；'.join(result['errors'])}）", file=sys.stderr)
+        if is_compact_director_plan(plan):
+            try:
+                return expand_compact_director_plan(
+                    plan,
+                    audio,
+                    style_id=style_id,
+                    composition_profile=profile,
+                    inventory=_optional_document(pipeline_dir, _INVENTORY_FILENAME),
+                    visual_index=_optional_document(pipeline_dir, "00_visual_index.json"),
+                    pipeline_dir=pipeline_dir,
+                )
+            except ValueError as exc:
+                print(f"[director_plan] [WARN] 紧凑 {PLAN_FILENAME} 展开校验失败（{exc}）", file=sys.stderr)
+        else:
+            result = validate_director_plan(plan, audio, profile)
+            if result["ok"]:
+                return result["sanitized_plan"]
+            print(f"[director_plan] [WARN] {PLAN_FILENAME} 校验失败（{'；'.join(result['errors'])}）", file=sys.stderr)
     if generate_fallback:
         try:
             return generate_deterministic_director_plan(
@@ -4315,12 +4769,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     tasks = commands.add_parser("build-tasks", help="生成供 Agent 审阅的任务清单")
-    apply = commands.add_parser("apply-plan", help="校验 Agent 编写的总谱并保存")
+    compact_tasks = commands.add_parser("build-compact-tasks", help="生成精简高信噪比紧凑 IR 导演任务包")
+    apply = commands.add_parser("apply-plan", help="校验 Agent 编写的总谱并保存（支持完整与紧凑 IR）")
     fallback = commands.add_parser("fallback", help="用锁定原话离线生成并保存总谱")
-    for command in (tasks, apply, fallback):
+    for command in (tasks, compact_tasks, apply, fallback):
         command.add_argument("--pipeline-dir", type=Path, required=True)
         command.add_argument("--out", type=Path)
     tasks.add_argument("--style-id", default="style_02")
+    compact_tasks.add_argument("--style-id", default="style_02")
     fallback.add_argument("--style-id", default="style_02")
     apply.add_argument("--plan", "--plan-path", type=Path, help=f"默认从 {PLAN_FILENAME} 读取")
     args = parser.parse_args()
@@ -4329,6 +4785,9 @@ def main() -> None:
     try:
         if args.command == "build-tasks":
             print(build_director_tasks(pipeline_dir, args.style_id, args.out))
+            return
+        if args.command == "build-compact-tasks":
+            print(build_compact_director_tasks(pipeline_dir, args.style_id, args.out))
             return
         audio = read_json(pipeline_dir / _AUDIO_FILENAME)
         profile = _optional_document(pipeline_dir, _COMPOSITION_FILENAME)
@@ -4342,6 +4801,19 @@ def main() -> None:
         output = args.out if args.out is not None else pipeline_dir / PLAN_FILENAME
         if args.command == "apply-plan":
             plan = read_json(args.plan if args.plan is not None else pipeline_dir / PLAN_FILENAME)
+            if is_compact_director_plan(plan):
+                expanded = expand_compact_director_plan(
+                    plan,
+                    audio,
+                    style_id=plan.get("style_id"),
+                    composition_profile=profile,
+                    inventory=inv_doc,
+                    visual_index=vi_doc,
+                    pipeline_dir=pipeline_dir,
+                    valid_broll_names=valid_broll_names,
+                )
+                print(write_json(output, expanded))
+                return
         else:
             plan = generate_deterministic_director_plan(
                 audio, args.style_id,

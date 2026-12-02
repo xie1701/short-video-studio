@@ -24,7 +24,7 @@ import tempfile
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
@@ -1091,19 +1091,370 @@ def align_script_to_existing_wav(
     return segments, mode_tag
 
 
+def compute_vocal_performance_metrics(
+    y16: np.ndarray,
+    sr: int,
+    s_sec: float,
+    e_sec: float,
+) -> Dict[str, Any]:
+    """纯 NumPy 自相关 + 零交叉估算单条 Take 的 F0 语调动态范围（IQR）与句首起音力度。"""
+    empty: Dict[str, Any] = {
+        "f0_iqr_hz": 0.0,
+        "f0_iqr_semitones": 0.0,
+        "f0_median_hz": 0.0,
+        "voiced_frame_ratio": 0.0,
+        "onset_clarity": 0.0,
+        "vocal_vitality_score": 0.0,
+    }
+    if y16 is None or sr <= 0:
+        return empty
+    i0 = max(0, int(round(float(s_sec) * sr)))
+    i1 = min(len(y16), max(i0 + 480, int(round(float(e_sec) * sr))))
+    seg = np.asarray(y16[i0:i1], dtype=np.float32)
+    if seg.size < 480:
+        return empty
+
+    # 1) 10ms RMS 包络与句首起音能量清晰度（Onset Attack Clarity）
+    hop_rms = max(1, int(round(sr * 0.010)))
+    n_rms = seg.size // hop_rms
+    if n_rms < 4:
+        return empty
+    rms_env = np.sqrt(np.mean(seg[: n_rms * hop_rms].reshape(n_rms, hop_rms) ** 2, axis=1) + 1e-12)
+    peak_r = float(np.max(rms_env))
+    if peak_r < 1e-4:
+        return empty
+    act_thr = max(0.004, peak_r * 0.20)
+    act_idx = np.where(rms_env >= act_thr)[0]
+    if act_idx.size == 0:
+        return empty
+    eff_rms = float(np.median(rms_env[act_idx]))
+    first_act = int(act_idx[0])
+    onset_slice = rms_env[first_act : min(n_rms, first_act + 16)]
+    onset_p80 = float(np.percentile(onset_slice, 80)) if onset_slice.size else 0.0
+    onset_ratio = onset_p80 / max(1e-5, eff_rms)
+    pre_floor = float(np.min(rms_env[max(0, first_act - 3) : first_act + 1]))
+    rise_slice = rms_env[first_act : min(n_rms, first_act + 6)]
+    onset_rise = max(0.0, float(np.max(rise_slice)) - pre_floor) / max(1e-5, eff_rms)
+    # 干脆起音：句首前 160ms 能量即可迅速逼近全句中位能量（而非慢吞吞气弱爬坡）
+    onset_clarity = max(0.0, min(1.0, 0.60 * min(1.0, onset_ratio / 0.90) + 0.40 * min(1.0, onset_rise / 0.85)))
+
+    # 2) 自相关 + 零交叉 F0 估计（75Hz..420Hz 人声基频带）
+    frame_len = min(int(round(sr * 0.030)), seg.size)
+    hop_f0 = max(1, int(round(sr * 0.010)))
+    lag_min = max(2, int(sr // 420))
+    lag_max = min(frame_len - 2, int(sr // 75))
+    f0_vals: List[float] = []
+    active_frames = 0
+    if frame_len >= lag_max + 4 and lag_max > lag_min:
+        n_f = 1 + (seg.size - frame_len) // hop_f0
+        win = np.hanning(frame_len).astype(np.float32)
+        n_fft = 1
+        while n_fft < frame_len * 2:
+            n_fft <<= 1
+        for fi in range(n_f):
+            st = fi * hop_f0
+            fr = seg[st : st + frame_len]
+            fr_rms = float(np.sqrt(np.mean(fr * fr) + 1e-12))
+            if fr_rms < act_thr:
+                continue
+            active_frames += 1
+            # 零交叉率过滤清辅音/嘶声噪声（浊音人声 ZCR 通常 < 0.28）
+            zcr = float(np.mean(np.signbit(fr[:-1]) != np.signbit(fr[1:])))
+            if zcr > 0.30:
+                continue
+            x = (fr - float(np.mean(fr))) * win
+            energy = float(np.dot(x, x))
+            if energy <= 1e-10:
+                continue
+            spec = np.fft.rfft(x, n=n_fft)
+            ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[: lag_max + 1]
+            r = ac[lag_min : lag_max + 1] / energy
+            k_peak = int(np.argmax(r))
+            peak_val = float(r[k_peak])
+            if peak_val < 0.35:
+                continue
+            lag = float(lag_min + k_peak)
+            if 0 < k_peak < len(r) - 1:
+                y_l, y_c, y_r = float(r[k_peak - 1]), peak_val, float(r[k_peak + 1])
+                denom = (y_l - 2.0 * y_c + y_r)
+                if abs(denom) > 1e-9:
+                    delta = max(-0.5, min(0.5, 0.5 * (y_l - y_r) / denom))
+                    lag += delta
+            if lag > 0.0:
+                f0_hz = float(sr) / lag
+                if 75.0 <= f0_hz <= 420.0:
+                    f0_vals.append(f0_hz)
+
+    voiced_ratio = len(f0_vals) / float(max(1, active_frames))
+    if len(f0_vals) >= 4:
+        arr_f0 = np.asarray(f0_vals, dtype=np.float64)
+        q25 = float(np.percentile(arr_f0, 25))
+        q50 = float(np.percentile(arr_f0, 50))
+        q75 = float(np.percentile(arr_f0, 75))
+        f0_iqr_hz = max(0.0, q75 - q25)
+        f0_iqr_st = 12.0 * math.log2(max(q75, 1.0) / max(q25, 1.0)) if q25 > 0 else 0.0
+    elif f0_vals:
+        q50 = float(np.median(f0_vals))
+        f0_iqr_hz = 0.0
+        f0_iqr_st = 0.0
+    else:
+        q50 = 0.0
+        f0_iqr_hz = 0.0
+        f0_iqr_st = 0.0
+
+    # 语调活力：半音 IQR 在 0.5..6.0 半音线性映射到 0..1（避免读稿机器人单调平线）
+    f0_vitality = max(0.0, min(1.0, (f0_iqr_st - 0.5) / 5.5))
+    vocal_score = round(f0_vitality * 4.5 + onset_clarity * 2.0, 3)
+    return {
+        "f0_iqr_hz": round(f0_iqr_hz, 2),
+        "f0_iqr_semitones": round(f0_iqr_st, 3),
+        "f0_median_hz": round(q50, 1),
+        "voiced_frame_ratio": round(voiced_ratio, 3),
+        "onset_clarity": round(onset_clarity, 3),
+        "vocal_vitality_score": vocal_score,
+    }
+
+
+def _compute_laplacian_var_np(rgb_frame: np.ndarray, bbox: Optional[Dict[str, float]] = None) -> float:
+    """纯 NumPy 计算人脸局部（或画面中心）的 Laplacian 锐度方差。"""
+    arr = np.asarray(rgb_frame, dtype=np.float32)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        gray = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+    elif arr.ndim == 2:
+        gray = arr
+    else:
+        return 0.0
+    h, w = gray.shape[:2]
+    if h < 6 or w < 6:
+        return 0.0
+    if isinstance(bbox, dict) and float(bbox.get("w") or 0.0) > 0.02 and float(bbox.get("h") or 0.0) > 0.02:
+        x0 = max(0, min(w - 4, int(round(float(bbox.get("x", 0.0)) * w))))
+        y0 = max(0, min(h - 4, int(round(float(bbox.get("y", 0.0)) * h))))
+        x1 = max(x0 + 4, min(w, int(round((float(bbox.get("x", 0.0)) + float(bbox.get("w", 0.0))) * w))))
+        y1 = max(y0 + 4, min(h, int(round((float(bbox.get("y", 0.0)) + float(bbox.get("h", 0.0))) * h))))
+        roi = gray[y0:y1, x0:x1]
+    else:
+        roi = gray[h // 5 : max(h // 5 + 4, 4 * h // 5), w // 5 : max(w // 5 + 4, 4 * w // 5)]
+    if roi.shape[0] < 3 or roi.shape[1] < 3:
+        return 0.0
+    lap = (
+        roi[:-2, 1:-1] + roi[2:, 1:-1] + roi[1:-1, :-2] + roi[1:-1, 2:]
+        - 4.0 * roi[1:-1, 1:-1]
+    )
+    return round(float(np.var(lap)), 2)
+
+
+def _sample_video_frames_rgb(
+    video_path: Path,
+    timestamps_sec: List[float],
+    target_w: int = 360,
+) -> List[np.ndarray]:
+    """用 FFmpeg 按指定时间戳抽取轻量 RGB 帧（失败或缺少 FFmpeg 时返回空列表）。"""
+    ffmpeg = find_bin("ffmpeg")
+    if not ffmpeg or not video_path.is_file() or not timestamps_sec:
+        return []
+    frames: List[np.ndarray] = []
+    with tempfile.TemporaryDirectory(prefix="svs_take_vis_") as td:
+        td_path = Path(td)
+        for idx, ts in enumerate(timestamps_sec):
+            out_png = td_path / f"f_{idx:02d}.png"
+            try:
+                res = run_cmd(
+                    [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{max(0.0, float(ts)):.3f}",
+                        "-i", str(video_path),
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({int(target_w)},iw)':-2",
+                        str(out_png),
+                    ],
+                    check=False,
+                )
+                if res.returncode == 0 and out_png.is_file():
+                    from PIL import Image
+                    with Image.open(out_png) as im:
+                        frames.append(np.asarray(im.convert("RGB"), dtype=np.uint8))
+            except Exception:
+                continue
+    return frames
+
+
+def compute_visual_performance_metrics(
+    video_path: Optional[Union[str, Path]],
+    s_sec: float,
+    e_sec: float,
+    *,
+    n_samples: int = 3,
+    precomputed_frames: Optional[List[np.ndarray]] = None,
+    precomputed_metrics: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """通过 vision_backend 抽帧评估该 Take 的眼神接触（eye_open_ratio）、自然说话表情（mouth_open_ratio）与局部锐度（Laplacian 方差）。
+
+    缺失视频文件、无可用视觉后端或解码失败时安全降级为 0 分，不影响既有老单测。
+    """
+    fallback: Dict[str, Any] = {
+        "visual_available": False,
+        "eye_open_ratio": None,
+        "mouth_open_ratio": None,
+        "laplacian_var": None,
+        "face_detected_frames": 0,
+        "frames_sampled": 0,
+        "visual_performance_score": 0.0,
+        "penalties": [],
+    }
+
+    eye_val: Optional[float] = None
+    mouth_val: Optional[float] = None
+    lap_val: Optional[float] = None
+    face_frames = 0
+    sampled_cnt = 0
+
+    if isinstance(precomputed_metrics, dict) and precomputed_metrics:
+        raw_eye = precomputed_metrics.get("eye_open_ratio")
+        raw_mouth = precomputed_metrics.get("mouth_open_ratio")
+        raw_lap = precomputed_metrics.get("laplacian_var")
+        eye_val = float(raw_eye) if raw_eye is not None else None
+        mouth_val = float(raw_mouth) if raw_mouth is not None else None
+        lap_val = float(raw_lap) if raw_lap is not None else None
+        sampled_cnt = int(precomputed_metrics.get("frames_sampled") or 1)
+        face_frames = int(precomputed_metrics.get("face_detected_frames") or (1 if (eye_val is not None or mouth_val is not None) else 0))
+    else:
+        frames: List[np.ndarray] = []
+        if precomputed_frames:
+            frames = [np.asarray(f, dtype=np.uint8) for f in precomputed_frames if f is not None]
+        elif video_path:
+            vp = Path(str(video_path))
+            dur = float(e_sec) - float(s_sec)
+            if vp.is_file() and dur > 0.05:
+                k = max(1, min(5, int(n_samples)))
+                fracs = [0.5] if k == 1 else [0.18 + 0.64 * (i / float(k - 1)) for i in range(k)]
+                ts_list = [float(s_sec) + dur * f for f in fracs]
+                frames = _sample_video_frames_rgb(vp, ts_list)
+        if not frames:
+            return fallback
+
+        sampled_cnt = len(frames)
+        vb_frames: List[Dict[str, Any]] = []
+        try:
+            import vision_backend as vb
+
+            det = vb.detect_faces(frames)
+            if isinstance(det, dict) and det.get("ok"):
+                vb_frames = list(det.get("frames") or [])
+        except Exception:
+            vb_frames = []
+
+        eyes: List[float] = []
+        mouths: List[float] = []
+        laps: List[float] = []
+        for idx, fr in enumerate(frames):
+            f_entry = vb_frames[idx] if idx < len(vb_frames) else {}
+            faces = f_entry.get("faces") if isinstance(f_entry, dict) else None
+            main_face = None
+            if faces:
+                main_face = max(
+                    (f for f in faces if isinstance(f, dict)),
+                    key=lambda f: float((f.get("bbox") or {}).get("w") or 0.0) * float((f.get("bbox") or {}).get("h") or 0.0),
+                    default=None,
+                )
+            if main_face is not None:
+                face_frames += 1
+                if main_face.get("eye_open_ratio") is not None:
+                    eyes.append(float(main_face["eye_open_ratio"]))
+                if main_face.get("mouth_open_ratio") is not None:
+                    mouths.append(float(main_face["mouth_open_ratio"]))
+                laps.append(_compute_laplacian_var_np(fr, main_face.get("bbox")))
+            else:
+                laps.append(_compute_laplacian_var_np(fr, None))
+
+        eye_val = round(float(np.median(eyes)), 4) if eyes else None
+        mouth_val = round(float(np.mean(mouths)), 4) if mouths else None
+        lap_val = round(float(np.median(laps)), 2) if laps else None
+
+    if eye_val is None and mouth_val is None and lap_val is None:
+        return fallback
+
+    score = 0.0
+    penalties: List[str] = []
+
+    # 1) 睁眼/眼神接触维度：惩罚闭眼/低头读稿
+    if eye_val is not None:
+        if eye_val < 0.12:
+            score -= 4.5
+            penalties.append("eyes_closed_or_looking_down")
+        elif eye_val < 0.18:
+            score -= 1.2
+            penalties.append("partial_eye_closure")
+        else:
+            score += 2.2 * min(1.0, (eye_val - 0.18) / 0.14)
+
+    # 2) 说话表情维度：自然张合加分，全程紧闭僵硬轻惩
+    if mouth_val is not None:
+        if 0.05 <= mouth_val <= 0.65:
+            score += 1.5
+        elif mouth_val < 0.02:
+            score -= 1.5
+            penalties.append("stiff_closed_mouth")
+        elif mouth_val > 0.75:
+            score -= 0.8
+            penalties.append("extreme_mouth_open")
+
+    # 3) 局部清晰度（Laplacian 方差）：惩罚明显虚焦
+    if lap_val is not None:
+        if lap_val < 25.0:
+            score -= 4.5
+            penalties.append("out_of_focus_blur")
+        elif lap_val < 60.0:
+            score -= 1.2
+            penalties.append("soft_focus")
+        else:
+            score += 1.8 * min(1.0, (lap_val - 60.0) / 140.0)
+
+    return {
+        "visual_available": True,
+        "eye_open_ratio": round(eye_val, 4) if eye_val is not None else None,
+        "mouth_open_ratio": round(mouth_val, 4) if mouth_val is not None else None,
+        "laplacian_var": round(lap_val, 2) if lap_val is not None else None,
+        "face_detected_frames": face_frames,
+        "frames_sampled": sampled_cnt,
+        "visual_performance_score": round(score, 3),
+        "penalties": penalties,
+    }
+
+
 def _extract_segment_acoustic_sig(y16: np.ndarray, sr: int, s_sec: float, e_sec: float) -> Dict[str, Any]:
-    """向量化 STFT 计算整句有效发声帧的 8 频段对数能量轮廓、质心与句内卡壳停顿。"""
+    """向量化 STFT 计算整句有效发声帧的 8 频段对数能量轮廓、质心、句内卡壳停顿及表演语调指标。"""
     i0 = max(0, int(round(s_sec * sr)))
     i1 = min(len(y16), max(i0 + 400, int(round(e_sec * sr))))
     seg = y16[i0:i1]
     if len(seg) < 400:
-        return {"rms_db": -60.0, "centroid": 0.0, "bands": np.zeros(8, dtype=np.float32), "internal_pauses": 0}
+        return {
+            "rms_db": -60.0,
+            "centroid": 0.0,
+            "bands": np.zeros(8, dtype=np.float32),
+            "internal_pauses": 0,
+            "f0_iqr_hz": 0.0,
+            "f0_iqr_semitones": 0.0,
+            "f0_median_hz": 0.0,
+            "onset_clarity": 0.0,
+            "vocal_vitality_score": 0.0,
+        }
 
     frame_len = min(400, len(seg))
     hop = 160
     n_frames = 1 + (len(seg) - frame_len) // hop
     if n_frames <= 0:
-        return {"rms_db": -60.0, "centroid": 0.0, "bands": np.zeros(8, dtype=np.float32), "internal_pauses": 0}
+        return {
+            "rms_db": -60.0,
+            "centroid": 0.0,
+            "bands": np.zeros(8, dtype=np.float32),
+            "internal_pauses": 0,
+            "f0_iqr_hz": 0.0,
+            "f0_iqr_semitones": 0.0,
+            "f0_median_hz": 0.0,
+            "onset_clarity": 0.0,
+            "vocal_vitality_score": 0.0,
+        }
 
     strides = seg.strides[0]
     frames = np.lib.stride_tricks.as_strided(seg, shape=(n_frames, frame_len), strides=(hop * strides, strides))
@@ -1147,11 +1498,17 @@ def _extract_segment_acoustic_sig(y16: np.ndarray, sr: int, s_sec: float, e_sec:
             in_gap = False
             gap_len = 0
 
+    vocal_perf = compute_vocal_performance_metrics(y16, sr, s_sec, e_sec)
     return {
         "rms_db": round(rms_db, 2),
         "centroid": round(centroid, 1),
         "bands": bands_mean.astype(np.float32),
         "internal_pauses": sil_gaps,
+        "f0_iqr_hz": vocal_perf["f0_iqr_hz"],
+        "f0_iqr_semitones": vocal_perf["f0_iqr_semitones"],
+        "f0_median_hz": vocal_perf["f0_median_hz"],
+        "onset_clarity": vocal_perf["onset_clarity"],
+        "vocal_vitality_score": vocal_perf["vocal_vitality_score"],
     }
 
 
@@ -1237,6 +1594,7 @@ def filter_offcamera_and_retakes(
     segments: List[Dict[str, Any]],
     audio_cache: Optional[Dict[str, Tuple[np.ndarray, int]]] = None,
     multi_speaker: bool = False,
+    enable_performance_scoring: bool = True,
 ) -> Dict[str, int]:
     """按 source_audio 各自独立分组剥离画外远场导演声（multi_speaker=True 时保护双人对话），并严谨收敛 NG 重复重录择优。"""
     cache = audio_cache if audio_cache is not None else {}
@@ -1370,9 +1728,11 @@ def filter_offcamera_and_retakes(
         if len(group) > 1:
             best_idx = group[0]
             best_score = -1e9
+            group_perf: Dict[int, Dict[str, Any]] = {}
             for order_k, gi in enumerate(group):
+                seg_g = segments[gi]
                 sg = sigs[gi]
-                txt_c = _clean_zh_text(segments[gi]["text"])
+                txt_c = _clean_zh_text(seg_g["text"])
                 internal_pauses = sg["internal_pauses"] if sg else 0
                 ref_rms = primary_rms_by_source.get(seg_source_keys[gi], -20.0)
                 rms_db = sg["rms_db"] if sg else ref_rms
@@ -1381,12 +1741,58 @@ def filter_offcamera_and_retakes(
                 else:
                     fluency_bonus = 8.0 if txt_c[-1:] not in ("呃", "啊", "那", "这") else -6.0
                 energy_pen = max(0.0, (ref_rms - rms_db) * 1.5)
-                sc = len(txt_c) * 1.4 + fluency_bonus - (internal_pauses * 5.0) - energy_pen + (order_k * 1.2)
+                base_sc = len(txt_c) * 1.4 + fluency_bonus - (internal_pauses * 5.0) - energy_pen + (order_k * 1.2)
+
+                vocal_sc = 0.0
+                vis_perf: Dict[str, Any] = {
+                    "visual_available": False,
+                    "eye_open_ratio": None,
+                    "mouth_open_ratio": None,
+                    "laplacian_var": None,
+                    "visual_performance_score": 0.0,
+                    "penalties": [],
+                }
+                if enable_performance_scoring:
+                    if sg:
+                        vocal_sc = float(sg.get("vocal_vitality_score") or 0.0)
+                    raw_vis_metrics = seg_g.get("visual_metrics") or seg_g.get("face_metrics")
+                    v_src = seg_g.get("source_media")
+                    v_s0 = float(seg_g.get("source_in_sec", seg_g.get("start_sec", 0.0)))
+                    v_s1 = float(seg_g.get("source_out_sec", seg_g.get("end_sec", v_s0)))
+                    vis_perf = compute_visual_performance_metrics(
+                        v_src,
+                        v_s0,
+                        v_s1,
+                        precomputed_metrics=raw_vis_metrics if isinstance(raw_vis_metrics, dict) else None,
+                    )
+                vis_sc = float(vis_perf.get("visual_performance_score") or 0.0)
+                sc = base_sc + vocal_sc + vis_sc
+                group_perf[gi] = {
+                    "base_score": round(base_sc, 3),
+                    "vocal_vitality_score": round(vocal_sc, 3),
+                    "visual_performance_score": round(vis_sc, 3),
+                    "total_score": round(sc, 3),
+                    "f0_iqr_hz": float((sg or {}).get("f0_iqr_hz") or 0.0),
+                    "f0_iqr_semitones": float((sg or {}).get("f0_iqr_semitones") or 0.0),
+                    "f0_median_hz": float((sg or {}).get("f0_median_hz") or 0.0),
+                    "onset_clarity": float((sg or {}).get("onset_clarity") or 0.0),
+                    "eye_open_ratio": vis_perf.get("eye_open_ratio"),
+                    "mouth_open_ratio": vis_perf.get("mouth_open_ratio"),
+                    "laplacian_var": vis_perf.get("laplacian_var"),
+                    "visual_available": bool(vis_perf.get("visual_available")),
+                    "penalties": list(vis_perf.get("penalties") or []),
+                    "internal_pauses": int(internal_pauses),
+                    "rms_db": round(float(rms_db), 2),
+                }
                 if sc > best_score:
                     best_score = sc
                     best_idx = gi
 
             for gi in group:
+                perf_rec = group_perf.get(gi)
+                if perf_rec is not None:
+                    perf_rec["selected"] = (gi == best_idx)
+                    segments[gi]["performance_scores"] = perf_rec
                 if gi != best_idx:
                     segments[gi]["is_filler"] = True
                     segments[gi]["emotion"] = "filler"

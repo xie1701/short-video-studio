@@ -354,26 +354,62 @@ def _keywords_of_sentence(text: str, raw_keywords: Sequence[Any]) -> List[str]:
         return nums[:3]
 
 
+def _load_creative_mode(pipeline_dir: Path) -> Optional[str]:
+    """从 Wave 0 落盘的 style_spectrum_applied.json 读取 creative_mode（editorial / replica）。"""
+    sp = Path(pipeline_dir) / "style_spectrum_applied.json"
+    if sp.is_file():
+        try:
+            doc = read_json(sp)
+            if isinstance(doc, dict):
+                cm = str(doc.get("creative_mode") or "").strip().lower()
+                if cm:
+                    return cm
+        except Exception:
+            pass
+    return None
+
+
 def resolve_dynamic_pause(
     cur_seg: Dict[str, Any],
     next_seg: Optional[Dict[str, Any]],
     base_pause: float,
     account_profile: Optional[Dict[str, Any]] = None,
+    *,
+    creative_mode: Optional[str] = None,
 ) -> Tuple[float, str]:
-    """语义动态呼吸停顿（解除 0.24~0.32s 硬钳位死区，确保 --pause-sec 与实验参数全程单调生效）。"""
+    """
+    语义动态呼吸停顿：
+    - editorial 模式下，反转/强钩子句前提供 0.35–0.48s Beat Hold 供 step8 联动撤乐；
+    - 快节奏连续叙述句下限适度放开至 0.06s（保持不粘字），同时兼容默认模式既有区间。
+    """
     if next_seg is None:
         return 0.0, "tail_end"
     prof = account_profile if (account_profile and account_profile.get("sample_sufficient") is True) else {}
+    eff_mode = str(creative_mode or "").strip().lower()
+    cur_emo = str(cur_seg.get("emotion", "info")).strip().lower()
     next_txt = str(next_seg.get("text", ""))
-    next_emo = str(next_seg.get("emotion", "info"))
-    if next_emo in ("twist", "hook") or any(cue in next_txt for cue in TWIST_CUES):
-        val = float(prof.get("twist_pause_sec", base_pause * 1.35))
+    next_emo = str(next_seg.get("emotion", "info")).strip().lower()
+    is_twist_or_hook = next_emo in ("twist", "hook") or any(cue in next_txt for cue in TWIST_CUES)
+    if is_twist_or_hook:
+        if eff_mode == "editorial":
+            default_hold = max(0.38, min(0.46, float(base_pause) * 1.95))
+            val = float(prof.get("twist_pause_sec", default_hold))
+            return round(max(0.35, min(0.48, val)), 3), "editorial_beat_hold_before_twist"
+        val = float(prof.get("twist_pause_sec", float(base_pause) * 1.35))
         return round(max(0.22, min(0.45, val)), 3), "dramatic_beat_before_twist"
     if next_emo in ("cta", "persona"):
-        val = float(prof.get("persona_pause_sec", base_pause * 1.15))
+        val = float(prof.get("persona_pause_sec", float(base_pause) * 1.15))
         return round(max(0.18, min(0.38, val)), 3), "breathing_before_persona_cta"
-    val = float(prof.get("narrative_pause_sec", base_pause * 0.85))
-    return round(max(0.10, min(0.32, val)), 3), "tight_narrative_pace"
+    is_fast_narrative = (
+        cur_emo in ("info", "narrative", "story", "fast", "")
+        and next_emo in ("info", "narrative", "story", "fast", "")
+    )
+    if eff_mode == "editorial" and is_fast_narrative:
+        val = float(prof.get("narrative_pause_sec", float(base_pause) * 0.55))
+        return round(max(0.06, min(0.28, val)), 3), "tight_narrative_pace"
+    val = float(prof.get("narrative_pause_sec", float(base_pause) * 0.85))
+    nar_floor = 0.06 if (float(base_pause) < 0.14 or "narrative_pause_sec" in prof) else 0.10
+    return round(max(nar_floor, min(0.32, val)), 3), "tight_narrative_pace"
 
 
 def find_source_bgm(style_id: Optional[str]) -> Optional[Path]:
@@ -470,13 +506,19 @@ def _equal_power_append(buf: List[np.ndarray], seg: np.ndarray, xf_samples: int)
     return seg, xf
 
 
-def _detect_internal_long_pauses(slice_arr: np.ndarray, sr: int = SR, min_pause_sec: float = 0.45) -> List[float]:
-    """检测单句内部的 >0.45s 卡顿犹豫气口位置（秒），供审片或纸面精剪定位。"""
-    hop = int(0.020 * sr)
-    n_hops = len(slice_arr) // hop
+def _detect_internal_long_pause_spans(
+    slice_arr: np.ndarray,
+    sr: int = SR,
+    min_pause_sec: float = 0.45,
+) -> List[Tuple[int, int]]:
+    """检测单句内部的 >min_pause_sec 静音卡顿区间，返回采样点起止列表 [(sil_start, sil_end), ...]。"""
+    arr = np.asarray(slice_arr, dtype=np.float32)
+    hop = max(1, int(0.020 * sr))
+    n_hops = len(arr) // hop
     if n_hops < 25:
         return []
-    mono = slice_arr[: n_hops * hop].mean(axis=1).reshape(n_hops, hop)
+    mono_1d = arr[: n_hops * hop].mean(axis=1) if arr.ndim == 2 else arr[: n_hops * hop].reshape(-1)
+    mono = mono_1d.reshape(n_hops, hop)
     rms = np.sqrt(np.mean(mono ** 2, axis=1) + 1e-12)
     nz = rms[rms > 0.004]
     if len(nz) < 6:
@@ -484,17 +526,178 @@ def _detect_internal_long_pauses(slice_arr: np.ndarray, sr: int = SR, min_pause_
     thr = max(0.004, float(np.percentile(nz, 60)) * 0.14)
     silent = rms < thr
     min_hops = int(round(min_pause_sec / 0.020))
-    found: List[float] = []
+    spans: List[Tuple[int, int]] = []
     run_s = -1
     for hi, is_sil in enumerate(silent):
         if is_sil and run_s == -1:
             run_s = hi
         elif not is_sil and run_s != -1:
-            # 只报句内中间停顿，不报句首/句尾
+            # 只处理句内中间停顿，不触碰句首/句尾
             if run_s >= 4 and hi <= n_hops - 4 and (hi - run_s) >= min_hops:
-                found.append(round(run_s * 0.020, 2))
+                spans.append((run_s * hop, hi * hop))
             run_s = -1
-    return found
+    return spans
+
+
+def _detect_internal_long_pauses(slice_arr: np.ndarray, sr: int = SR, min_pause_sec: float = 0.45) -> List[float]:
+    """检测单句内部的 >0.45s 卡顿犹豫气口位置（秒），供审片或纸面精剪定位。"""
+    spans = _detect_internal_long_pause_spans(slice_arr, sr=sr, min_pause_sec=min_pause_sec)
+    return [round(s / float(sr), 2) for s, _ in spans]
+
+
+def _find_local_valley_zc(arr_2d: np.ndarray, center: int, lo: int, hi: int, sr: int = SR) -> int:
+    """在安全边界 [lo, hi] 内定位 5ms RMS 最低能量谷底并吸附过零点，避免咔哒声与辅音截断。"""
+    lo = max(1, min(len(arr_2d) - 2, lo))
+    hi = max(lo + 1, min(len(arr_2d) - 1, hi))
+    if hi - lo < int(0.012 * sr):
+        return snap_to_zero_crossing(arr_2d, max(lo, min(hi, center)), max(16, (hi - lo) // 2))
+    hop = max(1, int(0.005 * sr))
+    mono = arr_2d[lo:hi].mean(axis=1)
+    n_h = len(mono) // hop
+    if n_h < 2:
+        return snap_to_zero_crossing(arr_2d, max(lo, min(hi, center)), int(0.006 * sr))
+    rms = np.sqrt(np.mean(mono[: n_h * hop].reshape(n_h, hop) ** 2, axis=1) + 1e-12)
+    best_idx = lo + int(np.argmin(rms)) * hop + hop // 2
+    zc = snap_to_zero_crossing(arr_2d, best_idx, int(0.004 * sr))
+    return max(lo, min(hi, zc))
+
+
+def compress_internal_long_pauses(
+    slice_arr: np.ndarray,
+    words: Optional[List[Dict[str, Any]]] = None,
+    *,
+    sr: int = SR,
+    min_pause_sec: float = 0.45,
+    target_keep_sec: float = 0.20,
+    room_tone: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    对单句内部的 >0.45s 卡顿静音执行安全自动压缩：
+    - 前后各留 0.09–0.11s 自然气口与辅音护盾（总保留 0.18–0.22s），绝不剪破前后字音；
+    - 在静音能量谷底精确切除多余空白，接缝处采用 Equal-Power 交叉淡化消除咔哒爆音；
+    - 精准分段平移传入的句内相对词级时间戳 `words`，返回 (compressed_arr, shifted_words, details)。
+    """
+    orig = np.asarray(slice_arr, dtype=np.float32)
+    was_1d = orig.ndim == 1
+    arr = np.column_stack([orig, orig]).astype(np.float32) if was_1d else orig.copy()
+    words_in = [dict(w) for w in (words or [])]
+    n_samples = len(arr)
+    if n_samples < int(0.6 * sr):
+        return (arr[:, 0] if was_1d else arr), words_in, []
+
+    spans = _detect_internal_long_pause_spans(arr, sr=sr, min_pause_sec=min_pause_sec)
+    if not spans:
+        return (arr[:, 0] if was_1d else arr), words_in, []
+
+    keep_sec = max(0.18, min(0.22, float(target_keep_sec)))
+    left_guard = int(round(keep_sec * 0.50 * sr))
+    right_guard = int(round(keep_sec * 0.50 * sr))
+    min_cut_samples = int(round(0.08 * sr))
+    xf_target = max(16, int(round(0.014 * sr)))
+    search_pad = int(round(0.012 * sr))
+
+    # 规划无重叠的安全切除区间 (cut_a, cut_b, sil_s, sil_e)
+    planned_cuts: List[Tuple[int, int, int, int]] = []
+    prev_end = 0
+    for sil_s, sil_e in spans:
+        sil_len = sil_e - sil_s
+        if sil_len <= left_guard + right_guard + min_cut_samples:
+            continue
+        raw_a = sil_s + left_guard
+        raw_b = sil_e - right_guard
+        # 在 ±12ms 谷底微调，同时严格约束最终保留气口仍在 [0.18, 0.22] 秒区间
+        lo_a = max(prev_end + xf_target + 4, sil_s + int(0.085 * sr), raw_a - search_pad)
+        hi_a = min(raw_b - min_cut_samples // 2, sil_s + int(0.112 * sr), raw_a + search_pad)
+        cut_a = _find_local_valley_zc(arr, raw_a, lo_a, hi_a, sr=sr) if hi_a > lo_a else raw_a
+
+        # 依据 cut_a 已保留的左气口，框定右切点范围确保总保留落在 [0.18, 0.22]s
+        kept_left = cut_a - sil_s
+        min_right_keep = max(int(0.085 * sr), int(round(0.18 * sr)) - kept_left)
+        max_right_keep = max(min_right_keep + 8, int(round(0.22 * sr)) - kept_left)
+        lo_b = max(cut_a + min_cut_samples, sil_e - max_right_keep, raw_b - search_pad)
+        hi_b = min(n_samples - xf_target - 4, sil_e - min_right_keep, raw_b + search_pad)
+        if hi_b <= lo_b:
+            cut_b = max(cut_a + min_cut_samples, sil_e - max(int(0.09 * sr), int(round(keep_sec * sr)) - kept_left))
+        else:
+            cut_b = _find_local_valley_zc(arr, raw_b, lo_b, hi_b, sr=sr)
+        if cut_a <= prev_end + xf_target or cut_b - cut_a < min_cut_samples or cut_b >= n_samples - xf_target:
+            continue
+        planned_cuts.append((cut_a, cut_b, sil_s, sil_e))
+        prev_end = cut_b
+
+    if not planned_cuts:
+        return (arr[:, 0] if was_1d else arr), words_in, []
+
+    # 按切除点精确等长 Equal-Power 交叉淡化拼接（保证新总长 == n_samples - sum(cut_b - cut_a)）
+    out_chunks: List[np.ndarray] = []
+    details: List[Dict[str, Any]] = []
+    cut_sec_pairs: List[Tuple[float, float]] = []
+
+    cursor = 0
+    cum_removed_samples = 0
+    for idx_c, (cut_a, cut_b, sil_s, sil_e) in enumerate(planned_cuts):
+        xf = min(xf_target, (cut_a - cursor) // 2, (cut_b - cut_a) // 2, (n_samples - cut_b) // 2)
+        xf = max(4, xf - (xf % 2))
+        xf_half = xf // 2
+        if idx_c == 0:
+            left_seg = arr[cursor : cut_a + xf_half].copy()
+            out_chunks.append(left_seg)
+        else:
+            # 接续上一段右边界后的主体直到当前 cut_a + xf_half
+            mid_seg = arr[cursor : cut_a + xf_half].copy()
+            out_chunks.append(mid_seg)
+
+        # 下一个保留段起点提前 xf_half 采样与左尾做 Equal-Power 交叠，零点击过渡
+        right_ov = arr[cut_b - xf_half : cut_b + xf_half].copy()
+        left_tail = out_chunks[-1][-xf:].copy()
+        theta = np.linspace(0.0, np.pi * 0.5, xf, dtype=np.float32)[:, None]
+        out_chunks[-1][-xf:] = left_tail * np.cos(theta) + right_ov * np.sin(theta)
+        cursor = cut_b + xf_half
+
+        removed_s = (cut_b - cut_a) / float(sr)
+        kept_s = ((sil_e - sil_s) - (cut_b - cut_a)) / float(sr)
+        seam_sec = (cut_a - cum_removed_samples) / float(sr)
+        cum_removed_samples += (cut_b - cut_a)
+        cut_sec_pairs.append((cut_a / float(sr), cut_b / float(sr)))
+        details.append({
+            "orig_start_sec": round(sil_s / float(sr), 4),
+            "orig_end_sec": round(sil_e / float(sr), 4),
+            "orig_dur_sec": round((sil_e - sil_s) / float(sr), 4),
+            "cut_start_sec": round(cut_a / float(sr), 4),
+            "cut_end_sec": round(cut_b / float(sr), 4),
+            "kept_pause_sec": round(kept_s, 4),
+            "removed_sec": round(removed_s, 4),
+            "seam_at_sec": round(max(0.0, seam_sec), 4),
+        })
+
+    if cursor < n_samples:
+        out_chunks.append(arr[cursor:].copy())
+    compressed = np.concatenate(out_chunks, axis=0).astype(np.float32) if out_chunks else arr.copy()
+    new_dur = len(compressed) / float(sr)
+
+    def _map_rel_time(t_sec: float) -> float:
+        removed_acc = 0.0
+        for ca_s, cb_s in cut_sec_pairs:
+            if t_sec <= ca_s:
+                break
+            if t_sec >= cb_s:
+                removed_acc += (cb_s - ca_s)
+            else:
+                return max(0.0, min(new_dur, ca_s - removed_acc))
+        return max(0.0, min(new_dur, t_sec - removed_acc))
+
+    shifted_words: List[Dict[str, Any]] = []
+    for w in words_in:
+        nw = dict(w)
+        if "start_sec" in nw and "end_sec" in nw:
+            ws = _map_rel_time(float(nw["start_sec"]))
+            we = _map_rel_time(float(nw["end_sec"]))
+            we = min(new_dur, max(ws + 0.02, we)) if new_dur >= 0.02 else max(ws, we)
+            nw["start_sec"] = round(ws, 4)
+            nw["end_sec"] = round(we, 4)
+        shifted_words.append(nw)
+
+    return (compressed[:, 0] if was_1d else compressed), shifted_words, details
 
 
 def _snap_tail_to_closed_mouth_valley(arr: np.ndarray, s1: int, sr: int = SR) -> int:
@@ -892,6 +1095,8 @@ def run_step3(
     account_profile: Optional[Dict[str, Any]] = None,
     audio_palette: Optional[str] = None,
     keep_voice: bool = False,
+    compress_internal_pauses: bool = True,
+    creative_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     if keep_voice:
         return relock_bgm_keep_voice(
@@ -902,7 +1107,13 @@ def run_step3(
             audio_palette=audio_palette,
             fps=fps,
         )
-    pause_sec = max(0.14, min(0.32, pause_sec))
+    eff_creative_mode = (
+        str(creative_mode).strip().lower()
+        if creative_mode
+        else _load_creative_mode(Path(pipeline_dir))
+    )
+    pause_floor = 0.08 if eff_creative_mode == "editorial" else 0.14
+    pause_sec = max(pause_floor, min(0.32, pause_sec))
     if not style_id:
         try:
             style_id = load_style_applied(Path(pipeline_dir))
@@ -910,7 +1121,7 @@ def run_step3(
             style_id = None
     eff_prof = account_profile if (account_profile and account_profile.get("sample_sufficient") is True) else None
     if eff_prof and "pause_sec" in eff_prof:
-        pause_sec = max(0.14, min(0.32, float(eff_prof["pause_sec"])))
+        pause_sec = max(pause_floor, min(0.32, float(eff_prof["pause_sec"])))
 
     transcript = read_json(pipeline_dir / "02_transcript.json")
     raw_audio_cache: Dict[str, np.ndarray] = {}
@@ -1110,6 +1321,10 @@ def run_step3(
     # 真 Equal-Power 重叠相加拼接 (cos²θ + sin²θ = 1)：消除 24ms 零电平凹坑与底噪抽吸
     xf_joint = int(0.012 * SR)
     rt_offset = 0
+    total_compressed_pauses = 0
+    total_compressed_removed_sec = 0.0
+    compressed_sentence_ids: List[str] = []
+    pending_beat_hold_extra: Optional[Dict[str, Any]] = None
     for s_idx, (seg, leveled_slice, (_, s0, s1)) in enumerate(
         zip(valid_segments, leveled_slices, prepared_slices), start=1
     ):
@@ -1120,7 +1335,46 @@ def run_step3(
             n_head = min(len(chunk) // 8, int(0.008 * SR))
             if n_head > 2:
                 chunk[:n_head] *= np.sin(np.linspace(0.0, np.pi * 0.5, n_head, dtype=np.float32))[:, None]
+
+        orig_chunk_dur = len(chunk) / float(SR)
+        cut_s0 = s0 / float(SR)
+        cut_s1 = s1 / float(SR)
+        cut_span = max(0.05, cut_s1 - cut_s0)
+
+        # 先把词级时间戳映射到压缩前的句内相对坐标，随后再随句内长卡顿切除做精确分段平移
+        rel_words_pre: List[Dict[str, Any]] = []
+        for w in seg.get("words", []):
+            rel_s = max(0.0, min(1.0, (float(w["start_sec"]) - cut_s0) / cut_span))
+            rel_e = max(0.0, min(1.0, (float(w["end_sec"]) - cut_s0) / cut_span))
+            rw_s = rel_s * orig_chunk_dur
+            rw_e = max(rw_s + 0.02, rel_e * orig_chunk_dur)
+            rel_words_pre.append({
+                "word": w["word"],
+                "start_sec": rw_s,
+                "end_sec": rw_e,
+                "is_keyword": bool(w.get("is_keyword", False)),
+                "is_accent": bool(w.get("is_accent", False)),
+                "energy": float(w.get("energy", 0.75)),
+            })
+
         internal_pauses = _detect_internal_long_pauses(chunk, SR)
+        compressed_pauses: List[Dict[str, Any]] = []
+        if compress_internal_pauses and internal_pauses and str(seg.get("voice_source") or "") != "tts":
+            chunk, rel_words_post, compressed_pauses = compress_internal_long_pauses(
+                chunk,
+                rel_words_pre,
+                sr=SR,
+                min_pause_sec=0.45,
+                target_keep_sec=0.20,
+                room_tone=room_tone_bed,
+            )
+            if compressed_pauses:
+                total_compressed_pauses += len(compressed_pauses)
+                total_compressed_removed_sec += sum(float(cp.get("removed_sec") or 0.0) for cp in compressed_pauses)
+                compressed_sentence_ids.append(sid)
+        else:
+            rel_words_post = rel_words_pre
+
         _, ov_lead = _equal_power_append(voice_chunks, chunk, xf_joint)
         chunk_start_samples = max(0, cursor_samples - ov_lead)
         cursor_samples = chunk_start_samples + len(chunk)
@@ -1128,38 +1382,44 @@ def run_step3(
 
         new_start_sec = round(chunk_start_samples / float(SR), 4)
         new_end_sec = round(cursor_samples / float(SR), 4)
+        if compressed_pauses:
+            for cp in compressed_pauses:
+                cp["source_cut_start_sec"] = round(cut_s0 + float(cp.get("cut_start_sec", cp["orig_start_sec"])), 4)
+                cp["source_cut_end_sec"] = round(cut_s0 + float(cp.get("cut_end_sec", cp["orig_end_sec"])), 4)
+                cp["timeline_seam_sec"] = round(new_start_sec + float(cp.get("seam_at_sec", 0.0)), 4)
 
-        cut_s0 = s0 / float(SR)
-        cut_s1 = s1 / float(SR)
-        cut_span = max(0.05, cut_s1 - cut_s0)
         new_words: List[Dict[str, Any]] = []
         keyword_anchors: List[float] = []
         accent_anchors: List[float] = []
         word_energy_peaks: List[Tuple[float, float, str]] = []
-        for w in seg.get("words", []):
-            rel_s = (float(w["start_sec"]) - cut_s0) / cut_span
-            rel_e = (float(w["end_sec"]) - cut_s0) / cut_span
-            ws = round(new_start_sec + max(0.0, min(1.0, rel_s)) * chunk_dur, 4)
-            we = round(max(ws + 0.02, new_start_sec + max(0.0, min(1.0, rel_e)) * chunk_dur), 4)
-            is_kw = bool(w.get("is_keyword", False))
-            is_acc = bool(w.get("is_accent", False))
-            en = float(w.get("energy", 0.75))
+        for rw in rel_words_post:
+            ws = round(new_start_sec + max(0.0, min(chunk_dur, float(rw["start_sec"]))), 4)
+            we = round(min(new_end_sec, max(ws + 0.02, new_start_sec + max(0.0, min(chunk_dur, float(rw["end_sec"]))))), 4)
+            is_kw = bool(rw.get("is_keyword", False))
+            is_acc = bool(rw.get("is_accent", False))
+            en = float(rw.get("energy", 0.75))
             new_words.append({
-                "word": w["word"],
+                "word": rw["word"],
                 "start_sec": ws,
                 "end_sec": we,
                 "is_keyword": is_kw,
                 "is_accent": is_acc,
                 "energy": en,
             })
-            word_energy_peaks.append((en, ws, str(w["word"])))
+            word_energy_peaks.append((en, ws, str(rw["word"])))
             if is_kw and (not keyword_anchors or ws - keyword_anchors[-1] > 0.55):
                 keyword_anchors.append(ws)
             elif is_acc and (not accent_anchors or ws - accent_anchors[-1] > 0.50):
                 accent_anchors.append(ws)
 
         next_seg = valid_segments[s_idx] if s_idx < len(valid_segments) else None
-        cur_pause_sec, pause_reason = resolve_dynamic_pause(seg, next_seg, pause_sec, eff_prof)
+        cur_pause_sec, pause_reason = resolve_dynamic_pause(
+            seg,
+            next_seg,
+            pause_sec,
+            eff_prof,
+            creative_mode=eff_creative_mode,
+        )
         # 同一行成稿被切成几段时，段与段之间是「剪掉口令后的直接拼接」，
         # 中间不能再墊一个呼吸停顿，否则听起来像两句话（2026-11-24 实测）。
         if (
@@ -1168,7 +1428,7 @@ def run_step3(
             and seg.get("plan_src_segs") == next_seg.get("plan_src_segs")
         ):
             cur_pause_sec, pause_reason = 0.0, "same_plan_line_join"
-        elif next_seg and cur_pause_sec > 0.0:
+        elif next_seg and cur_pause_sec > 0.0 and pause_reason != "editorial_beat_hold_before_twist":
             cur_sm = str(seg.get("source_media") or seg.get("source_audio") or "")
             nxt_sm = str(next_seg.get("source_media") or next_seg.get("source_audio") or "")
             if cur_sm and cur_sm == nxt_sm and str(seg.get("voice_source") or "") != "tts":
@@ -1177,6 +1437,12 @@ def run_step3(
                 if src_gap_sec < cur_pause_sec and src_gap_sec <= 0.08:
                     cur_pause_sec = round(min(cur_pause_sec, max(0.0, src_gap_sec)), 4)
                     pause_reason = "same_source_tight_gap"
+
+        is_beat_hold = bool(
+            next_seg is not None
+            and cur_pause_sec >= 0.35
+            and pause_reason in ("editorial_beat_hold_before_twist", "dramatic_beat_before_twist")
+        )
 
         sent_obj = {
             "id": sid,
@@ -1195,6 +1461,7 @@ def run_step3(
             "pause_after_sec": cur_pause_sec,
             "pause_reason": pause_reason,
             "internal_long_pauses": internal_pauses,
+            "compressed_internal_pauses": compressed_pauses,
             "emotion_or_info": seg.get("emotion", "info"),
             # `keywords` 保留逐字稿原样：配镜/对位要用它（同段里别的词的语义线索是有用的）。
             "keywords": seg.get("keywords", []),
@@ -1204,12 +1471,17 @@ def run_step3(
             "display_keywords": _keywords_of_sentence(seg.get("text") or "", seg.get("keywords") or []),
             "words": new_words,
         }
+        if is_beat_hold:
+            sent_obj["beat_hold_sec"] = round(cur_pause_sec, 3)
+            sent_obj["music_silence_drop_hint"] = True
         locked_sentences.append(sent_obj)
 
         if s_idx == 1:
             add_event("sentence_start", new_start_sec, "开篇首字对齐BGM强拍", sid, {"priority": "high"})
         else:
-            add_event("sentence_start", new_start_sec, f"第{s_idx}句开始", sid)
+            start_extra = dict(pending_beat_hold_extra) if pending_beat_hold_extra else None
+            add_event("sentence_start", new_start_sec, f"第{s_idx}句开始", sid, start_extra)
+        pending_beat_hold_extra = None
 
         for k_t in keyword_anchors:
             add_event("keyword_accent", k_t, f"关键词重音 ({seg.get('emotion', 'info')})", sid)
@@ -1235,12 +1507,26 @@ def run_step3(
                 rt_offset = 0
             p_buf = room_tone_bed[rt_offset : rt_offset + p_samples].copy()
             rt_offset += p_samples
-            add_event("pause_start", new_end_sec, f"动态呼吸停顿({cur_pause_sec}s: {pause_reason})", sid)
+            pause_extra: Optional[Dict[str, Any]] = None
+            if is_beat_hold:
+                pause_extra = {
+                    "beat_hold_sec": round(cur_pause_sec, 3),
+                    "music_silence_drop_hint": True,
+                    "next_sentence_id": f"sent_{s_idx + 1:03d}",
+                }
+            add_event("pause_start", new_end_sec, f"动态呼吸停顿({cur_pause_sec}s: {pause_reason})", sid, pause_extra)
             _, ov_p = _equal_power_append(voice_chunks, p_buf, xf_joint)
             cursor_samples = cursor_samples - ov_p + len(p_buf)
             eff_xf_next = min(xf_joint, len(p_buf) // 4)
             pause_end_sec = round(max(new_end_sec, (cursor_samples - eff_xf_next) / float(SR)), 4)
             add_event("pause_end", pause_end_sec, "句间停顿结束", sid)
+            if is_beat_hold:
+                pending_beat_hold_extra = {
+                    "beat_hold_sec": round(cur_pause_sec, 3),
+                    "music_silence_drop_hint": True,
+                    "beat_hold_start_sec": new_end_sec,
+                    "beat_hold_end_sec": pause_end_sec,
+                }
 
     # 片尾收口余量按末尾原声真实可用余韵收敛，避免源片紧贴物理结尾时硬撑 0.24s 导致末尾冻帧
     tail_sec = 0.24
@@ -1465,6 +1751,12 @@ def run_step3(
         "pause_range_sec": [min(pauses_used), max(pauses_used)] if pauses_used else [pause_sec, pause_sec],
         "room_tone_source": room_tone_source,
         "per_sentence_leveling": leveling_info,
+        "internal_pause_compression": {
+            "enabled": bool(compress_internal_pauses),
+            "compressed_count": total_compressed_pauses,
+            "total_removed_sec": round(total_compressed_removed_sec, 4),
+            "sentences_affected": compressed_sentence_ids,
+        },
         "locked_voice_wav": str(locked_voice_path.resolve()),
         "locked_bgm_wav": str(locked_bgm_path.resolve()),
         "blind_audio_m4a": str(blind_m4a_path.resolve()) if blind_m4a_path.is_file() else None,
@@ -1762,6 +2054,7 @@ def main() -> None:
     parser.add_argument("--audio-palette", help="可选：从 audio_editorial 选择 6 套原声配乐套系之一")
     parser.add_argument("--keep-voice", action="store_true", help="100%% 保留既有锁定人声与句/事件时间轴，仅更换 BGM")
     parser.add_argument("--pause-sec", type=float, default=0.20, help="基准句间停顿时长 (0.14-0.32s)")
+    parser.add_argument("--no-compress-internal-pauses", action="store_true", help="关闭句内 >0.45s 长卡顿自动压缩")
     parser.add_argument("--account-profile", help="可选：account_profile.json 路径")
     parser.add_argument("--patch-json", help="可选：增量改句 JSON 路径（仅替换指定 sentence_id，不动其余原声）")
     args = parser.parse_args()
@@ -1779,6 +2072,7 @@ def main() -> None:
         account_profile=prof,
         audio_palette=args.audio_palette,
         keep_voice=args.keep_voice,
+        compress_internal_pauses=not args.no_compress_internal_pauses,
     )
 
 

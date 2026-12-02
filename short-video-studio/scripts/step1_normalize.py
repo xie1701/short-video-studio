@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-[Step 1: 素材规整 + HDR 色彩空间还原 + 智能重构图 + 物理几何仿射映射]
-v5 升级：
-1. 基于 inventory 的 faces / saliency_bbox 智能计算横转竖重构图重心 (crop_x_frac / crop_y_frac)，彻底避免三分法人物裁出画面。
-2. 音频流强制 `-af aresample=async=1:first_pts=0` 对齐 PTS 并自动拯救单边故障无线麦，杜绝 VFR/非零偏移引起的声画漂移。
-3. 修复无 zscale 时 HDR 回退滤镜链路，准确统计 hdr_tonemapped_count，尊重 00_shot_log/00_visual_index 角色。
-4. 并发调用 ffmpeg 规整，复用 common.detect_vfr_hdr。
+[Step 1: 素材规整 + 标准 Camera CST 色彩空间还原 + 10-bit 中间管线 + 智能重构图 + 物理几何仿射映射]
+v6 升级：
+1. 彻底移除伪 Log 拍脑袋 eq 调参，接入 5 套白皮书数学自研标准 Camera CST 3D .cube LUT
+   (Apple Log / S-Log3 / D-Log M / V-Log / HLG -> Rec.709，四面体插值 lut3d=interp=tetrahedral)
+   与 HDR zscale + tonemap=bt2390（含 FFmpeg 9.0.2 安全分级降级）。
+2. 全链路内部采用高位深处理（lut3d 段 gbrpf32le + 缩放裁切段 yuv420p10le）防止 8-bit 断层，
+   末步默认优雅收口 8-bit yuv420p（可选 --bit-depth 10 直通 yuv420p10le）。
+3. 基于 inventory 的 faces / saliency_bbox 智能计算横转竖重构图重心 (crop_x_frac / crop_y_frac)，彻底避免三分法人物裁出画面。
+4. 音频流强制 `-af aresample=async=1:first_pts=0` 对齐 PTS 并自动拯救单边故障无线麦，杜绝 VFR/非零偏移引起的声画漂移。
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +28,7 @@ if str(SCRIPTS_ROOT) not in sys.path:
 
 from platform_probe import fps_mode_args
 from common import (
+    ASSETS_DIR,
     AUDIO_EXTS,
     BT709_FFMPEG_ARGS,
     BT709_VF_SUFFIX,
@@ -53,6 +58,53 @@ from common import (
     write_json,
     write_wav_48k_stereo,
 )
+
+CST_LUT_DIR = ASSETS_DIR / "luts" / "cst"
+
+# 标准相机 Log / HLG -> 内置 CC0 Camera CST .cube 映射
+CST_PROFILE_FILES: Dict[str, str] = {
+    "apple_log": "apple_log_to_rec709.cube",
+    "slog3": "slog3_to_rec709.cube",
+    "dlog_m": "dlog_m_to_rec709.cube",
+    "vlog": "vlog_to_rec709.cube",
+    "hlg": "hlg_to_rec709.cube",
+    # 其余常见通用相机 Log 映射至最接近的中性对数还原 LUT，避免退化为硬调 eq
+    "clog": "dlog_m_to_rec709.cube",
+    "flog": "vlog_to_rec709.cube",
+    "nlog": "slog3_to_rec709.cube",
+    "generic_log": "dlog_m_to_rec709.cube",
+}
+
+_LOG_PROFILE_ALIASES: Dict[str, str] = {
+    "apple_log": "apple_log",
+    "applelog": "apple_log",
+    "slog3": "slog3",
+    "slog2": "slog3",
+    "slog": "slog3",
+    "s_log3": "slog3",
+    "s_log2": "slog3",
+    "s_log": "slog3",
+    "dlog_m": "dlog_m",
+    "d_log_m": "dlog_m",
+    "dlog": "dlog_m",
+    "d_log": "dlog_m",
+    "vlog": "vlog",
+    "v_log": "vlog",
+    "hlg": "hlg",
+    "arib_std_b67": "hlg",
+    "clog": "clog",
+    "clog2": "clog",
+    "clog3": "clog",
+    "c_log": "clog",
+    "flog": "flog",
+    "flog2": "flog",
+    "f_log": "flog",
+    "nlog": "nlog",
+    "n_log": "nlog",
+    "generic_log": "generic_log",
+}
+
+_NON_HLG_CAMERA_LOGS = frozenset({"apple_log", "slog3", "dlog_m", "vlog", "clog", "flog", "nlog", "generic_log"})
 
 _AROLL_DIR_HINTS = ("口播", "主讲", "人声", "说话", "aroll", "a_roll", "talk", "host", "speech")
 _BROLL_DIR_HINTS = ("素材", "空镜", "特写", "环境", "补拍", "画面", "产品", "broll", "b_roll", "sucai", "cutaway")
@@ -97,10 +149,278 @@ def _hardlink_or_symlink(src: Path, dst: Path) -> None:
         link_or_copy(src, dst)
 
 
-def _build_hdr_prefix() -> str:
+def canonical_log_profile(raw: Optional[str]) -> Optional[str]:
+    """将各类相机 Log / HLG 名称规范化为标准路由键。"""
+    if not raw:
+        return None
+    s = re.sub(r"[^a-z0-9]+", "_", str(raw).strip().lower()).strip("_")
+    if not s:
+        return None
+    if s in _LOG_PROFILE_ALIASES:
+        return _LOG_PROFILE_ALIASES[s]
+    if "apple" in s and "log" in s:
+        return "apple_log"
+    if "slog" in s or "s_log" in s or "sgamut" in s:
+        return "slog3"
+    if "dlog" in s or "d_log" in s or "dgamut" in s:
+        return "dlog_m"
+    if "vlog" in s or "v_log" in s or "vgamut" in s:
+        return "vlog"
+    if "hlg" in s or "arib_std_b67" in s:
+        return "hlg"
+    if "clog" in s or "c_log" in s:
+        return "clog"
+    if "flog" in s or "f_log" in s:
+        return "flog"
+    if "nlog" in s or "n_log" in s:
+        return "nlog"
+    if "log" in s:
+        return "generic_log"
+    return None
+
+
+# 严格词边界正则：精确匹配专业相机 Log 曲线，杜绝误杀日常 Rec.709（如 daily_vlog / dialog / slogan / unclog / analog）
+_RE_APPLE_LOG_EXPLICIT = re.compile(r"(?<![a-z])apple[-_ ]?log(?![a-z])")
+_RE_APPLE_HINT = re.compile(r"(?<![a-z])apple(?![a-z])")
+_RE_STANDALONE_LOG_TAG = re.compile(r"camera\.log|(?<![a-z])log(?:[-_]?profile|[-_]?gamma)?(?![a-z])")
+_RE_SLOG = re.compile(r"(?<![a-z])s[-_]?log[23]?(?![a-z])|(?<![a-z])s[-_]?gamut3?(?:[-_.]?cine)?(?![a-z])")
+_RE_DLOG = re.compile(r"(?<![a-z])d[-_]?log(?:[-_ ]?m)?(?![a-z])|(?<![a-z])d[-_]?gamut(?![a-z])")
+_RE_VLOG_DASH = re.compile(r"(?<![a-z])v[-_]log(?![a-z])|(?<![a-z])v[-_]?gamut(?![a-z])")
+_RE_VLOG_CAMEL = re.compile(r"(?<![A-Za-z])VLog(?![a-z])")
+_RE_PANASONIC_HINT = re.compile(r"(?<![a-z])(?:panasonic|lumix)(?![a-z])")
+_RE_CLOG = re.compile(r"(?<![a-z])c[-_]?log[23]?(?![a-z])")
+_RE_FLOG = re.compile(r"(?<![a-z])f[-_]?log2?(?![a-z])")
+_RE_NLOG = re.compile(r"(?<![a-z])n[-_]?log(?![a-z])")
+_RE_HLG_WORD = re.compile(r"(?<![a-z])(?:arib[-_]?std[-_]?b67|hlg)(?![a-z])")
+_RE_GENERIC_LOG_TAG = re.compile(r"(?<![a-z])log(?:[-_]?profile|[-_]?flat|[-_]?gamma|[-_]?c|[-_]?rec709)(?![a-z])")
+
+
+def detect_camera_log_profile(
+    meta: Dict[str, Any],
+    vh: Optional[Dict[str, Any]] = None,
+    src: Optional[Path] = None,
+    shot_meta: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """综合 ffprobe 元数据、shot_meta 与文件名线索精确识别相机 Log / HLG 曲线（严防误杀普通 Rec.709）。"""
+    if isinstance(shot_meta, dict):
+        for k in ("log_profile", "source_log_profile", "color_profile"):
+            canon = canonical_log_profile(shot_meta.get(k))
+            if canon:
+                return canon
+
+    vh_info = vh if isinstance(vh, dict) else (detect_vfr_hdr(meta) if meta else {})
+    v_stream = vh_info.get("v_stream") or next(
+        (s for s in (meta.get("streams") or []) if s.get("codec_type") == "video"), {}
+    )
+    trc = str(vh_info.get("color_transfer") or v_stream.get("color_transfer") or "").lower()
+    primaries = str(vh_info.get("color_primaries") or v_stream.get("color_primaries") or "").lower()
+    c_space = str(vh_info.get("color_space") or v_stream.get("color_space") or "").lower()
+
+    raw_tags_parts: List[str] = []
+    for d in ((meta.get("format") or {}).get("tags") or {}, v_stream.get("tags") or {}):
+        if isinstance(d, dict):
+            for k, v in d.items():
+                raw_tags_parts.append(f"{k}:{v}")
+    raw_tags_blob = " ".join(raw_tags_parts) + f" {trc} {primaries} {c_space}"
+    tags_blob = raw_tags_blob.lower()
+    raw_fname = src.name if src is not None else ""
+    raw_combined = f"{raw_tags_blob} {raw_fname}"
+    combined = raw_combined.lower()
+
+    # 1) 优先识别显式相机 Log（严格英文字母词边界，防止带 bt2020 的 Apple Log / S-Log3 误走 PQ，也绝不误杀日常 vlog/dialog/slogan）
+    if _RE_APPLE_LOG_EXPLICIT.search(combined) or (
+        _RE_APPLE_HINT.search(combined) and _RE_STANDALONE_LOG_TAG.search(combined)
+    ):
+        return "apple_log"
+    if _RE_SLOG.search(combined):
+        return "slog3"
+    if _RE_DLOG.search(combined):
+        return "dlog_m"
+    if (
+        _RE_VLOG_DASH.search(combined)
+        or _RE_VLOG_CAMEL.search(raw_combined)
+        or (_RE_PANASONIC_HINT.search(combined) and _RE_STANDALONE_LOG_TAG.search(combined))
+    ):
+        return "vlog"
+    if _RE_CLOG.search(combined):
+        return "clog"
+    if _RE_FLOG.search(combined):
+        return "flog"
+    if _RE_NLOG.search(combined):
+        return "nlog"
+
+    # 2) 仅当 meta 为空而调用方显式透传 vh["log_profile"] 时才采纳（避免 common.detect_vfr_hdr 的裸子串规则误杀）
+    if not meta and isinstance(vh, dict):
+        canon_vh = canonical_log_profile(vh.get("log_profile"))
+        if canon_vh:
+            return canon_vh
+
+    # 3) 识别 HLG（与 PQ smpte2084 明确分离）
+    if ("arib-std-b67" in trc or "hlg" in trc or _RE_HLG_WORD.search(tags_blob)) and "smpte2084" not in trc:
+        return "hlg"
+
+    # 4) 兜底检测元数据中显式通用 Log 标记（如 log_profile / log_flat / log_gamma）
+    if _RE_GENERIC_LOG_TAG.search(tags_blob):
+        return "generic_log"
+    return None
+
+
+def resolve_cst_lut_path(
+    log_profile: Optional[str],
+    *,
+    cst_dir: Optional[Path] = None,
+    must_exist: bool = True,
+    auto_generate: bool = False,
+) -> Optional[Path]:
+    """按 log_profile 路由至内置标准 Camera CST .cube LUT（assets/luts/cst/<profile>_to_rec709.cube）。"""
+    canon = canonical_log_profile(log_profile)
+    if not canon:
+        return None
+    filename = CST_PROFILE_FILES.get(canon)
+    if not filename:
+        return None
+    base_dir = Path(cst_dir) if cst_dir is not None else CST_LUT_DIR
+    candidate = base_dir / filename
+    if candidate.is_file() and candidate.stat().st_size > 128:
+        return candidate
+    if auto_generate:
+        try:
+            dev_dir = Path(__file__).resolve().parents[2] / "dev_tools"
+            if dev_dir.is_dir() and str(dev_dir) not in sys.path:
+                sys.path.insert(0, str(dev_dir))
+            from generate_camera_cst_luts import ensure_cst_lut  # type: ignore
+
+            # 映射通用别名至 5 套核心标准名
+            gen_key = Path(filename).stem.replace("_to_rec709", "")
+            generated = ensure_cst_lut(gen_key, cst_dir=base_dir, size=33)
+            if generated.is_file() and generated.stat().st_size > 128:
+                return generated
+        except Exception:
+            pass
+    return None if must_exist else candidate
+
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").replace("'", "\\'").replace(":", "\\:")
+
+
+def _build_hdr_prefix(prefer_bt2390: bool = True) -> str:
+    """HDR (PQ / 无 LUT 时的 HLG) -> Rec.709 色彩管理前缀，默认优先 zscale + tonemap=bt2390。"""
+    if ffmpeg_has_filter("zscale") and ffmpeg_has_filter("tonemap"):
+        tm = "bt2390" if prefer_bt2390 else "hable"
+        return (
+            f"zscale=t=linear:npl=100,format=gbrpf32le,"
+            f"zscale=p=bt709,tonemap=tonemap={tm}:desat=0,"
+            f"zscale=t=bt709:m=bt709:r=tv,format=yuv420p10le,"
+        )
     if ffmpeg_has_filter("zscale"):
-        return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,"
-    return "colorspace=all=bt709:iall=bt2020:fast=1,"
+        return "zscale=t=bt709:m=bt709:p=bt709:r=tv,format=yuv420p10le,"
+    return "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p10le,"
+
+
+def _build_log_fallback_prefix() -> str:
+    """当 .cube 文件尚未生成或 ffmpeg 缺少 lut3d 时的安全单调曲线兜底（零拍脑袋 eq 调参）。"""
+    if ffmpeg_has_filter("curves"):
+        return "format=yuv420p10le,curves=all='0/0 0.10/0.02 0.42/0.43 0.75/0.84 1/1':interp=pchip,"
+    return "format=yuv420p10le,"
+
+
+def _bt709_vf_tail(bit_depth: int = 8) -> str:
+    """末步色彩封装链：默认 8-bit yuv420p（保持全平台兼容），bit_depth=10 直通 yuv420p10le。"""
+    if int(bit_depth) == 10:
+        return (
+            "setsar=1,scale=out_color_matrix=bt709:out_range=tv,"
+            "format=yuv420p10le,"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+        )
+    return ",".join(BT709_VF_SUFFIX)
+
+
+def _bt709_encode_args(bit_depth: int = 8) -> List[str]:
+    """与 _bt709_vf_tail 匹配的 FFmpeg 输出像素格式与色彩空间标签参数。"""
+    if int(bit_depth) == 10:
+        return [
+            "-pix_fmt", "yuv420p10le",
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+        ]
+    return list(BT709_FFMPEG_ARGS)
+
+
+def build_normalize_vf_chain(
+    crop_tx: Dict[str, Any],
+    *,
+    was_hdr: bool = False,
+    log_profile: Optional[str] = None,
+    bit_depth: int = 8,
+    cst_dir: Optional[Path] = None,
+    prefer_bt2390: bool = True,
+) -> Dict[str, Any]:
+    """构建 Step 1 完整色彩管理 + 高位深中间管线 + 缩放裁切 + 封装滤镜链。"""
+    eff_bit_depth = 10 if int(bit_depth) == 10 else 8
+    canon_log = canonical_log_profile(log_profile)
+    cst_lut = resolve_cst_lut_path(canon_log, cst_dir=cst_dir, must_exist=True) if canon_log else None
+    has_lut3d = ffmpeg_has_filter("lut3d")
+
+    cst_lut_applied: Optional[str] = None
+    cst_method = "none"
+    hdr_tonemapped = False
+    intermediate_bit_depth = 10
+    color_prefix = "format=yuv420p10le,"
+
+    if canon_log in _NON_HLG_CAMERA_LOGS:
+        # 显式相机 Log 优先走内置白皮书 Camera CST .cube（32-bit 浮点 RGB 喂给四面体 lut3d，按 BT.709 矩阵回 10-bit YUV）
+        if cst_lut is not None and has_lut3d:
+            esc = _escape_ffmpeg_filter_path(cst_lut)
+            color_prefix = (
+                f"format=gbrpf32le,lut3d=file='{esc}':interp=tetrahedral,"
+                f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,"
+            )
+            cst_lut_applied = cst_lut.name
+            cst_method = "camera_cst_lut3d"
+        else:
+            color_prefix = _build_log_fallback_prefix()
+            cst_method = "log_curve_fallback"
+    elif canon_log == "hlg":
+        if cst_lut is not None and has_lut3d:
+            esc = _escape_ffmpeg_filter_path(cst_lut)
+            color_prefix = (
+                f"format=gbrpf32le,lut3d=file='{esc}':interp=tetrahedral,"
+                f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,"
+            )
+            cst_lut_applied = cst_lut.name
+            cst_method = "camera_cst_lut3d"
+            hdr_tonemapped = True
+        else:
+            color_prefix = _build_hdr_prefix(prefer_bt2390=prefer_bt2390)
+            cst_method = "hdr_zscale_tonemap" if ffmpeg_has_filter("zscale") else "hdr_colorspace_fallback"
+            hdr_tonemapped = bool(ffmpeg_has_filter("zscale"))
+    elif was_hdr:
+        color_prefix = _build_hdr_prefix(prefer_bt2390=prefer_bt2390)
+        cst_method = "hdr_zscale_tonemap" if ffmpeg_has_filter("zscale") else "hdr_colorspace_fallback"
+        hdr_tonemapped = bool(ffmpeg_has_filter("zscale"))
+
+    bt709_tail = _bt709_vf_tail(eff_bit_depth)
+    vf_chain = (
+        f"{color_prefix}"
+        f"scale={crop_tx['scaled_w']}:{crop_tx['scaled_h']}:flags=lanczos,"
+        f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT}:{crop_tx['crop_x']}:{crop_tx['crop_y']},"
+        f"fps={DEFAULT_FPS},{bt709_tail}"
+    )
+    return {
+        "vf_chain": vf_chain,
+        "color_prefix": color_prefix,
+        "bt709_tail": bt709_tail,
+        "canonical_log_profile": canon_log,
+        "cst_lut_path": cst_lut,
+        "cst_lut_applied": cst_lut_applied,
+        "cst_method": cst_method,
+        "hdr_tonemapped": hdr_tonemapped,
+        "intermediate_bit_depth": intermediate_bit_depth,
+        "output_bit_depth": eff_bit_depth,
+    }
 
 
 def _smart_crop_fractions(shot_meta: Optional[Dict[str, Any]], disp_w: int, disp_h: int) -> Tuple[float, float]:
@@ -140,11 +460,14 @@ def normalize_single_media(
     shot_meta: Optional[Dict[str, Any]] = None,
     shared_norm_cache: Optional[Path] = None,
     input_root: Optional[Path] = None,
+    bit_depth: int = 8,
+    cst_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("未找到 ffmpeg。")
 
+    eff_bit_depth = 10 if int(bit_depth) == 10 else 8
     meta = ffprobe_media(src)
     streams = meta.get("streams", [])
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
@@ -163,7 +486,7 @@ def normalize_single_media(
 
     vh = detect_vfr_hdr(meta)
     r_fps, is_vfr, was_hdr = vh["r_fps"], vh["is_vfr"], vh["was_hdr"]
-    log_profile = vh.get("log_profile")
+    log_profile = detect_camera_log_profile(meta, vh=vh, src=src, shot_meta=shot_meta)
     color_transfer = vh["color_transfer"] or "unknown"
     color_primaries = vh["color_primaries"] or "unknown"
 
@@ -172,22 +495,25 @@ def normalize_single_media(
     out_wav = out_dir / f"{stem}.wav"
     has_audio = a_stream is not None
 
-    hdr_prefix = _build_hdr_prefix() if was_hdr else ("eq=contrast=1.18:saturation=1.22:gamma=0.92," if log_profile else "")
-    bt709_tail = ",".join(BT709_VF_SUFFIX)
-    vf_chain = (
-        f"{hdr_prefix}"
-        f"scale={crop_tx['scaled_w']}:{crop_tx['scaled_h']}:flags=lanczos,"
-        f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT}:{crop_tx['crop_x']}:{crop_tx['crop_y']},"
-        f"fps={DEFAULT_FPS},{bt709_tail}"
+    vf_plan = build_normalize_vf_chain(
+        crop_tx,
+        was_hdr=was_hdr,
+        log_profile=log_profile,
+        bit_depth=eff_bit_depth,
+        cst_dir=cst_dir,
+        prefer_bt2390=True,
     )
+    vf_chain = vf_plan["vf_chain"]
+    bt709_tail = vf_plan["bt709_tail"]
+    encode_color_args = _bt709_encode_args(eff_bit_depth)
 
-    # 跨项目共享缓存硬链接复用：相同原素材+相同裁切/色彩方案零重复转码、零额外占盘
+    # 跨项目共享缓存硬链接复用：相同原素材+相同裁切/色彩/位深方案零重复转码、零额外占盘
     fp_sig: Optional[str] = None
     cache_mp4: Optional[Path] = None
     cache_wav: Optional[Path] = None
     reused_from_cache = False
     if shared_norm_cache is not None:
-        fp_sig = fast_media_fingerprint(src, salt=f"v3|{vf_chain}|{int(has_audio)}")
+        fp_sig = fast_media_fingerprint(src, salt=f"v4|{eff_bit_depth}bit|{vf_chain}|{int(has_audio)}")
         cache_mp4 = shared_norm_cache / f"{fp_sig}.mp4"
         cache_wav = shared_norm_cache / f"{fp_sig}.wav"
         if cache_mp4.is_file() and (not has_audio or cache_wav.is_file()):
@@ -196,7 +522,7 @@ def normalize_single_media(
                 _hardlink_or_symlink(cache_wav, out_wav)
             reused_from_cache = True
 
-    def _build_norm_cmd(vf_str: str, include_wav: bool) -> List[str]:
+    def _build_norm_cmd(vf_str: str, include_wav: bool, color_args: Optional[List[str]] = None) -> List[str]:
         cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(src),
@@ -205,7 +531,7 @@ def normalize_single_media(
             "-an",
             *fps_mode_args("cfr"),
             "-r", str(DEFAULT_FPS),
-            "-c:v", "libx264", *BT709_FFMPEG_ARGS, "-preset", "fast", "-crf", "18",
+            "-c:v", "libx264", *(color_args if color_args is not None else encode_color_args), "-preset", "fast", "-crf", "18",
             str(out_mp4),
         ]
         if include_wav:
@@ -217,28 +543,66 @@ def normalize_single_media(
             ])
         return cmd
 
-    hdr_tonemapped = bool(was_hdr and ffmpeg_has_filter("zscale"))
+    hdr_tonemapped = bool(vf_plan["hdr_tonemapped"])
+    cst_lut_applied: Optional[str] = vf_plan["cst_lut_applied"]
+    cst_method: str = str(vf_plan["cst_method"])
+    intermediate_bit_depth = int(vf_plan["intermediate_bit_depth"])
     stereo_diag = "ok"
+
     if not reused_from_cache:
         res = run_cmd(_build_norm_cmd(vf_chain, has_audio), check=False)
-        if res.returncode != 0 and was_hdr:
-            plain_vf = (
+        if res.returncode != 0:
+            # 分级安全降级（兼容 FFmpeg 9.0.2 不同 tonemap/zscale/lut3d 编译组合），绝不崩溃
+            plain_10_vf = (
+                f"format=yuv420p10le,"
                 f"scale={crop_tx['scaled_w']}:{crop_tx['scaled_h']}:flags=lanczos,"
                 f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT}:{crop_tx['crop_x']}:{crop_tx['crop_y']},"
                 f"fps={DEFAULT_FPS},{bt709_tail}"
             )
-            hdr_tonemapped = False
-            fb_res = None
-            if ffmpeg_has_filter("zscale"):
-                fallback_vf = (
-                    f"colorspace=all=bt709:iall=bt2020:fast=1,"
-                    f"{plain_vf}"
-                )
-                fb_res = run_cmd(_build_norm_cmd(fallback_vf, has_audio), check=False)
-            if fb_res is None or fb_res.returncode != 0:
-                run_cmd(_build_norm_cmd(plain_vf, has_audio), check=True)
-        elif res.returncode != 0:
-            raise RuntimeError(f"素材规整失败 ({src.name}): {(res.stderr or '')[-800:]}")
+            plain_8_vf = (
+                f"scale={crop_tx['scaled_w']}:{crop_tx['scaled_h']}:flags=lanczos,"
+                f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT}:{crop_tx['crop_x']}:{crop_tx['crop_y']},"
+                f"fps={DEFAULT_FPS},{','.join(BT709_VF_SUFFIX)}"
+            )
+            fallbacks: List[Tuple[str, List[str], Optional[str], str, bool, int, int]] = []
+            if was_hdr or log_profile == "hlg":
+                if ffmpeg_has_filter("zscale") and ffmpeg_has_filter("tonemap"):
+                    hable_plan = build_normalize_vf_chain(
+                        crop_tx, was_hdr=True, log_profile=None, bit_depth=eff_bit_depth, prefer_bt2390=False,
+                    )
+                    fallbacks.append((
+                        hable_plan["vf_chain"], encode_color_args, None,
+                        "hdr_zscale_hable_fallback", True, 10, eff_bit_depth,
+                    ))
+                fallbacks.append((
+                    f"colorspace=all=bt709:iall=bt2020:fast=1,{plain_10_vf}", encode_color_args, None,
+                    "hdr_colorspace_fallback", False, 10, eff_bit_depth,
+                ))
+            elif log_profile:
+                fallbacks.append((
+                    f"{_build_log_fallback_prefix()}scale={crop_tx['scaled_w']}:{crop_tx['scaled_h']}:flags=lanczos,"
+                    f"crop={CANVAS_WIDTH}:{CANVAS_HEIGHT}:{crop_tx['crop_x']}:{crop_tx['crop_y']},"
+                    f"fps={DEFAULT_FPS},{bt709_tail}",
+                    encode_color_args, None, "log_curve_fallback", False, 10, eff_bit_depth,
+                ))
+            fallbacks.append((plain_10_vf, encode_color_args, None, "plain_10bit_fallback", False, 10, eff_bit_depth))
+            fallbacks.append((plain_8_vf, list(BT709_FFMPEG_ARGS), None, "plain_8bit_fallback", False, 8, 8))
+
+            recovered = False
+            last_err = res.stderr or ""
+            for fb_vf, fb_args, fb_lut, fb_method, fb_hdr, fb_mid_bd, fb_out_bd in fallbacks:
+                fb_res = run_cmd(_build_norm_cmd(fb_vf, has_audio, color_args=fb_args), check=False)
+                if fb_res.returncode == 0:
+                    cst_lut_applied = fb_lut
+                    cst_method = fb_method
+                    hdr_tonemapped = fb_hdr
+                    intermediate_bit_depth = fb_mid_bd
+                    eff_bit_depth = fb_out_bd
+                    recovered = True
+                    break
+                last_err = fb_res.stderr or last_err
+            if not recovered:
+                raise RuntimeError(f"素材规整失败 ({src.name}): {last_err[-800:]}")
 
         if has_audio and out_wav.is_file():
             try:
@@ -307,6 +671,10 @@ def normalize_single_media(
         "was_hdr": was_hdr,
         "hdr_tonemapped": hdr_tonemapped,
         "source_log_profile": log_profile,
+        "cst_lut_applied": cst_lut_applied,
+        "cst_method": cst_method,
+        "intermediate_bit_depth": intermediate_bit_depth,
+        "output_bit_depth": eff_bit_depth,
         "stereo_diag": stereo_diag,
         "source_color_transfer": color_transfer,
         "source_color_primaries": color_primaries,
@@ -495,6 +863,10 @@ def normalize_audio_only(
         "was_hdr": False,
         "hdr_tonemapped": False,
         "source_log_profile": None,
+        "cst_lut_applied": None,
+        "cst_method": "none",
+        "intermediate_bit_depth": 0,
+        "output_bit_depth": 0,
         "stereo_diag": stereo_diag,
         "source_color_transfer": "none",
         "source_color_primaries": "none",
@@ -517,7 +889,10 @@ def run_step1(
     pipeline_dir: Path,
     shared_cache_dir: Optional[Path] = None,
     voiceover_path: Optional[Path] = None,
+    bit_depth: int = 8,
+    cst_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    eff_bit_depth = 10 if int(bit_depth) == 10 else 8
     norm_dir = pipeline_dir / "01_normalized"
     norm_dir.mkdir(parents=True, exist_ok=True)
     # 若未显式传入 shared_cache_dir，自动向上探测所属账号的 shared_cache/normalized 复用池
@@ -641,6 +1016,7 @@ def run_step1(
                 lambda args: normalize_single_media(
                     args[0], norm_dir, args[1], role_hint=args[4], shot_meta=args[2],
                     shared_norm_cache=shared_norm_cache, input_root=args[3],
+                    bit_depth=eff_bit_depth, cst_dir=cst_dir,
                 ),
                 tasks,
             ))
@@ -648,41 +1024,54 @@ def run_step1(
         items = [normalize_single_media(
             tasks[0][0], norm_dir, tasks[0][1], role_hint=tasks[0][4], shot_meta=tasks[0][2],
             shared_norm_cache=shared_norm_cache, input_root=tasks[0][3],
+            bit_depth=eff_bit_depth, cst_dir=cst_dir,
         )]
 
     for a_offset, af in enumerate(audio_entries, start=len(media_entries) + 1):
         items.append(normalize_audio_only(af, norm_dir, a_offset, shared_norm_cache=shared_norm_cache))
 
     hdr_cnt = sum(1 for it in items if it.get("hdr_tonemapped"))
+    cst_cnt = sum(1 for it in items if it.get("cst_lut_applied"))
     reused_cnt = sum(1 for it in items if it.get("reused_from_shared_cache"))
     audio_only_cnt = sum(1 for it in items if it.get("media_type") == "audio_only")
+    video_mid_depths = [int(it.get("intermediate_bit_depth") or 0) for it in items if it.get("media_type") != "audio_only"]
+    manifest_mid_bd = max(video_mid_depths) if video_mid_depths else 10
     manifest = {
         "step": "01_normalize",
         "fps": DEFAULT_FPS,
         "resolution": f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}",
         "sample_rate": 48000,
+        "intermediate_bit_depth": manifest_mid_bd,
+        "output_bit_depth": eff_bit_depth,
         "media_count": len(items),
         "audio_only_count": audio_only_cnt,
         "hdr_tonemapped_count": hdr_cnt,
+        "cst_lut_applied_count": cst_cnt,
         "reused_from_shared_cache_count": reused_cnt,
         "items": items,
     }
     write_json(pipeline_dir / "01_manifest.json", manifest)
-    print(f"[step1] 素材规整完成：{len(items)} 条素材（含独立配音 {audio_only_cnt} 条）已统一为 {DEFAULT_FPS}fps/48kHz（共享缓存免转码复用 {reused_cnt} 条，HDR 还原 {hdr_cnt} 条）-> 01_manifest.json")
+    print(
+        f"[step1] 素材规整完成：{len(items)} 条素材（含独立配音 {audio_only_cnt} 条）已统一为 "
+        f"{DEFAULT_FPS}fps/48kHz/{eff_bit_depth}-bit（内部 {manifest_mid_bd}-bit 高位深，"
+        f"Camera CST 还原 {cst_cnt} 条，HDR 还原 {hdr_cnt} 条，共享缓存复用 {reused_cnt} 条）-> 01_manifest.json"
+    )
     return manifest
 
 
 def main() -> None:
     maybe_reexec_in_venv()
-    parser = argparse.ArgumentParser(description="Step 1: 素材规整 (旋转解算 + 智能重构图 + 仿射映射 + HDR + CFR)")
+    parser = argparse.ArgumentParser(description="Step 1: 素材规整 (Camera CST + 10-bit 管线 + 旋转解算 + 智能重构图 + HDR + CFR)")
     parser.add_argument("--input", required=True, nargs="+", help="原始素材目录或视频/配音文件路径列表")
     parser.add_argument("--pipeline-dir", required=True, help="pipeline 输出目录")
     parser.add_argument("--voiceover", help="可选：独立纯音频主配音文件路径")
+    parser.add_argument("--bit-depth", type=int, choices=[8, 10], default=8, help="输出封装位深（默认 8-bit yuv420p，可选 10 输出 yuv420p10le 供高阶调色直通）")
     args = parser.parse_args()
     run_step1(
         [Path(x) for x in args.input],
         Path(args.pipeline_dir),
         voiceover_path=Path(args.voiceover) if args.voiceover else None,
+        bit_depth=args.bit_depth,
     )
 
 

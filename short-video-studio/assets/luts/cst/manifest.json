@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0",
+  "license": "CC0-1.0",
+  "license_declaration": "本目录下全部 5 套 Camera CST .cube LUT 均由 dev_tools/generate_camera_cst_luts.py 依据公开国际标准与厂商白皮书数学传递函数及 CIE 1931 色度矩阵自研数学生成，按 CC0-1.0 公共领域授权发布，不含任何第三方专有版权 LUT 资产。",
+  "generator": "dev_tools/generate_camera_cst_luts.py",
+  "default_lut_size": 33,
+  "validation_criteria": {
+    "gray_diagonal_monotonic": "diff >= -1e-5 且有效递增台阶 >= size // 2",
+    "neutral_axis_chroma_error_max": 0.0001,
+    "black_point_max": 0.02,
+    "middle_gray_rec709_range": [
+      0.35,
+      0.52
+    ],
+    "white_point_min": 0.98
+  },
+  "profiles": {
+    "apple_log": {
+      "filename": "apple_log_to_rec709.cube",
+      "title": "SVS_AppleLog_BT2020_to_Rec709",
+      "input_transfer": "Apple Log Profile (Piecewise Quadratic/Log2, Sept 2023 Whitepaper)",
+      "input_gamut": "ITU-R BT.2020 (D65)",
+      "output_space": "ITU-R BT.709 (Rec.709 OETF, D65, Smooth Filmic Shoulder)",
+      "reference_spec": "Apple Log Profile White Paper (September 2023)",
+      "middle_gray_code": 0.4883,
+      "black_code": 0.1505,
+      "white_point_linear": 12.0,
+      "shoulder_knee": 0.3,
+      "aliases": [
+        "apple_log",
+        "applelog"
+      ],
+      "license": "CC0-1.0",
+      "verification": {
+        "passed": true,
+        "size": 33,
+        "middle_gray_out": 0.40906,
+        "white_out": 1.0,
+        "max_neutral_chroma_err": 0.0
+      }
+    },
+    "slog3": {
+      "filename": "slog3_to_rec709.cube",
+      "title": "SVS_SLog3_SGamut3Cine_to_Rec709",
+      "input_transfer": "Sony S-Log3 (10-bit CV 95 black / CV 420 18% gray)",
+      "input_gamut": "Sony S-Gamut3.Cine (D65)",
+      "output_space": "ITU-R BT.709 (Rec.709 OETF, D65, Smooth Filmic Shoulder)",
+      "reference_spec": "Sony Technical Summary for S-Gamut3.Cine/S-Log3 and S-Gamut3/S-Log3",
+      "middle_gray_code": 0.4106,
+      "black_code": 0.0929,
+      "white_point_linear": 38.42,
+      "shoulder_knee": 0.3,
+      "aliases": [
+        "slog3",
+        "slog2",
+        "slog",
+        "s-log3"
+      ],
+      "license": "CC0-1.0",
+      "verification": {
+        "passed": true,
+        "size": 33,
+        "middle_gray_out": 0.4091,
+        "white_out": 1.0,
+        "max_neutral_chroma_err": 0.0
+      }
+    },
+    "dlog_m": {
+      "filename": "dlog_m_to_rec709.cube",
+      "title": "SVS_DLogM_to_Rec709",
+      "input_transfer": "DJI D-Log M (Log10/Linear piecewise, 18% gray ~0.399)",
+      "input_gamut": "DJI D-Log M Wide Gamut (50% D-Gamut / 50% Rec.709 D65 convergence)",
+      "output_space": "ITU-R BT.709 (Rec.709 OETF, D65, Smooth Filmic Shoulder)",
+      "reference_spec": "DJI D-Log / D-Gamut Color Space Specification (D-Log M Rec.709 adaptation)",
+      "middle_gray_code": 0.3988,
+      "black_code": 0.0929,
+      "white_point_linear": 41.9,
+      "shoulder_knee": 0.3,
+      "aliases": [
+        "dlog_m",
+        "dlog-m",
+        "d_log_m",
+        "dlog"
+      ],
+      "license": "CC0-1.0",
+      "verification": {
+        "passed": true,
+        "size": 33,
+        "middle_gray_out": 0.40908,
+        "white_out": 1.0,
+        "max_neutral_chroma_err": 0.0
+      }
+    },
+    "vlog": {
+      "filename": "vlog_to_rec709.cube",
+      "title": "SVS_VLog_VGamut_to_Rec709",
+      "input_transfer": "Panasonic V-Log (cut=0.181, 18% gray ~0.423)",
+      "input_gamut": "Panasonic V-Gamut (D65)",
+      "output_space": "ITU-R BT.709 (Rec.709 OETF, D65, Smooth Filmic Shoulder)",
+      "reference_spec": "Panasonic VARICAM V-Log/V-Gamut Reference Manual Rev. 1.0",
+      "middle_gray_code": 0.4233,
+      "black_code": 0.125,
+      "white_point_linear": 46.08,
+      "shoulder_knee": 0.3,
+      "aliases": [
+        "vlog",
+        "v-log",
+        "v_log"
+      ],
+      "license": "CC0-1.0",
+      "verification": {
+        "passed": true,
+        "size": 33,
+        "middle_gray_out": 0.40898,
+        "white_out": 1.0,
+        "max_neutral_chroma_err": 0.0
+      }
+    },
+    "hlg": {
+      "filename": "hlg_to_rec709.cube",
+      "title": "SVS_BT2100_HLG_to_Rec709",
+      "input_transfer": "ITU-R BT.2100 HLG (Inverse OETF + System Gamma 1.2 OOTF + SDR Roll-off)",
+      "input_gamut": "ITU-R BT.2020 (D65)",
+      "output_space": "ITU-R BT.709 (Rec.709 OETF, D65, Smooth Highlight Roll-off)",
+      "reference_spec": "ITU-R Recommendation BT.2100-2 (Hybrid Log-Gamma)",
+      "middle_gray_code": 0.5,
+      "black_code": 0.0,
+      "white_point_linear": 3.6,
+      "shoulder_knee": 0.32,
+      "aliases": [
+        "hlg",
+        "arib-std-b67"
+      ],
+      "license": "CC0-1.0",
+      "verification": {
+        "passed": true,
+        "size": 33,
+        "middle_gray_out": 0.41218,
+        "white_out": 1.0,
+        "max_neutral_chroma_err": 0.0
+      }
+    }
+  }
+}

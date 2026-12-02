@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-[Step 7: 逐镜三段曲线校色 + 真实肤色矢量掩膜 + 切段中点测光 + 库外特效 + 肤色回测闭环]
-1. 按 EDL 实际切片区间 [source_in_sec, source_out_sec] 中点测光（不拿片头 3s 乱调第 20s 画面）。
-2. 利用 Step 1 映射后的裁切人脸 ROI + BT.709 肤色像素掩膜剔除背景/眼镜/眉毛后测定真实 Cb/Cr。
-3. 调色改为「逐风格三段关系」而不是「一个片源统一混合」：
-   暗部(0.05)/中间调(0.5)/高光(0.95) 三段锚点 → ffmpeg curves 曲线；
-   三段分色 → ffmpeg colorbalance 的 s/m/h 三组通道偏移；
-   实测饱和度 → eq saturation；实测暖度 → 中间调白平衡。
-   参数全部来自 assets/style_spectrum/color_effects.json（库外配置，读库不改库）。
-4. 片源强度逐套给出（24 个显式值），不再用同一个 60–72% 系数。
-5. 源里存在而此前缺失的视觉特效按包裝证据逐套开关：暗角、颗粒、怀旧相框、局部虚化、
-   聚光圆窗、不规则底框、轻微颤抖；开关与参数同样落在 color_effects.json，不开即显式 false。
-6. 闭环回测：生成 blended LUT 后对 Hero 帧抽样复核套色后肤色是否偏移 common.SKIN_YCBCR_RANGE，若偏移则自动降强度重编。
+[Step 7: 真色彩管理与逐镜调色 + 跨镜白平衡对齐 + 局部肤色高斯软遮罩保护 + 跨平台人脸采样]
+1. 按 EDL 实际切片区间 [source_in_sec, source_out_sec] 中点测光（含 YLOW/YHIGH 动态范围统计）。
+2. 跨平台人脸采样优先走 vision_backend.py（macOS 走 Apple Vision，非 macOS 自动走 MediaPipe/YuNet），
+   结合 BT.709 肤色像素掩膜测定真实肤色 Cb/Cr。
+3. 调色基于「逐风格三段关系」（assets/style_spectrum/color_effects.json，读库不改库）：
+   - replica 模式保留严格保守边界；
+   - editorial 模式启用 3-way 统计白平衡与亮度对齐（灰世界 + 亮部锚定 + Reinhard 亮度/方差 + 放宽至 ±0.08
+     的安全色温限幅 + 防过曝软限幅），并用纯 NumPy CIE Lab ΔE2000 评估并落盘跨镜色差前后对比。
+4. 局部肤色高斯软遮罩二级保护：围绕 123° 肤色扇区构建平滑高斯权重，烘焙进 3D 风格 LUT，
+   只锁住肤色不偏青/不蜡黄/不发暗，非肤色背景保留 100% 风格饱和度与对比度，
+   优先取代“遇到肤色偏离就全局把整片 LUT 强度压到 0.45 导致发灰”的妥协。
+5. 源里存在的视觉特效按包装证据逐套开关（color_effects.json）。
 输出：pipeline/07_color_plan.json (+ pipeline/07_blended_lut.cube)
 """
 
@@ -78,6 +78,365 @@ def _f4(value: float) -> str:
     if abs(v) < 1e-9:
         v = 0.0
     return f"{v:.4f}"
+
+
+# ── 真色彩管理核心常量：跨镜白平衡（editorial 3-way）+ CIE Lab ΔE2000 + 123° 局部肤色保护 ──
+EDITORIAL_WB_BALANCE_CAP = 0.08
+EDITORIAL_WB_ZONE_CAP = 0.045
+EDITORIAL_BRIGHTNESS_CAP = 0.08
+SKIN_TONE_LINE_ANGLE_DEG = 123.0
+SKIN_TONE_HUE_SIGMA_DEG = 18.0
+SKIN_SECONDARY_PROTECTION_STEPS: Tuple[float, ...] = (0.60, 0.80, 0.95)
+
+
+def _resolve_creative_mode(pipeline_dir: Optional[Path], creative_mode: Optional[str] = None) -> str:
+    """解析创作模式：显式入参 > style_spectrum_applied.json > 默认 replica（保老单测向后兼容）。"""
+    if creative_mode:
+        val = str(creative_mode).strip().lower()
+        if val in ("editorial", "replica"):
+            return val
+    if pipeline_dir is not None:
+        applied_path = Path(pipeline_dir) / "style_spectrum_applied.json"
+        if applied_path.is_file():
+            try:
+                doc = read_json(applied_path)
+                val = str(doc.get("creative_mode") or "").strip().lower()
+                if val in ("editorial", "replica"):
+                    return val
+            except Exception:
+                pass
+    return "replica"
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    if edge1 <= edge0:
+        return (x >= edge1).astype(np.float64)
+    t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _rgb_01_to_ycbcr(rgb_01: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """BT.709 TV-range RGB[0,1] -> (Y[16..235], Cb[16..240], Cr[16..240])，与肤色掩膜同口径。"""
+    arr = np.asarray(rgb_01, dtype=np.float64)
+    r = arr[..., 0]
+    g = arr[..., 1]
+    b = arr[..., 2]
+    y = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0
+    cb = 128.0 + (-0.1145721061 * r - 0.3854278939 * g + 0.5 * b) * 224.0
+    cr = 128.0 + (0.5 * r - 0.4541529083 * g - 0.0458470917 * b) * 224.0
+    return y, cb, cr
+
+
+def _ycbcr_to_rgb_01(y: Any, cb: Any, cr: Any) -> np.ndarray:
+    """BT.709 TV-range (Y, Cb, Cr) -> RGB[0,1]（精确逆矩阵）。"""
+    yn = (np.asarray(y, dtype=np.float64) - 16.0) / 219.0
+    cbn = (np.asarray(cb, dtype=np.float64) - 128.0) / 224.0
+    crn = (np.asarray(cr, dtype=np.float64) - 128.0) / 224.0
+    r = yn + 1.5748 * crn
+    g = yn - 0.1873242729 * cbn - 0.4681242729 * crn
+    b = yn + 1.8556 * cbn
+    return np.clip(np.stack([r, g, b], axis=-1), 0.0, 1.0)
+
+
+def _normalize_rgb_01(rgb: Any, scale_255: Optional[bool] = None) -> np.ndarray:
+    arr = np.asarray(rgb)
+    if arr.shape[-1] != 3:
+        raise ValueError(f"期望末维为 3 的 RGB 数组，实际 shape={arr.shape}")
+    if scale_255 is None:
+        is_int = np.issubdtype(arr.dtype, np.integer)
+        use_255 = bool(is_int or (arr.size > 0 and float(np.nanmax(arr)) > 1.001))
+    else:
+        use_255 = bool(scale_255)
+    out = arr.astype(np.float64)
+    if use_255:
+        out = out / 255.0
+    return np.clip(out, 0.0, 1.0)
+
+
+def rgb_to_lab(rgb: Any, *, scale_255: Optional[bool] = None) -> np.ndarray:
+    """纯 NumPy sRGB/Rec.709 -> CIE Lab (D65)，支持 (3,)、(N,3)、(H,W,3)。"""
+    srgb = _normalize_rgb_01(rgb, scale_255=scale_255)
+    lin = np.where(
+        srgb <= 0.04045,
+        srgb / 12.92,
+        np.power(np.maximum(srgb + 0.055, 0.0) / 1.055, 2.4),
+    )
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    eps = 216.0 / 24389.0
+    kappa = 24389.0 / 27.0
+
+    def _f(t: np.ndarray) -> np.ndarray:
+        return np.where(t > eps, np.cbrt(np.maximum(t, 0.0)), (kappa * t + 16.0) / 116.0)
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    L = 116.0 * fy - 16.0
+    a = 500.0 * (fx - fy)
+    b_ch = 200.0 * (fy - fz)
+    return np.stack([L, a, b_ch], axis=-1)
+
+
+def compute_lab_delta_e2000(
+    lab1: Any,
+    lab2: Any,
+    *,
+    k_l: float = 1.0,
+    k_c: float = 1.0,
+    k_h: float = 1.0,
+    per_pixel: bool = False,
+) -> Any:
+    """精确实现 Sharma, Wu & Dalal (2005) CIEDE2000 色差公式（纯 NumPy）。"""
+    l1_arr = np.asarray(lab1, dtype=np.float64)
+    l2_arr = np.asarray(lab2, dtype=np.float64)
+    L1, a1, b1 = l1_arr[..., 0], l1_arr[..., 1], l1_arr[..., 2]
+    L2, a2, b2 = l2_arr[..., 0], l2_arr[..., 1], l2_arr[..., 2]
+
+    c1 = np.hypot(a1, b1)
+    c2 = np.hypot(a2, b2)
+    c_bar = 0.5 * (c1 + c2)
+    c_bar7 = np.power(c_bar, 7.0)
+    pow25_7 = 25.0 ** 7
+    g_fac = 0.5 * (1.0 - np.sqrt(c_bar7 / (c_bar7 + pow25_7)))
+
+    a1p = (1.0 + g_fac) * a1
+    a2p = (1.0 + g_fac) * a2
+    c1p = np.hypot(a1p, b1)
+    c2p = np.hypot(a2p, b2)
+
+    h1p = np.where((a1p == 0.0) & (b1 == 0.0), 0.0, np.degrees(np.arctan2(b1, a1p)) % 360.0)
+    h2p = np.where((a2p == 0.0) & (b2 == 0.0), 0.0, np.degrees(np.arctan2(b2, a2p)) % 360.0)
+
+    d_lp = L2 - L1
+    d_cp = c2p - c1p
+
+    c_prod = c1p * c2p
+    dh_raw = h2p - h1p
+    d_hp_deg = np.where(
+        c_prod == 0.0,
+        0.0,
+        np.where(
+            np.abs(dh_raw) <= 180.0,
+            dh_raw,
+            np.where(dh_raw > 180.0, dh_raw - 360.0, dh_raw + 360.0),
+        ),
+    )
+    d_Hp = 2.0 * np.sqrt(np.maximum(c_prod, 0.0)) * np.sin(np.radians(0.5 * d_hp_deg))
+
+    lp_bar = 0.5 * (L1 + L2)
+    cp_bar = 0.5 * (c1p + c2p)
+    h_sum = h1p + h2p
+    hp_bar = np.where(
+        c_prod == 0.0,
+        h_sum,
+        np.where(
+            np.abs(h1p - h2p) <= 180.0,
+            0.5 * h_sum,
+            np.where(h_sum < 360.0, 0.5 * (h_sum + 360.0), 0.5 * (h_sum - 360.0)),
+        ),
+    )
+
+    t_val = (
+        1.0
+        - 0.17 * np.cos(np.radians(hp_bar - 30.0))
+        + 0.24 * np.cos(np.radians(2.0 * hp_bar))
+        + 0.32 * np.cos(np.radians(3.0 * hp_bar + 6.0))
+        - 0.20 * np.cos(np.radians(4.0 * hp_bar - 63.0))
+    )
+    d_theta = 30.0 * np.exp(-np.square((hp_bar - 275.0) / 25.0))
+    cp_bar7 = np.power(cp_bar, 7.0)
+    r_c = 2.0 * np.sqrt(cp_bar7 / (cp_bar7 + pow25_7))
+    lp_m50_sq = np.square(lp_bar - 50.0)
+    s_l = 1.0 + (0.015 * lp_m50_sq) / np.sqrt(20.0 + lp_m50_sq)
+    s_c = 1.0 + 0.045 * cp_bar
+    s_h = 1.0 + 0.015 * cp_bar * t_val
+    r_t = -np.sin(np.radians(2.0 * d_theta)) * r_c
+
+    term_l = d_lp / (float(k_l) * s_l)
+    term_c = d_cp / (float(k_c) * s_c)
+    term_h = d_Hp / (float(k_h) * s_h)
+    de = np.sqrt(np.maximum(0.0, term_l * term_l + term_c * term_c + term_h * term_h + r_t * term_c * term_h))
+    if per_pixel:
+        return de
+    return float(np.mean(de))
+
+
+def compute_cie_delta_e2000(
+    rgb1: Any,
+    rgb2: Any,
+    *,
+    scale_255: Optional[bool] = None,
+    per_pixel: bool = False,
+) -> Any:
+    """计算两组 RGB 颜色或图像的 CIE Lab ΔE2000 色差（自动兼容 0..1 与 0..255）。"""
+    a1 = np.asarray(rgb1)
+    a2 = np.asarray(rgb2)
+    if scale_255 is None:
+        use_255 = bool(
+            np.issubdtype(a1.dtype, np.integer)
+            or np.issubdtype(a2.dtype, np.integer)
+            or (a1.size > 0 and float(np.nanmax(a1)) > 1.001)
+            or (a2.size > 0 and float(np.nanmax(a2)) > 1.001)
+        )
+    else:
+        use_255 = bool(scale_255)
+    lab1 = rgb_to_lab(a1, scale_255=use_255)
+    lab2 = rgb_to_lab(a2, scale_255=use_255)
+    return compute_lab_delta_e2000(lab1, lab2, per_pixel=per_pixel)
+
+
+def compute_skin_gaussian_mask(
+    rgb_01: np.ndarray,
+    *,
+    center_angle_deg: float = SKIN_TONE_LINE_ANGLE_DEG,
+    hue_sigma_deg: float = SKIN_TONE_HUE_SIGMA_DEG,
+) -> np.ndarray:
+    """围绕 BT.709 123° 肤色 I-line 构建平滑高斯软遮罩（排除中性灰、高饱和红、蓝青绿背景与死黑/过曝）。"""
+    y, cb, cr = _rgb_01_to_ycbcr(rgb_01)
+    dcb = cb - 128.0
+    dcr = cr - 128.0
+    chroma = np.hypot(dcb, dcr)
+    angle_deg = np.degrees(np.arctan2(dcr, dcb)) % 360.0
+    ang_diff = ((angle_deg - float(center_angle_deg) + 180.0) % 360.0) - 180.0
+    sigma = max(4.0, float(hue_sigma_deg))
+
+    w_hue = np.exp(-0.5 * np.square(ang_diff / sigma))
+    w_chroma = _smoothstep(5.0, 12.0, chroma) * (1.0 - _smoothstep(46.0, 68.0, chroma))
+    w_luma = _smoothstep(34.0, 60.0, y) * (1.0 - _smoothstep(220.0, 240.0, y))
+    return np.clip(w_hue * w_chroma * w_luma, 0.0, 1.0)
+
+
+def apply_local_skin_secondary_protection(
+    frame_rgb: np.ndarray,
+    graded_rgb: np.ndarray,
+    *,
+    protection_strength: float = 0.75,
+    center_angle_deg: float = SKIN_TONE_LINE_ANGLE_DEG,
+    hue_sigma_deg: float = SKIN_TONE_HUE_SIGMA_DEG,
+    luma_protect: float = 0.70,
+    target_skin_range: Optional[Dict[str, float]] = None,
+    face_bbox: Optional[Dict[str, float]] = None,
+    return_diagnostics: bool = False,
+) -> Any:
+    """局部肤色高斯软遮罩二级保护（纯 NumPy，兼容 (H,W,3) 帧与 (N,3) 3D LUT 晶格）。
+
+    在 123° 肤色扇区平滑拉回健康肤色色度并防止发暗，同时对非肤色背景像素严格保留 100% 风格饱和度与对比度。
+    """
+    src_arr = np.asarray(frame_rgb)
+    grd_arr = np.asarray(graded_rgb)
+    if src_arr.shape != grd_arr.shape or src_arr.shape[-1] != 3:
+        raise ValueError(f"frame_rgb 与 graded_rgb 形状须一致且末维为 3：{src_arr.shape} vs {grd_arr.shape}")
+
+    is_uint8 = (src_arr.dtype == np.uint8) or (grd_arr.dtype == np.uint8)
+    use_255 = bool(
+        is_uint8
+        or np.issubdtype(src_arr.dtype, np.integer)
+        or np.issubdtype(grd_arr.dtype, np.integer)
+        or (src_arr.size > 0 and float(np.nanmax(src_arr)) > 1.001)
+        or (grd_arr.size > 0 and float(np.nanmax(grd_arr)) > 1.001)
+    )
+    src_01 = _normalize_rgb_01(src_arr, scale_255=use_255)
+    grd_01 = _normalize_rgb_01(grd_arr, scale_255=use_255)
+
+    strength = _clampf(protection_strength, 0.0, 1.0, 0.75)
+    if strength <= 1e-6:
+        diag = {
+            "protection_strength": 0.0,
+            "affected_ratio": 0.0,
+            "max_skin_shift_saved": 0.0,
+            "max_non_skin_delta": 0.0,
+        }
+        return (grd_arr.copy(), diag) if return_diagnostics else grd_arr.copy()
+
+    mask = compute_skin_gaussian_mask(
+        src_01,
+        center_angle_deg=center_angle_deg,
+        hue_sigma_deg=hue_sigma_deg,
+    )
+
+    if face_bbox is not None and src_01.ndim == 3:
+        h_im, w_im = src_01.shape[0], src_01.shape[1]
+        fx = float(face_bbox.get("x", 0.0))
+        fy = float(face_bbox.get("y", 0.0))
+        fw = float(face_bbox.get("w", 1.0))
+        fh = float(face_bbox.get("h", 1.0))
+        if max(fx, fy, fw, fh) > 1.01:
+            fx, fy, fw, fh = fx / float(w_im), fy / float(h_im), fw / float(w_im), fh / float(h_im)
+        cx = fx + 0.5 * fw
+        cy = fy + 0.5 * fh
+        rx = max(0.08, 0.85 * fw)
+        ry = max(0.08, 0.85 * fh)
+        yy, xx = np.mgrid[0:h_im, 0:w_im]
+        nx = (xx / max(1.0, float(w_im)) - cx) / rx
+        ny = (yy / max(1.0, float(h_im)) - cy) / ry
+        spatial = 0.45 + 0.55 * np.exp(-0.5 * (nx * nx + ny * ny))
+        mask = mask * spatial
+
+    rng = target_skin_range if isinstance(target_skin_range, dict) else SKIN_YCBCR_RANGE
+    cb_min = float(rng.get("cb_min", 80.0))
+    cb_max = float(rng.get("cb_max", 128.0))
+    cr_min = float(rng.get("cr_min", 132.0))
+    cr_max = float(rng.get("cr_max", 174.0))
+
+    ys, cbs, crs = _rgb_01_to_ycbcr(src_01)
+    yg, cbg, crg = _rgb_01_to_ycbcr(grd_01)
+
+    cb_ref = np.clip(cbs, cb_min + 4.0, cb_max - 4.0)
+    cr_ref = np.clip(crs, cr_min + 4.0, cr_max - 4.0)
+
+    w_base = strength * mask
+    cb_p = cbg * (1.0 - w_base) + cb_ref * w_base
+    cr_p = crg * (1.0 - w_base) + cr_ref * w_base
+
+    # 极端偏青/蜡黄 LUT 的自适应扇区护栏：仅对仍越界的肤色像素平滑加强拉回，绝不伤及非肤色
+    excess = np.maximum.reduce([
+        np.zeros_like(cb_p),
+        cb_min - cb_p,
+        cb_p - cb_max,
+        cr_min - cr_p,
+        cr_p - cr_max,
+    ])
+    guard_scale = min(1.0, strength / 0.5)
+    w_boost = guard_scale * mask * np.clip(excess / 10.0, 0.0, 1.0) * (1.0 - w_base)
+    w_eff = np.clip(w_base + w_boost, 0.0, 1.0)
+
+    cb_out = cbg * (1.0 - w_eff) + cb_ref * w_eff
+    cr_out = crg * (1.0 - w_eff) + cr_ref * w_eff
+
+    # 防发暗保护：只托起被风格 LUT 压暗的肤色亮度，不压制正常提亮
+    lp_eff = _clampf(luma_protect, 0.0, 1.0, 0.70) * guard_scale
+    y_drop = np.maximum(0.0, ys - yg)
+    y_out = yg + (lp_eff * mask) * y_drop
+
+    rebuilt = _ycbcr_to_rgb_01(y_out, cb_out, cr_out)
+    # 非肤色区域（mask == 0）严格恒等保留原 graded_01，零色空间往返误差
+    blend_gate = np.clip(mask * 8.0, 0.0, 1.0)[..., None]
+    out_01 = np.clip(grd_01 * (1.0 - blend_gate) + rebuilt * blend_gate, 0.0, 1.0)
+
+    if is_uint8:
+        out_arr = np.clip(np.rint(out_01 * 255.0), 0, 255).astype(np.uint8)
+    elif use_255:
+        out_arr = (out_01 * 255.0).astype(grd_arr.dtype)
+    else:
+        out_arr = out_01.astype(np.float32 if grd_arr.dtype == np.float32 else np.float64)
+
+    if not return_diagnostics:
+        return out_arr
+
+    skin_sel = mask >= 0.35
+    non_skin_sel = mask <= 0.02
+    diff_rgb = np.abs(out_01 - grd_01)
+    diag = {
+        "protection_strength": round(float(strength), 3),
+        "center_angle_deg": float(center_angle_deg),
+        "hue_sigma_deg": float(hue_sigma_deg),
+        "affected_ratio": round(float(np.mean(mask >= 0.15)), 4),
+        "max_skin_shift_saved": round(float(np.max(diff_rgb[skin_sel])) if np.any(skin_sel) else 0.0, 4),
+        "max_non_skin_delta": round(float(np.max(diff_rgb[non_skin_sel])) if np.any(non_skin_sel) else 0.0, 6),
+    }
+    return out_arr, diag
 
 
 def _load_color_effects_doc() -> Dict[str, Any]:
@@ -326,15 +685,49 @@ def _sanitize_zone_tint(tint: Optional[Dict[str, Any]]) -> Dict[str, List[float]
 
 
 def _zone_balance_filter(style_color: Dict[str, Any], corr: Dict[str, Any]) -> Optional[str]:
-    """三段分色：暗部/中间调/高光各自的克制 R/G/B 微偏，Hero 白平衡微调叠在中间调组。"""
+    """三段分色：暗部/中间调/高光各自的克制 R/G/B 微偏，Hero 白平衡偏移叠在三区上。
+
+    replica 模式严格维持 ±0.04 安全包络；editorial 跨镜强白平衡模式下中调安全放宽至 ±0.092
+    （容纳风格微偏 ±0.012 与 3200K/6000K 跨镜残差 ±0.08），同时继续严防绿偏。
+    """
     if not ffmpeg_has_filter("colorbalance"):
         return None
     sanitized = _sanitize_zone_tint(style_color.get("zone_tint"))
     sh = list(sanitized["shadow"])
     md = list(sanitized["midtone"])
     hi = list(sanitized["highlight"])
-    md[0] = _clampf(md[0] + float(corr.get("rm", 0.0)), -0.04, 0.04)
-    md[2] = _clampf(md[2] + float(corr.get("bm", 0.0)), -0.04, 0.04)
+
+    rm = float(corr.get("rm", 0.0))
+    gm = float(corr.get("gm", 0.0))
+    bm = float(corr.get("bm", 0.0))
+    rs = float(corr.get("rs", 0.0))
+    gs = float(corr.get("gs", 0.0))
+    bs = float(corr.get("bs", 0.0))
+    rh = float(corr.get("rh", 0.0))
+    gh = float(corr.get("gh", 0.0))
+    bh = float(corr.get("bh", 0.0))
+
+    wide_wb = (
+        str(corr.get("creative_mode") or "").lower() == "editorial"
+        or abs(rm) > 0.0185
+        or abs(bm) > 0.0185
+        or any(abs(v) > 1e-6 for v in (rs, gs, bs, gm, rh, gh, bh))
+    )
+    mid_cap = 0.092 if wide_wb else 0.04
+    zone_cap = 0.06 if wide_wb else 0.04
+
+    sh[0] = _clampf(sh[0] + rs, -zone_cap, zone_cap)
+    sh[1] = _clampf(sh[1] + gs, -0.02, 0.015)
+    sh[2] = _clampf(sh[2] + bs, -zone_cap, zone_cap)
+
+    md[0] = _clampf(md[0] + rm, -mid_cap, mid_cap)
+    if abs(gm) > 1e-6:
+        md[1] = _clampf(md[1] + gm, -0.025, 0.018)
+    md[2] = _clampf(md[2] + bm, -mid_cap, mid_cap)
+
+    hi[0] = _clampf(hi[0] + rh, -zone_cap, zone_cap)
+    hi[1] = _clampf(hi[1] + gh, -0.02, 0.015)
+    hi[2] = _clampf(hi[2] + bh, -zone_cap, zone_cap)
     return (
         f"colorbalance=rs={_f4(sh[0])}:gs={_f4(sh[1])}:bs={_f4(sh[2])}"
         f":rm={_f4(md[0])}:gm={_f4(md[1])}:bm={_f4(md[2])}"
@@ -542,10 +935,10 @@ def probe_clip_color_stats(
     start_sec: float = 0.0,
     dur_sec: float = 3.0,
 ) -> Dict[str, float]:
-    """针对 EDL 实际切片区间 [start_sec, start_sec + dur_sec] 的中点窗口抽样测光。"""
+    """针对 EDL 实际切片区间 [start_sec, start_sec + dur_sec] 的中点窗口抽样测光（含 YLOW/YHIGH 动态范围）。"""
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg or not media_path.exists():
-        return {"yavg": 125.0, "uavg": 128.0, "vavg": 128.0}
+        return {"yavg": 125.0, "uavg": 128.0, "vavg": 128.0, "ylow": 40.0, "yhigh": 210.0, "ystd": 66.33}
     c_dur = max(0.3, float(dur_sec))
     win_dur = min(4.0, c_dur)
     win_start = max(0.0, float(start_sec) + max(0.0, (c_dur - win_dur) * 0.5))
@@ -562,10 +955,20 @@ def probe_clip_color_stats(
         vals = [float(m) for m in re.findall(rf"lavfi\.signalstats\.{key}=([0-9.]+)", res.stderr or "")]
         return round(sum(vals) / len(vals), 2) if vals else default
 
+    yavg = avg_val("YAVG", 125.0)
+    uavg = avg_val("UAVG", 128.0)
+    vavg = avg_val("VAVG", 128.0)
+    ylow = avg_val("YLOW", max(16.0, yavg - 60.0))
+    yhigh = avg_val("YHIGH", min(235.0, yavg + 65.0))
+    # signalstats YLOW/YHIGH 对应 10%/90% 分位，正态近似 span ≈ 2.563 * sigma
+    ystd = round(max(1.0, (yhigh - ylow) / 2.563), 2)
     return {
-        "yavg": avg_val("YAVG", 125.0),
-        "uavg": avg_val("UAVG", 128.0),
-        "vavg": avg_val("VAVG", 128.0),
+        "yavg": yavg,
+        "uavg": uavg,
+        "vavg": vavg,
+        "ylow": ylow,
+        "yhigh": yhigh,
+        "ystd": ystd,
     }
 
 
@@ -640,20 +1043,85 @@ def probe_face_skin_ycbcr(
     return _compute_masked_skin_ycbcr_from_rgb(arr, face_bbox)
 
 
+def _has_active_wb_gains(corr: Dict[str, Any]) -> bool:
+    gains = corr.get("wb_gains")
+    if not isinstance(gains, (list, tuple)) or len(gains) != 3:
+        return False
+    try:
+        return max(abs(float(g) - 1.0) for g in gains) > 0.005
+    except (TypeError, ValueError):
+        return False
+
+
+def _wb_gains_filter(corr: Dict[str, Any]) -> Optional[str]:
+    if not _has_active_wb_gains(corr) or not ffmpeg_has_filter("colorchannelmixer"):
+        return None
+    gr, gg, gb = (float(v) for v in corr["wb_gains"][:3])
+    return f"colorchannelmixer=rr={_f4(gr)}:gg={_f4(gg)}:bb={_f4(gb)}"
+
+
+def apply_shot_correction_rgb(rgb: Any, corr: Dict[str, Any], *, scale_255: Optional[bool] = None) -> np.ndarray:
+    """纯 NumPy 前向预测：按 FFmpeg `eq -> colorchannelmixer -> colorbalance` 顺序映射 RGB[0,1]。"""
+    rgb_01 = _normalize_rgb_01(rgb, scale_255=scale_255)
+    b_val = float(corr.get("brightness", 0.0))
+    c_val = float(corr.get("contrast", 1.0))
+    s_val = float(corr.get("saturation", 1.0))
+
+    # 1. eq（在 BT.709 YCbCr 平面执行亮度/对比度/饱和度）
+    y, cb, cr = _rgb_01_to_ycbcr(rgb_01)
+    yn = (y - 16.0) / 219.0
+    yn2 = np.clip((yn - 0.5) * c_val + 0.5 + b_val, 0.0, 1.0)
+    y2 = 16.0 + 219.0 * yn2
+    cb2 = np.clip(128.0 + (cb - 128.0) * s_val, 16.0, 240.0)
+    cr2 = np.clip(128.0 + (cr - 128.0) * s_val, 16.0, 240.0)
+    out = _ycbcr_to_rgb_01(y2, cb2, cr2)
+
+    # 2. colorchannelmixer（Von Kries 乘性白平衡）
+    if _has_active_wb_gains(corr):
+        gains = np.array([float(v) for v in corr["wb_gains"][:3]], dtype=np.float64)
+        out = np.clip(out * gains, 0.0, 1.0)
+
+    # 3. colorbalance（FFmpeg vf_colorbalance.c 精确三区权重）
+    sh = (float(corr.get("rs", 0.0)), float(corr.get("gs", 0.0)), float(corr.get("bs", 0.0)))
+    md = (float(corr.get("rm", 0.0)), float(corr.get("gm", 0.0)), float(corr.get("bm", 0.0)))
+    hi = (float(corr.get("rh", 0.0)), float(corr.get("gh", 0.0)), float(corr.get("bh", 0.0)))
+    if any(abs(v) > 1e-6 for v in sh + md + hi):
+        chans: List[np.ndarray] = []
+        for idx in range(3):
+            v = out[..., idx]
+            w_s = np.clip((0.333 - v) / 0.25 + 0.5, 0.0, 1.0) * 0.7
+            w_m = np.clip((v - 0.333) / 0.25 + 0.5, 0.0, 1.0) * np.clip((0.667 - v) / 0.25 + 0.5, 0.0, 1.0) * 0.7
+            w_h = np.clip((v - 0.667) / 0.25 + 0.5, 0.0, 1.0) * 0.7
+            chans.append(np.clip(v + sh[idx] * w_s + md[idx] * w_m + hi[idx] * w_h, 0.0, 1.0))
+        out = np.stack(chans, axis=-1)
+    return out
+
+
 def compute_hero_and_shot_correction(
     stats: Dict[str, float],
     hero_stats: Dict[str, float],
     is_hero: bool,
     skin_ycbcr: Optional[Dict[str, float]],
     style_id: Optional[str] = None,
+    creative_mode: str = "replica",
 ) -> Dict[str, Any]:
-    """基于 Hero 锚定与安全边界计算温和机位对齐参数（轻柔拉齐曝光冷暖，不破坏各自明暗反差与全局 LUT）。"""
+    """基于 Hero 锚定计算跨镜白平衡与曝光对齐参数，并用 CIE Lab ΔE2000 评估前后色差。
+
+    - replica 模式：维持保守安全钳位（brightness ±0.028, rm/bm ±0.018），100% 兼容既有单测；
+    - editorial 模式：采用 3-way 统计白平衡/亮度对齐（灰世界 + 亮部锚定 + Reinhard 均值/方差 +
+      防过曝软限幅 Von Kries 增益 + 放宽至 ±0.08 的三区 colorbalance 残差闭合），强力拉平 3200K↔6000K 跳色。
+    """
     style_color = _resolve_style_color(style_id)
-    y, u, v = stats["yavg"], stats["uavg"], stats["vavg"]
+    mode = str(creative_mode or "replica").strip().lower()
+    if mode not in ("editorial", "replica"):
+        mode = "replica"
+
+    y, u, v = float(stats["yavg"]), float(stats["uavg"]), float(stats["vavg"])
+    hy, hu, hv = float(hero_stats["yavg"]), float(hero_stats["uavg"]), float(hero_stats["vavg"])
 
     skin_bm, skin_rm = 0.0, 0.0
     if skin_ycbcr:
-        cb, cr = skin_ycbcr["skin_cb"], skin_ycbcr["skin_cr"]
+        cb, cr = float(skin_ycbcr["skin_cb"]), float(skin_ycbcr["skin_cr"])
         if cb > SKIN_YCBCR_RANGE["cb_max"] - 6.0:
             skin_bm = -(cb - 118.0) / 480.0
         elif cb < SKIN_YCBCR_RANGE["cb_min"] + 6.0:
@@ -663,41 +1131,195 @@ def compute_hero_and_shot_correction(
         elif cr > SKIN_YCBCR_RANGE["cr_max"] - 6.0:
             skin_rm = -(cr - 160.0) / 480.0
 
-    if is_hero:
-        y_corr = 0.0
-        if y < 80.0:
-            y_corr = (88.0 - y) / 600.0
-        elif y > 180.0:
-            y_corr = (172.0 - y) / 600.0
-        brightness = round(max(-0.025, min(0.025, y_corr)), 3)
-        bm_shift = round(max(-0.015, min(0.015, skin_bm)), 3)
-        rm_shift = round(max(-0.015, min(0.015, skin_rm)), 3)
-    else:
-        y_diff = hero_stats["yavg"] - y
-        u_diff = hero_stats["uavg"] - u
-        v_diff = hero_stats["vavg"] - v
-        brightness = round(max(-0.028, min(0.028, (y_diff * 0.25) / 500.0)), 3)
-        bm_base = (u_diff * 0.20) / 480.0
-        rm_base = (v_diff * 0.20) / 480.0
-        if skin_ycbcr and float(skin_ycbcr.get("skin_y", 0.0)) >= 52.0:
-            bm_base = bm_base * 0.65 + skin_bm * 0.35
-            rm_base = rm_base * 0.65 + skin_rm * 0.35
-        bm_shift = round(max(-0.018, min(0.018, bm_base)), 3)
-        rm_shift = round(max(-0.018, min(0.018, rm_base)), 3)
-
     # .cube LUT 已自带部分风格对比，eq 仅留轻量微调防止与 LUT+曲线双倍叠爆
     raw_contrast = _clampf(style_color.get("contrast"), 1.0, 1.16, 1.04)
     mild_contrast = round(1.0 + 0.40 * (raw_contrast - 1.0), 3)
     raw_sat = _clampf(style_color.get("saturation_scale"), 0.85, 1.15, 1.0)
     mild_sat = round(_clampf(raw_sat, 0.94, 1.06), 3)
 
-    return {
+    src_rgb = _ycbcr_to_rgb_01(y, u, v)
+    hero_rgb = _ycbcr_to_rgb_01(hy, hu, hv)
+    de_before = 0.0 if is_hero else round(float(compute_cie_delta_e2000(src_rgb, hero_rgb, scale_255=False)), 2)
+
+    wb_gains = [1.0, 1.0, 1.0]
+    rs_shift = gs_shift = bs_shift = 0.0
+    gm_shift = 0.0
+    rh_shift = gh_shift = bh_shift = 0.0
+
+    if mode != "editorial":
+        if is_hero:
+            y_corr = 0.0
+            if y < 80.0:
+                y_corr = (88.0 - y) / 600.0
+            elif y > 180.0:
+                y_corr = (172.0 - y) / 600.0
+            brightness = round(max(-0.025, min(0.025, y_corr)), 3)
+            bm_shift = round(max(-0.015, min(0.015, skin_bm)), 3)
+            rm_shift = round(max(-0.015, min(0.015, skin_rm)), 3)
+        else:
+            y_diff = hy - y
+            u_diff = hu - u
+            v_diff = hv - v
+            brightness = round(max(-0.028, min(0.028, (y_diff * 0.25) / 500.0)), 3)
+            bm_base = (u_diff * 0.20) / 480.0
+            rm_base = (v_diff * 0.20) / 480.0
+            if skin_ycbcr and float(skin_ycbcr.get("skin_y", 0.0)) >= 52.0:
+                bm_base = bm_base * 0.65 + skin_bm * 0.35
+                rm_base = rm_base * 0.65 + skin_rm * 0.35
+            bm_shift = round(max(-0.018, min(0.018, bm_base)), 3)
+            rm_shift = round(max(-0.018, min(0.018, rm_base)), 3)
+
+        corr: Dict[str, Any] = {
+            "brightness": brightness,
+            "contrast": mild_contrast,
+            "saturation": mild_sat,
+            "rm": rm_shift,
+            "bm": bm_shift,
+            "wb_gains": wb_gains,
+            "creative_mode": "replica",
+            "delta_e2000_before": de_before,
+        }
+        rgb_after = apply_shot_correction_rgb(src_rgb, corr, scale_255=False)
+        corr["delta_e2000_after"] = 0.0 if is_hero else round(
+            float(compute_cie_delta_e2000(rgb_after, hero_rgb, scale_255=False)), 2
+        )
+        return corr
+
+    # ── editorial 模式：3-way 统计白平衡/亮度对齐（灰世界 + 亮部锚定 + Reinhard 均值/方差）──
+    if is_hero:
+        y_corr = 0.0
+        if y < 78.0:
+            y_corr = (88.0 - y) / 480.0
+        elif y > 184.0:
+            y_corr = (174.0 - y) / 480.0
+        brightness = round(_clampf(y_corr, -0.035, 0.035), 3)
+        bm_shift = round(_clampf(skin_bm, -0.025, 0.025), 3)
+        rm_shift = round(_clampf(skin_rm, -0.025, 0.025), 3)
+        return {
+            "brightness": brightness,
+            "contrast": mild_contrast,
+            "saturation": mild_sat,
+            "rs": 0.0,
+            "gs": 0.0,
+            "bs": 0.0,
+            "rm": rm_shift,
+            "gm": 0.0,
+            "bm": bm_shift,
+            "rh": 0.0,
+            "gh": 0.0,
+            "bh": 0.0,
+            "wb_gains": [1.0, 1.0, 1.0],
+            "creative_mode": "editorial",
+            "delta_e2000_before": 0.0,
+            "delta_e2000_after": 0.0,
+        }
+
+    # 1. Reinhard 方差对比度对齐 + 软限幅均值亮度对齐（含高光裕度防过曝）
+    src_ystd = float(stats.get("ystd") or 0.0)
+    hero_ystd = float(hero_stats.get("ystd") or 0.0)
+    if src_ystd > 6.0 and hero_ystd > 6.0:
+        std_ratio = _clampf((hero_ystd / src_ystd) ** 0.30, 0.93, 1.10)
+        contrast_ed = round(_clampf(mild_contrast * std_ratio, 0.92, 1.18), 3)
+    else:
+        contrast_ed = mild_contrast
+
+    y_n = (y - 16.0) / 219.0
+    hy_n = (hy - 16.0) / 219.0
+    y_after_c = (y_n - 0.5) * contrast_ed + 0.5
+    raw_b = (hy_n - y_after_c) * 0.90
+    yhigh = float(stats.get("yhigh", min(230.0, y + 65.0)))
+    if raw_b > 0.0 and yhigh > 215.0:
+        hl_guard = _clampf((238.0 - yhigh) / 23.0, 0.20, 1.0)
+        raw_b *= hl_guard
+    brightness = round(EDITORIAL_BRIGHTNESS_CAP * math.tanh(raw_b / EDITORIAL_BRIGHTNESS_CAP), 3)
+
+    # 2. 灰世界 + 亮部锚定：求解带逐通道防过曝软限幅的 Von Kries 乘性白平衡增益
+    rgb_eq = apply_shot_correction_rgb(
+        src_rgb,
+        {"brightness": brightness, "contrast": contrast_ed, "saturation": mild_sat},
+        scale_255=False,
+    )
+    eq_lum = max(0.06, float(0.2126 * rgb_eq[0] + 0.7152 * rgb_eq[1] + 0.0722 * rgb_eq[2]))
+    hero_lum = max(0.06, float(0.2126 * hero_rgb[0] + 0.7152 * hero_rgb[1] + 0.0722 * hero_rgb[2]))
+    eq_chrom = np.maximum(rgb_eq, 0.04) / eq_lum
+    hero_chrom = np.maximum(hero_rgb, 0.04) / hero_lum
+    ratio = np.clip(hero_chrom / np.maximum(eq_chrom, 0.06), 0.35, 3.0)
+
+    # 可选亮部锚点融合（存在高光参考 RGB 时以 70% 灰世界 + 30% 亮部锚定加权）
+    src_hl = stats.get("highlight_rgb")
+    hero_hl = hero_stats.get("highlight_rgb")
+    if isinstance(src_hl, (list, tuple)) and len(src_hl) == 3 and isinstance(hero_hl, (list, tuple)) and len(hero_hl) == 3:
+        s_hl = _normalize_rgb_01(src_hl)
+        h_hl = _normalize_rgb_01(hero_hl)
+        s_hl_lum = max(0.08, float(0.2126 * s_hl[0] + 0.7152 * s_hl[1] + 0.0722 * s_hl[2]))
+        h_hl_lum = max(0.08, float(0.2126 * h_hl[0] + 0.7152 * h_hl[1] + 0.0722 * h_hl[2]))
+        hl_ratio = np.clip((np.maximum(h_hl, 0.04) / h_hl_lum) / np.maximum(np.maximum(s_hl, 0.04) / s_hl_lum, 0.06), 0.45, 2.5)
+        ratio = 0.70 * ratio + 0.30 * hl_ratio
+
+    # 乘性白平衡承担约 72% 色温校正，保持纯黑不泛色；逐通道根据高光峰值软限幅防过曝
+    g_raw = np.power(ratio, 0.72)
+    peak_factor = max(1.0, yhigh / max(y, 30.0))
+    g_hi_bounds = []
+    for ch in range(3):
+        ch_peak = min(0.98, max(0.15, float(rgb_eq[ch]) * peak_factor))
+        g_hi_bounds.append(min(1.65, max(1.12, 0.96 / max(ch_peak, 0.25))))
+    g_clamped = np.array([_clampf(float(g_raw[ch]), 0.64, g_hi_bounds[ch]) for ch in range(3)], dtype=np.float64)
+    # 亮度守恒归一化，确保白平衡不破坏步骤 1 已对齐的亮度
+    lum_after_g = float(0.2126 * rgb_eq[0] * g_clamped[0] + 0.7152 * rgb_eq[1] * g_clamped[1] + 0.0722 * rgb_eq[2] * g_clamped[2])
+    lum_norm = _clampf(eq_lum / max(lum_after_g, 1e-4), 0.86, 1.14)
+    wb_gains = [round(_clampf(float(g_clamped[ch] * lum_norm), 0.64, g_hi_bounds[ch]), 4) for ch in range(3)]
+
+    # 3. 3-way colorbalance 残差闭合（中调放宽至 ±0.08，阴影/高光按 3-way 联动，零过矫）
+    rgb_mid = apply_shot_correction_rgb(
+        src_rgb,
+        {"brightness": brightness, "contrast": contrast_ed, "saturation": mild_sat, "wb_gains": wb_gains},
+        scale_255=False,
+    )
+    target_rgb = np.clip(hero_chrom * eq_lum, 0.0, 1.0)
+    dr = float(target_rgb[0] - rgb_mid[0])
+    dg = float(target_rgb[1] - rgb_mid[1])
+    db = float(target_rgb[2] - rgb_mid[2])
+
+    rm_raw = dr / 0.70
+    bm_raw = db / 0.70
+    if skin_ycbcr and float(skin_ycbcr.get("skin_y", 0.0)) >= MIN_GUARD_SKIN_Y:
+        rm_raw = rm_raw * 0.85 + skin_rm * 0.15
+        bm_raw = bm_raw * 0.85 + skin_bm * 0.15
+
+    rm_shift = round(_clampf(rm_raw, -EDITORIAL_WB_BALANCE_CAP, EDITORIAL_WB_BALANCE_CAP), 3)
+    bm_shift = round(_clampf(bm_raw, -EDITORIAL_WB_BALANCE_CAP, EDITORIAL_WB_BALANCE_CAP), 3)
+    gm_shift = round(_clampf((dg / 0.70) * 0.45, -0.020, 0.015), 3)
+
+    rs_shift = round(_clampf(rm_shift * 0.45, -EDITORIAL_WB_ZONE_CAP, EDITORIAL_WB_ZONE_CAP), 3)
+    bs_shift = round(_clampf(bm_shift * 0.45, -EDITORIAL_WB_ZONE_CAP, EDITORIAL_WB_ZONE_CAP), 3)
+    hl_pos_damp = 0.5 if yhigh > 218.0 else 1.0
+    rh_raw = rm_shift * 0.55 * (hl_pos_damp if rm_shift > 0.0 else 1.0)
+    bh_raw = bm_shift * 0.55 * (hl_pos_damp if bm_shift > 0.0 else 1.0)
+    rh_shift = round(_clampf(rh_raw, -EDITORIAL_WB_ZONE_CAP, EDITORIAL_WB_ZONE_CAP), 3)
+    bh_shift = round(_clampf(bh_raw, -EDITORIAL_WB_ZONE_CAP, EDITORIAL_WB_ZONE_CAP), 3)
+
+    corr_ed: Dict[str, Any] = {
         "brightness": brightness,
-        "contrast": mild_contrast,
+        "contrast": contrast_ed,
         "saturation": mild_sat,
+        "rs": rs_shift,
+        "gs": 0.0,
+        "bs": bs_shift,
         "rm": rm_shift,
+        "gm": gm_shift,
         "bm": bm_shift,
+        "rh": rh_shift,
+        "gh": 0.0,
+        "bh": bh_shift,
+        "wb_gains": wb_gains,
+        "creative_mode": "editorial",
+        "delta_e2000_before": de_before,
     }
+    rgb_final = apply_shot_correction_rgb(src_rgb, corr_ed, scale_255=False)
+    corr_ed["delta_e2000_after"] = round(
+        float(compute_cie_delta_e2000(rgb_final, hero_rgb, scale_255=False)), 2
+    )
+    return corr_ed
 
 
 # 闭环降强度的下限（相对 1.0）：低于这个值画面影调已经明显偏离风格真值
@@ -720,17 +1342,13 @@ def _lut_backoff_candidates(configured_strength: float) -> List[float]:
     return out or [eff]
 
 
-def build_blended_cube_lut(lut_path: Path, strength: float, out_path: Path) -> tuple[Path, float]:
-    """将源 3D .cube LUT 与恒等映射线性混合；通过 common.write_cube_lut 写出并如实返回有效强度。"""
-    strength = max(0.0, min(1.0, strength))
-    if strength >= 0.99 or not lut_path.exists():
-        return lut_path, 1.0 if lut_path.exists() else 0.0
-
+def _read_cube_lut(lut_path: Path) -> Optional[Tuple[int, np.ndarray]]:
+    """读取标准 Adobe 3D .cube LUT 文件，返回 (size, (size**3, 3) float32)。"""
+    if not lut_path.is_file():
+        return None
     lines = lut_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     size = 33
     triplets: List[List[float]] = []
-    title = f"Blended_{lut_path.stem}_{int(round(strength*100))}pct"
-
     for ln in lines:
         s = ln.strip()
         if not s or s.startswith("#"):
@@ -746,18 +1364,93 @@ def build_blended_cube_lut(lut_path: Path, strength: float, out_path: Path) -> t
                 triplets.append([float(parts[0]), float(parts[1]), float(parts[2])])
             except ValueError:
                 continue
-
     if len(triplets) != size ** 3:
-        return lut_path, 1.0
+        return None
+    return size, np.array(triplets, dtype=np.float32)
 
-    lut_arr = np.array(triplets, dtype=np.float32)
+
+def _cube_identity_grid(size: int) -> np.ndarray:
     grid = np.linspace(0.0, 1.0, size, dtype=np.float32)
     bb, gg, rr = np.meshgrid(grid, grid, grid, indexing="ij")
-    identity = np.stack([rr, gg, bb], axis=-1).reshape(-1, 3)
+    return np.stack([rr, gg, bb], axis=-1).reshape(-1, 3)
 
+
+def build_blended_cube_lut(lut_path: Path, strength: float, out_path: Path) -> tuple[Path, float]:
+    """将源 3D .cube LUT 与恒等映射线性混合；通过 common.write_cube_lut 写出并如实返回有效强度。"""
+    strength = max(0.0, min(1.0, float(strength)))
+    if strength >= 0.99 or not lut_path.exists():
+        return lut_path, 1.0 if lut_path.exists() else 0.0
+
+    parsed = _read_cube_lut(lut_path)
+    if parsed is None:
+        return lut_path, 1.0
+    size, lut_arr = parsed
+    identity = _cube_identity_grid(size)
     blended = np.clip(identity * (1.0 - strength) + lut_arr * strength, 0.0, 1.0)
+    title = f"Blended_{lut_path.stem}_{int(round(strength * 100))}pct"
     write_cube_lut(out_path, blended, size, title)
     return out_path, strength
+
+
+def build_skin_protected_cube_lut(
+    lut_path: Path,
+    strength: float,
+    out_path: Path,
+    *,
+    skin_protection: float = 0.75,
+    center_angle_deg: float = SKIN_TONE_LINE_ANGLE_DEG,
+    hue_sigma_deg: float = SKIN_TONE_HUE_SIGMA_DEG,
+    luma_protect: float = 0.70,
+) -> Tuple[Path, float, Dict[str, Any]]:
+    """构建带 123° 肤色扇区高斯软遮罩二级保护的 3D 融合风格 LUT。
+
+    非肤色晶格点保留 100% 满额风格 LUT 强度，仅对 123° 肤色扇区晶格点平滑施以防偏青/防蜡黄/防发暗保护。
+    """
+    strength = max(0.0, min(1.0, float(strength)))
+    skin_prot = _clampf(skin_protection, 0.0, 1.0, 0.75)
+    if not lut_path.exists():
+        return lut_path, 0.0, {"enabled": False, "reason": "lut_missing"}
+
+    parsed = _read_cube_lut(lut_path)
+    if parsed is None:
+        return lut_path, 1.0, {"enabled": False, "reason": "lut_parse_failed"}
+
+    size, lut_arr = parsed
+    identity = _cube_identity_grid(size)
+    graded = np.clip(identity * (1.0 - strength) + lut_arr * strength, 0.0, 1.0)
+    if skin_prot <= 1e-4:
+        title = f"Blended_{lut_path.stem}_{int(round(strength * 100))}pct"
+        write_cube_lut(out_path, graded, size, title)
+        return out_path, strength, {
+            "enabled": False,
+            "protection_strength": 0.0,
+            "affected_lattice_ratio": 0.0,
+            "max_skin_shift_saved": 0.0,
+            "max_non_skin_delta": 0.0,
+        }
+
+    protected, diag = apply_local_skin_secondary_protection(
+        identity,
+        graded,
+        protection_strength=skin_prot,
+        center_angle_deg=center_angle_deg,
+        hue_sigma_deg=hue_sigma_deg,
+        luma_protect=luma_protect,
+        return_diagnostics=True,
+    )
+    title = f"SkinProtected_{lut_path.stem}_{int(round(strength * 100))}pct_sp{int(round(skin_prot * 100))}"
+    write_cube_lut(out_path, protected.astype(np.float32), size, title)
+    meta = {
+        "enabled": True,
+        "method": "local_gaussian_123deg_lut_bake",
+        "center_angle_deg": float(center_angle_deg),
+        "hue_sigma_deg": float(hue_sigma_deg),
+        "protection_strength": round(float(skin_prot), 3),
+        "affected_lattice_ratio": diag["affected_ratio"],
+        "max_skin_shift_saved": diag["max_skin_shift_saved"],
+        "max_non_skin_delta": diag["max_non_skin_delta"],
+    }
+    return out_path, strength, meta
 
 
 def _build_vf_for_corr(
@@ -772,7 +1465,7 @@ def _build_vf_for_corr(
     include_effects: bool = True,
     clip_window: Optional[Tuple[float, float]] = None,
 ) -> str:
-    """拼单分镜调色链：亮度/对比/饱和 → 三段分色 → 三段曲线 → 片源 → 特效 → BT.709 收口。
+    """拼单分镜调色链：亮度/对比/饱和 → 乘性白平衡 → 三段分色 → 三段曲线 → 片源 → 特效 → BT.709 收口。
 
     include_effects=False 时不含特效栈：闭环校准要在「特效之前」对齐分位，否则暗角/聚光会把
     输出分布整体压下去，校准就永远追不上目标（源片实测分位本来就取自未加特效的画面）。
@@ -781,6 +1474,9 @@ def _build_vf_for_corr(
     parts: List[str] = [
         f"eq=brightness={corr['brightness']}:contrast={corr['contrast']}:saturation={corr['saturation']}"
     ]
+    wb_filter = _wb_gains_filter(corr)
+    if wb_filter:
+        parts.append(wb_filter)
     balance = _zone_balance_filter(style_color, corr)
     if balance:
         parts.append(balance)
@@ -843,6 +1539,9 @@ def calibrate_clip_curve(
     返回 (最终 vf, 校准后目标(0–255), 最终残差(0–255))。校准失败（素材无亮度分布）时退回单轮。
     """
     pre_chain = f"eq=brightness={corr['brightness']}:contrast={corr['contrast']}:saturation={corr['saturation']}"
+    pre_wb = _wb_gains_filter(corr)
+    if pre_wb:
+        pre_chain = f"{pre_chain},{pre_wb}"
     pre_balance = _zone_balance_filter(style_color, corr)
     if pre_balance:
         pre_chain = f"{pre_chain},{pre_balance}"
@@ -960,25 +1659,125 @@ def _lit_skin_samples(series: List[Tuple[float, Dict[str, float]]]) -> List[Tupl
     ]
 
 
+def _normalize_face_bbox(
+    bb: Dict[str, Any],
+    frame_w: Optional[float] = None,
+    frame_h: Optional[float] = None,
+) -> Optional[Dict[str, float]]:
+    try:
+        fx = float(bb["x"])
+        fy = float(bb["y"])
+        fw = float(bb["w"])
+        fh = float(bb["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if fw <= 0.0 or fh <= 0.0:
+        return None
+    if max(abs(fx), abs(fy), abs(fw), abs(fh)) > 1.01:
+        dw = float(frame_w) if frame_w and float(frame_w) > 0.0 else float(CANVAS_WIDTH)
+        dh = float(frame_h) if frame_h and float(frame_h) > 0.0 else float(CANVAS_HEIGHT)
+        fx, fy, fw, fh = fx / dw, fy / dh, fw / dw, fh / dh
+    return {"x": fx, "y": fy, "w": fw, "h": fh}
+
+
+def _detect_faces_via_backend(image_paths: List[Path]) -> Tuple[Dict[str, List[Dict[str, Any]]], str]:
+    """跨平台人脸检测分发：优先通过 vision_backend（macOS Apple Vision / 非 macOS MediaPipe·YuNet ONNX）。"""
+    if not image_paths:
+        return {}, "none"
+
+    # 1. 首选 Wave 0 统一跨平台 vision_backend
+    try:
+        import vision_backend  # type: ignore
+
+        vb_res = vision_backend.detect_faces([str(p) for p in image_paths])
+        if isinstance(vb_res, dict) and vb_res.get("ok"):
+            backend_name = str(vb_res.get("backend") or "vision_backend")
+            frames = vb_res.get("frames")
+            if not isinstance(frames, list) or not frames:
+                if len(image_paths) == 1 and isinstance(vb_res.get("faces"), list):
+                    frames = [{"source": str(image_paths[0]), "faces": vb_res["faces"]}]
+                else:
+                    frames = []
+
+            by_key: Dict[str, List[Dict[str, Any]]] = {}
+            by_idx: Dict[int, List[Dict[str, Any]]] = {}
+            for idx, fr in enumerate(frames):
+                if not isinstance(fr, dict):
+                    continue
+                fw = fr.get("width")
+                fh = fr.get("height")
+                norm_faces: List[Dict[str, Any]] = []
+                for f in fr.get("faces") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    bb = _normalize_face_bbox(f.get("bbox") or f, fw, fh)
+                    if bb is not None:
+                        norm_faces.append({"bbox": bb})
+                by_idx[idx] = norm_faces
+                src = str(fr.get("source") or "")
+                if src:
+                    by_key[src] = norm_faces
+                    try:
+                        by_key[str(Path(src).resolve())] = norm_faces
+                    except Exception:
+                        pass
+                    by_key[Path(src).name] = norm_faces
+
+            mapped: Dict[str, List[Dict[str, Any]]] = {}
+            for idx, p in enumerate(image_paths):
+                sp = str(p)
+                try:
+                    rp = str(p.resolve())
+                except Exception:
+                    rp = sp
+                if sp in by_key:
+                    mapped[sp] = by_key[sp]
+                elif rp in by_key:
+                    mapped[sp] = by_key[rp]
+                elif p.name in by_key:
+                    mapped[sp] = by_key[p.name]
+                elif len(frames) == len(image_paths) and idx in by_idx:
+                    mapped[sp] = by_idx[idx]
+                else:
+                    mapped[sp] = []
+            return mapped, backend_name
+    except Exception:
+        pass
+
+    # 2. 兼容兜底：仅当 vision_backend 不可用时尝试旧 vision_inspector（macOS）
+    try:
+        from vision_inspector import ensure_vision_inspector_bin, inspect_images
+
+        if ensure_vision_inspector_bin() is None:
+            return {}, "none"
+        inspected = inspect_images(image_paths)
+        mapped = {}
+        for p in image_paths:
+            item = inspected.get(str(p)) or {}
+            norm_faces = []
+            for f in item.get("faces") or []:
+                if not isinstance(f, dict):
+                    continue
+                bb = _normalize_face_bbox(f.get("bbox") or f)
+                if bb is not None:
+                    norm_faces.append({"bbox": bb})
+            mapped[str(p)] = norm_faces
+        return mapped, "apple_vision_legacy"
+    except Exception:
+        return {}, "none"
+
+
 def _detect_clip_dynamic_faces(
     clips: List[Dict[str, Any]],
     manifest_by_mp4: Dict[str, Dict[str, Any]],
 ) -> Dict[str, List[Tuple[float, Dict[str, float]]]]:
-    """对 A-roll 或含大面积显著人脸素材按实际切片时间点批量探测 Apple Vision 动态人脸框。"""
+    """对 A-roll 或含大面积显著人脸素材按实际切片时间点批量探测跨平台动态人脸框。"""
     import tempfile
 
     ffmpeg = find_bin("ffmpeg")
     if not ffmpeg:
         return {}
-    try:
-        from vision_inspector import ensure_vision_inspector_bin, inspect_images
 
-        if ensure_vision_inspector_bin() is None:
-            return {}
-    except Exception:
-        return {}
-
-    pending: List[Tuple[Path, str, float]] = []
     out: Dict[str, List[Tuple[float, Dict[str, float]]]] = {}
     # 同一条源素材只对其最长代表镜抽动态人脸，避免对同一 A-roll 的 38 个切段串行抽 150+ 帧拖慢 35 秒
     rep_clips_by_mp: Dict[str, Dict[str, Any]] = {}
@@ -1041,32 +1840,23 @@ def _detect_clip_dynamic_faces(
 
         if not done_items:
             return {}
-        try:
-            inspected = inspect_images([p for p, _, _, _ in done_items])
-        except Exception:
+        inspected_by_path, _backend_used = _detect_faces_via_backend([p for p, _, _, _ in done_items])
+        if not inspected_by_path:
             return {}
 
         mp_faces: Dict[str, List[Tuple[float, Dict[str, float]]]] = {}
         for jpg, mp_s, clip_id, at_sec in done_items:
-            item = inspected.get(str(jpg)) or {}
-            faces = item.get("faces") or []
+            faces = inspected_by_path.get(str(jpg)) or []
             best_bb: Optional[Dict[str, float]] = None
             best_area = -1.0
             for f in faces:
                 bb = f.get("bbox")
-                if not bb:
+                if not isinstance(bb, dict):
                     continue
-                try:
-                    fx = float(bb["x"])
-                    fy = float(bb["y"])
-                    fw = float(bb["w"])
-                    fh = float(bb["h"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                area = max(0.0, fw) * max(0.0, fh)
-                if fw > 0.0 and fh > 0.0 and area >= MIN_GUARD_FACE_AREA and area > best_area:
+                area = max(0.0, float(bb["w"])) * max(0.0, float(bb["h"]))
+                if float(bb["w"]) > 0.0 and float(bb["h"]) > 0.0 and area >= MIN_GUARD_FACE_AREA and area > best_area:
                     best_area = area
-                    best_bb = {"x": fx, "y": fy, "w": fw, "h": fh}
+                    best_bb = {"x": float(bb["x"]), "y": float(bb["y"]), "w": float(bb["w"]), "h": float(bb["h"])}
             if best_bb is not None:
                 mp_faces.setdefault(mp_s, []).append((at_sec, best_bb))
         for mp_s, f_series in mp_faces.items():
@@ -1131,9 +1921,11 @@ def run_step7(
     lut_name: Optional[str] = None,
     style_id: Optional[str] = None,
     lut_strength: Optional[float] = None,
+    creative_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     edl = read_json(pipeline_dir / "04_edl.json")
     manifest = read_json(pipeline_dir / "01_manifest.json") if (pipeline_dir / "01_manifest.json").exists() else {"items": []}
+    resolved_creative_mode = _resolve_creative_mode(pipeline_dir, creative_mode)
 
     if not style_id:
         style_id = edl.get("style_id") or load_style_applied(pipeline_dir)
@@ -1156,6 +1948,7 @@ def run_step7(
 
     blended_out_path = pipeline_dir / "07_blended_lut.cube"
     blended_lut, eff_strength = build_blended_cube_lut(lut_path, lut_strength, blended_out_path)
+    last_written_cfg: Tuple[float, float] = (round(eff_strength, 3), 0.0)
 
     manifest_by_mp4 = {it.get("normalized_mp4"): it for it in manifest.get("items", [])}
     clip_stats_cache: Dict[str, Dict[str, float]] = {}
@@ -1227,57 +2020,139 @@ def run_step7(
         if len(face_verify_targets) >= 4:
             break
 
-    # 全片统一 Look 安全锁：先回测全局 LUT 强度；如仍轻度过暖/偏红，再统一微调全局饱和度（全片一起调，绝不按单镜开关 LUT/分色）
+    # 全片统一 Look 安全锁（局部肤色 123° 高斯软遮罩保护优先，避免全局降 LUT 强度导致整片发灰）：
+    # 1. 先测满额配置强度的标准混合 LUT；
+    # 2. 若肤色出界，优先保持满额 LUT 强度不变，烘焙 123° 肤色扇区高斯软遮罩保护 LUT（0.60 -> 0.80 -> 0.95）；
+    # 3. 仅当极端异常素材在最高局部肤色保护后仍越界时，才温和走全局 LUT 退避阶梯兜底。
     skin_post_grade: Optional[Dict[str, float]] = None
     global_sat_scale = 1.0
+    initial_eff_strength = float(eff_strength)
+    skin_protection_meta: Dict[str, Any] = {
+        "enabled": False,
+        "method": "local_gaussian_123deg_lut_bake",
+        "center_angle_deg": SKIN_TONE_LINE_ANGLE_DEG,
+        "hue_sigma_deg": SKIN_TONE_HUE_SIGMA_DEG,
+        "protection_strength": 0.0,
+        "preserved_full_lut_strength": True,
+    }
+
+    def _eval_face_targets(
+        cand_lut: Path,
+        cand_eff: float,
+        gs_try: float,
+    ) -> Tuple[bool, float, Optional[Dict[str, float]]]:
+        worst_ex = 0.0
+        hero_pg_try: Optional[Dict[str, float]] = None
+        all_in_sector = True
+        for vp, v_fb, v_at, v_st, v_is_hero in face_verify_targets:
+            v_skin = skin_ycbcr if v_is_hero else _get_clip_skin(str(vp), v_fb, v_at)
+            v_corr = compute_hero_and_shot_correction(
+                v_st,
+                hero_stats,
+                v_is_hero,
+                v_skin,
+                style_id=style_id,
+                creative_mode=resolved_creative_mode,
+            )
+            v_corr["saturation"] = round(float(v_corr["saturation"]) * gs_try, 3)
+            test_vf = _build_vf_for_corr(
+                v_corr, cand_lut, lut_strength=cand_eff, style_color=style_color,
+                is_broll=False, src_pct=unified_in, targets=unified_out,
+            )
+            pg = probe_face_skin_ycbcr(vp, v_fb, at_sec=v_at, extra_vf=test_vf)
+            if v_is_hero:
+                hero_pg_try = pg
+            if pg and float(pg.get("skin_y") or 0.0) >= MIN_GUARD_SKIN_Y:
+                ex = _skin_excess(pg, margin=0.0)
+                worst_ex = max(worst_ex, ex)
+                if not _skin_in_sector(pg, margin=0.0):
+                    all_in_sector = False
+        return all_in_sector, worst_ex, hero_pg_try
+
     if face_verify_targets and eff_strength > 0.01:
-        cand_strengths = _lut_backoff_candidates(eff_strength)
-        min_cand = min(cand_strengths) if cand_strengths else LUT_STRENGTH_FLOOR
-        best_global = (1e9, eff_strength, 1.0, blended_lut, None)
+        best_global: Tuple[float, float, float, float, Dict[str, Any], Path, Optional[Dict[str, float]]] = (
+            1e9, eff_strength, 1.0, 0.0, dict(skin_protection_meta), blended_lut, None
+        )
         solved_global = False
-        for cand_str in cand_strengths:
-            if abs(cand_str - eff_strength) < 1e-6 and blended_lut.is_file():
-                cand_lut, cand_eff = blended_lut, eff_strength
-            else:
-                cand_lut, cand_eff = build_blended_cube_lut(lut_path, cand_str, blended_out_path)
-            sat_steps = (1.0,) if cand_str > min_cand + 1e-6 else (1.0, 0.96, 0.92, 0.88)
-            for gs_try in sat_steps:
-                worst_ex = 0.0
-                hero_pg_try: Optional[Dict[str, float]] = None
-                all_in_sector = True
-                for vp, v_fb, v_at, v_st, v_is_hero in face_verify_targets:
-                    v_skin = skin_ycbcr if v_is_hero else _get_clip_skin(str(vp), v_fb, v_at)
-                    v_corr = compute_hero_and_shot_correction(v_st, hero_stats, v_is_hero, v_skin, style_id=style_id)
-                    v_corr["saturation"] = round(float(v_corr["saturation"]) * gs_try, 3)
-                    test_vf = _build_vf_for_corr(
-                        v_corr, cand_lut, lut_strength=cand_eff, style_color=style_color,
-                        is_broll=False, src_pct=unified_in, targets=unified_out,
-                    )
-                    pg = probe_face_skin_ycbcr(vp, v_fb, at_sec=v_at, extra_vf=test_vf)
-                    if v_is_hero:
-                        hero_pg_try = pg
-                    if pg and float(pg.get("skin_y") or 0.0) >= MIN_GUARD_SKIN_Y:
-                        ex = _skin_excess(pg, margin=0.0)
-                        worst_ex = max(worst_ex, ex)
-                        if not _skin_in_sector(pg, margin=0.0):
-                            all_in_sector = False
-                if worst_ex < best_global[0]:
-                    best_global = (worst_ex, cand_eff, gs_try, cand_lut, hero_pg_try)
-                if all_in_sector:
+
+        # 阶段 A：满额标准混合 LUT 直测
+        ok_a, ex_a, hero_pg_a = _eval_face_targets(blended_lut, eff_strength, 1.0)
+        best_global = (ex_a, eff_strength, 1.0, 0.0, dict(skin_protection_meta), blended_lut, hero_pg_a)
+        if ok_a:
+            skin_post_grade = hero_pg_a
+            solved_global = True
+
+        # 阶段 B：保持满额风格 LUT 强度不变，优先启用 123° 局部肤色高斯保护烘焙
+        if not solved_global:
+            for sp_try in SKIN_SECONDARY_PROTECTION_STEPS:
+                cand_lut, cand_eff, cand_meta = build_skin_protected_cube_lut(
+                    lut_path, eff_strength, blended_out_path, skin_protection=sp_try,
+                )
+                last_written_cfg = (round(cand_eff, 3), round(sp_try, 3))
+                ok_b, ex_b, hero_pg_b = _eval_face_targets(cand_lut, cand_eff, 1.0)
+                cand_meta["preserved_full_lut_strength"] = True
+                if ex_b < best_global[0]:
+                    best_global = (ex_b, cand_eff, 1.0, sp_try, cand_meta, cand_lut, hero_pg_b)
+                if ok_b:
                     blended_lut, eff_strength, global_sat_scale, skin_post_grade = (
-                        cand_lut, cand_eff, gs_try, hero_pg_try
+                        cand_lut, cand_eff, 1.0, hero_pg_b
                     )
+                    skin_protection_meta = cand_meta
                     solved_global = True
                     break
-            if solved_global:
-                break
-        if not solved_global and best_global[4] is not None:
-            _, best_eff, best_gs, best_lut, best_hero_pg = best_global
+
+        # 阶段 C：仅当极端异常素材在局部肤色保护 0.95 后仍越界时，温和走退避阶梯兜底（保留局部肤色保护）
+        if not solved_global:
+            cand_strengths = _lut_backoff_candidates(eff_strength)
+            min_cand = min(cand_strengths) if cand_strengths else LUT_STRENGTH_FLOOR
+            sp_fallback = SKIN_SECONDARY_PROTECTION_STEPS[-1]
+            for cand_str in cand_strengths:
+                if abs(cand_str - eff_strength) < 1e-6:
+                    # 满额 + sp_fallback 已在阶段 B 测过 gs_try=1.0；若已是最低档再测轻微饱和步进
+                    if cand_str > min_cand + 1e-6:
+                        continue
+                    sat_steps: Tuple[float, ...] = (0.96, 0.92, 0.88)
+                    cand_lut, cand_eff, cand_meta = build_skin_protected_cube_lut(
+                        lut_path, cand_str, blended_out_path, skin_protection=sp_fallback,
+                    )
+                else:
+                    cand_lut, cand_eff, cand_meta = build_skin_protected_cube_lut(
+                        lut_path, cand_str, blended_out_path, skin_protection=sp_fallback,
+                    )
+                    sat_steps = (1.0,) if cand_str > min_cand + 1e-6 else (1.0, 0.96, 0.92, 0.88)
+                last_written_cfg = (round(cand_eff, 3), round(sp_fallback, 3))
+                cand_meta["preserved_full_lut_strength"] = bool(abs(cand_eff - initial_eff_strength) < 1e-6)
+                for gs_try in sat_steps:
+                    ok_c, ex_c, hero_pg_c = _eval_face_targets(cand_lut, cand_eff, gs_try)
+                    if ex_c < best_global[0]:
+                        best_global = (ex_c, cand_eff, gs_try, sp_fallback, cand_meta, cand_lut, hero_pg_c)
+                    if ok_c:
+                        blended_lut, eff_strength, global_sat_scale, skin_post_grade = (
+                            cand_lut, cand_eff, gs_try, hero_pg_c
+                        )
+                        skin_protection_meta = cand_meta
+                        solved_global = True
+                        break
+                if solved_global:
+                    break
+
+        if not solved_global and best_global[6] is not None:
+            _, best_eff, best_gs, best_sp, best_meta, best_lut, best_hero_pg = best_global
             blended_lut, eff_strength, global_sat_scale, skin_post_grade = (
                 best_lut, best_eff, best_gs, best_hero_pg
             )
-            if abs(best_eff - float(lut_strength)) > 1e-6 or best_lut != blended_out_path:
-                blended_lut, eff_strength = build_blended_cube_lut(lut_path, best_eff, blended_out_path)
+            skin_protection_meta = best_meta
+            target_cfg = (round(best_eff, 3), round(best_sp, 3))
+            if target_cfg != last_written_cfg or best_lut != blended_out_path:
+                if best_sp > 1e-4:
+                    blended_lut, eff_strength, skin_protection_meta = build_skin_protected_cube_lut(
+                        lut_path, best_eff, blended_out_path, skin_protection=best_sp,
+                    )
+                    skin_protection_meta["preserved_full_lut_strength"] = bool(
+                        abs(eff_strength - initial_eff_strength) < 1e-6
+                    )
+                else:
+                    blended_lut, eff_strength = build_blended_cube_lut(lut_path, best_eff, blended_out_path)
 
     # 按源素材（media_path）汇总代表性画面统计：每条源素材最多等距抽 4 段并并发测光，兼顾精度与速度
     clips_by_media: Dict[str, List[Dict[str, Any]]] = {}
@@ -1311,10 +2186,14 @@ def run_step7(
 
     media_anchor_stats: Dict[str, Dict[str, float]] = {}
     for mp_k, st_list in media_stats_samples.items():
-        media_anchor_stats[mp_k] = {
+        agg: Dict[str, float] = {
             ch: round(float(np.median([s[ch] for s in st_list])), 2)
             for ch in ("yavg", "uavg", "vavg")
         }
+        for opt_ch in ("ylow", "yhigh", "ystd"):
+            if all(opt_ch in s and s[opt_ch] is not None for s in st_list):
+                agg[opt_ch] = round(float(np.median([s[opt_ch] for s in st_list])), 2)
+        media_anchor_stats[mp_k] = agg
 
     dynamic_faces_by_clip = _detect_clip_dynamic_faces(edl["clips"], manifest_by_mp4)
     # 先在素材级别确定是否需要极轻度额外护色因子（>= 0.88，绝不切 tint/curve），同源素材全程共用同一档
@@ -1345,7 +2224,14 @@ def run_step7(
         is_hero = (mp == hero_mp)
         st = media_anchor_stats[mp]
         shot_skin = skin_ycbcr if is_hero else _get_clip_skin(mp, fallback_face, round(c_in + min(1.5, c_dur * 0.5), 2))
-        corr_try = compute_hero_and_shot_correction(st, hero_stats, is_hero, shot_skin, style_id=style_id)
+        corr_try = compute_hero_and_shot_correction(
+            st,
+            hero_stats,
+            is_hero,
+            shot_skin,
+            style_id=style_id,
+            creative_mode=resolved_creative_mode,
+        )
         corr_try["saturation"] = round(float(corr_try["saturation"]) * global_sat_scale, 3)
         base_vf = _build_vf_for_corr(
             corr_try, blended_lut, lut_strength=eff_strength, style_color=style_color,
@@ -1395,12 +2281,14 @@ def run_step7(
             "global_sat_scale": global_sat_scale,
             "tint_scale": 1.0,
             "curve_damp": 1.0,
-            "applied": bool(best_s_sc < 1.0 or global_sat_scale < 1.0),
+            "applied": bool(best_s_sc < 1.0 or global_sat_scale < 1.0 or skin_protection_meta.get("enabled")),
             "in_sector_after": _all_in_sector(chosen_series),
             "guard_face_source": "dynamic_vision" if dyn_faces else "manifest_static",
         }
 
     clip_plans: List[Dict[str, Any]] = []
+    non_hero_de_before: List[float] = []
+    non_hero_de_after: List[float] = []
 
     for clip in edl["clips"]:
         mp = clip["media_path"]
@@ -1436,9 +2324,16 @@ def run_step7(
             is_hero=is_hero,
             skin_ycbcr=shot_skin,
             style_id=style_id,
+            creative_mode=resolved_creative_mode,
         )
         shot_sat_scale = float(media_shot_sat_scale.get(mp, 1.0))
         corr["saturation"] = round(float(corr["saturation"]) * global_sat_scale * shot_sat_scale, 3)
+
+        de_b = float(corr.get("delta_e2000_before", 0.0))
+        de_a = float(corr.get("delta_e2000_after", 0.0))
+        if not is_hero:
+            non_hero_de_before.append(de_b)
+            non_hero_de_after.append(de_a)
 
         is_broll = str(clip.get("track_role") or "") == "b_roll"
         clip_win = (float(clip.get("timeline_in_sec") or 0.0),
@@ -1459,6 +2354,8 @@ def run_step7(
             "apply_color_grade": True,
             "measured_stats": stats,
             "base_correction": corr,
+            "delta_e2000_before": de_b,
+            "delta_e2000_after": de_a,
             "grade_strength": {
                 "lut": round(float(eff_strength), 2),
                 "contrast": corr["contrast"],
@@ -1477,8 +2374,15 @@ def run_step7(
             "vf_filter": vf_str,
         })
 
+    graded_cnt = sum(1 for c in clip_plans if c["apply_color_grade"])
+    mean_de_before = round(float(np.mean(non_hero_de_before)), 2) if non_hero_de_before else 0.0
+    mean_de_after = round(float(np.mean(non_hero_de_after)), 2) if non_hero_de_after else 0.0
+    max_de_before = round(float(max(non_hero_de_before)), 2) if non_hero_de_before else 0.0
+    max_de_after = round(float(max(non_hero_de_after)), 2) if non_hero_de_after else 0.0
+
     plan = {
         "step": "07_color_grade",
+        "creative_mode": resolved_creative_mode,
         "style_id": style_id,
         "lut_name": lut_path.name,
         "source_lut_path": str(lut_path.resolve()),
@@ -1490,6 +2394,17 @@ def run_step7(
         "hero_stats": hero_stats,
         "skin_tone_measured": skin_ycbcr,
         "skin_tone_post_grade": skin_post_grade,
+        "skin_secondary_protection": skin_protection_meta,
+        "cross_shot_color_match": {
+            "creative_mode": resolved_creative_mode,
+            "graded_shot_count": graded_cnt,
+            "non_hero_shot_count": len(non_hero_de_before),
+            "mean_delta_e2000_before": mean_de_before,
+            "mean_delta_e2000_after": mean_de_after,
+            "max_delta_e2000_before": max_de_before,
+            "max_delta_e2000_after": max_de_after,
+            "delta_e2000_improved": bool(non_hero_de_before and mean_de_after <= mean_de_before + 1e-6),
+        },
         "color_effects": {
             "config": "assets/style_spectrum/color_effects.json",
             "saturation_scale": style_color.get("saturation_scale"),
@@ -1505,23 +2420,28 @@ def run_step7(
         "clip_plans": clip_plans,
     }
     write_json(pipeline_dir / "07_color_plan.json", plan)
-    graded_cnt = sum(1 for c in clip_plans if c["apply_color_grade"])
     effects_cn = "、".join(_effects_enabled(style_color)) or "无"
+    skin_prot_tag = (
+        f"+ 123°局部肤色保护({skin_protection_meta['protection_strength']:.0%}) "
+        if skin_protection_meta.get("enabled")
+        else ""
+    )
     print(
-        f"[step7] 肤色保护调色方案生成完成：{graded_cnt} 个实拍镜头（Hero锚定 + 强度{eff_strength:.0%}混合 `{lut_path.name}` "
-        f"+ 三段曲线/分色 + 特效：{effects_cn}）-> 07_color_plan.json"
+        f"[step7] 肤色保护调色方案生成完成（{resolved_creative_mode}）：{graded_cnt} 个实拍镜头（Hero锚定 + 强度{eff_strength:.0%}混合 `{lut_path.name}` "
+        f"{skin_prot_tag}+ 跨镜ΔE2000 {mean_de_before:.1f}->{mean_de_after:.1f} + 特效：{effects_cn}）-> 07_color_plan.json"
     )
     return plan
 
 
 def main() -> None:
     maybe_reexec_in_venv()
-    parser = argparse.ArgumentParser(description="Step 7: 逐镜三段曲线校色 + 肤色保护 + 库外特效 + 逐套片源强度规划")
+    parser = argparse.ArgumentParser(description="Step 7: 逐镜三段曲线校色 + 跨镜白平衡 + 局部肤色保护 + 跨平台人脸采样")
     parser.add_argument("--pipeline-dir", required=True)
     parser.add_argument("--track", choices=["store", "creator"], default="store")
     parser.add_argument("--style-id", help="绑定风格谱 ID")
     parser.add_argument("--lut", help="LUT 文件名")
     parser.add_argument("--lut-strength", type=float, default=None, help="手动覆盖片源强度 0.0~1.0（默认取 color_effects.json 的逐套值）")
+    parser.add_argument("--creative-mode", choices=["replica", "editorial"], default=None, help="创作模式（默认自动读取 style_spectrum_applied.json）")
     args = parser.parse_args()
     run_step7(
         Path(args.pipeline_dir),
@@ -1529,6 +2449,7 @@ def main() -> None:
         lut_name=args.lut,
         style_id=args.style_id,
         lut_strength=args.lut_strength,
+        creative_mode=args.creative_mode,
     )
 
 

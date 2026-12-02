@@ -14,6 +14,7 @@ import argparse
 import importlib.util
 import math
 import sys
+import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -38,7 +39,12 @@ if __name__ == "__main__":
     maybe_reexec_in_venv()
 
 import numpy as np
-from step3_lock_audio import SR, load_stereo_wav_np, save_stereo_wav_np
+from neural_speech_enhance import (
+    DEFAULT_WET_DRY,
+    analyze_speech_degradation,
+    enhance_speech_wav,
+)
+from step3_lock_audio import SR, _load_creative_mode, load_stereo_wav_np, save_stereo_wav_np
 
 
 LIMITER_LIMIT = 0.65  # 母带/分轨统一峰值上限（-3.74 dBFS）：留足余量抑制过采样真峰与 AAC MDCT 重建过冲
@@ -295,7 +301,7 @@ def compute_mono_phase_correlation(audio: np.ndarray) -> float:
 def apply_music_cues_envelope(
     bgm: np.ndarray, music_cues: List[Dict[str, Any]], sr: int = SR, *, return_metrics: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, Dict[str, Any]]:
-    """Apply sample-accurate raised-cosine ramps around each cue window to every channel."""
+    """Apply sample-accurate raised-cosine ramps (supporting asymmetric fade_in_ms/fade_out_ms) around each cue window."""
     length = len(bgm)
     attenuation = np.zeros(length, dtype=np.float32)
     swell = np.zeros(length, dtype=np.float32)
@@ -308,20 +314,38 @@ def apply_music_cues_envelope(
             continue
         default_depth = {"delay_entry": -36.0, "silence_drop": -26.0, "section_swell": 2.5}[kind]
         default_fade = 120.0 if kind == "delay_entry" else 65.0
+        has_asym = ("fade_in_ms" in cue) or ("fade_out_ms" in cue)
         try:
             start, end = float(cue["start_sec"]), float(cue["end_sec"])
             depth = float(cue.get("depth_db", default_depth))
             fade_ms = float(cue.get("fade_ms", default_fade))
+            fade_in_ms = float(cue.get("fade_in_ms", fade_ms))
+            fade_out_ms = float(cue.get("fade_out_ms", fade_ms))
         except (KeyError, TypeError, ValueError):
             continue
-        if not all(math.isfinite(value) for value in (start, end, depth, fade_ms)):
+        if not all(math.isfinite(value) for value in (start, end, depth, fade_ms, fade_in_ms, fade_out_ms)):
             continue
         if kind == "silence_drop":
-            depth, fade_ms = max(-60.0, min(-18.0, depth)), max(50.0, min(80.0, fade_ms))
+            # 放宽深度上界至 -12dB 以支持 editorial 反转 -14~-18dB 抽真空骤降，同时兼容旧 -18~-60dB 深度
+            depth = max(-60.0, min(-12.0, depth))
+            if has_asym:
+                fade_in_ms = max(40.0, min(120.0, fade_in_ms))
+                fade_out_ms = max(50.0, min(220.0, fade_out_ms))
+                fade_ms = fade_in_ms
+            else:
+                fade_ms = max(50.0, min(80.0, fade_ms))
+                fade_in_ms = fade_ms
+                fade_out_ms = fade_ms
         elif kind == "delay_entry":
-            depth, fade_ms = max(-60.0, min(-36.0, depth)), max(50.0, min(300.0, fade_ms))
+            depth = max(-60.0, min(-36.0, depth))
+            fade_in_ms = max(50.0, min(300.0, fade_in_ms))
+            fade_out_ms = max(50.0, min(300.0, fade_out_ms))
+            fade_ms = fade_in_ms
         else:
-            depth, fade_ms = max(2.0, min(3.0, depth)), max(120.0, min(450.0, fade_ms))
+            depth = max(2.0, min(3.0, depth))
+            fade_in_ms = max(120.0, min(450.0, fade_in_ms))
+            fade_out_ms = max(120.0, min(450.0, fade_out_ms))
+            fade_ms = fade_in_ms
 
         if not 0 <= start < end or start >= length / sr:
             continue
@@ -329,19 +353,35 @@ def apply_music_cues_envelope(
         end_index = round(min(end, length / sr) * sr)
         if end_index <= start_index:
             continue
-        fade = max(1, round(fade_ms * sr / 1000.0))
-        window_start, window_end = max(0, start_index - fade), min(length, end_index + fade)
+        fade_in_n = max(1, round(fade_in_ms * sr / 1000.0))
+        fade_out_n = max(1, round(fade_out_ms * sr / 1000.0))
+        window_start, window_end = max(0, start_index - fade_in_n), min(length, end_index + fade_out_n)
         if not np.any(np.abs(bgm[window_start:window_end]) > 1e-6):
             continue
         samples = np.arange(window_start, window_end, dtype=np.int64)
-        distance = np.maximum(start_index - samples, samples - end_index)
-        phase = 1.0 - np.clip(distance / fade, 0.0, 1.0)
+        phase = np.ones(len(samples), dtype=np.float64)
+        left_mask = samples < start_index
+        if np.any(left_mask):
+            phase[left_mask] = 1.0 - np.clip((start_index - samples[left_mask]) / float(fade_in_n), 0.0, 1.0)
+        right_mask = samples > end_index
+        if np.any(right_mask):
+            phase[right_mask] = 1.0 - np.clip((samples[right_mask] - end_index) / float(fade_out_n), 0.0, 1.0)
         delta = ((0.5 - 0.5 * np.cos(np.pi * phase)) * depth).astype(np.float32)
         curve = attenuation if depth < 0.0 else swell
         combine = np.minimum if depth < 0.0 else np.maximum
         combine(curve[window_start:window_end], delta, out=curve[window_start:window_end])
-        applied.append({"type": kind, "start_sec": start_index / sr, "end_sec": end_index / sr,
-                        "depth_db": depth, "fade_ms": fade_ms})
+        entry: Dict[str, Any] = {
+            "type": kind,
+            "start_sec": start_index / sr,
+            "end_sec": end_index / sr,
+            "depth_db": depth,
+            "fade_ms": fade_ms,
+            "fade_in_ms": fade_in_ms,
+            "fade_out_ms": fade_out_ms,
+        }
+        if cue.get("source"):
+            entry["source"] = str(cue["source"])
+        applied.append(entry)
 
     # Attenuation smoothly overrides any swell beneath it, preserving the full drop in the plateau.
     gain_db = attenuation + swell * np.maximum(0.0, 1.0 + attenuation / 18.0)
@@ -361,21 +401,252 @@ def apply_music_cues_envelope(
 def _planned_music_cues(
     pipeline_dir: Path, style_id: Optional[str], packaging: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
-    effective_style = style_id or packaging.get("style_id")
-    if effective_style not in (None, "style_02"):
-        return []
+    """全 24 套风格统一读取 kinetic_stage 或 03b_director_plan.json 的 music_cues（解除 style_02 硬锁）。"""
+    effective_style = str(style_id or packaging.get("style_id") or "").strip() or None
     stage = packaging.get("kinetic_stage") or {}
-    if stage.get("director_source") and isinstance(stage.get("music_cues"), list):
-        return stage["music_cues"]
+    if isinstance(stage, dict) and isinstance(stage.get("music_cues"), list) and (
+        stage.get("director_source") or len(stage["music_cues"]) > 0
+    ):
+        return list(stage["music_cues"])
 
     try:
         plan = read_json(pipeline_dir / "03b_director_plan.json")
     except (OSError, ValueError):
         return []
-    if not isinstance(plan, dict) or plan.get("style_id") not in (None, "style_02"):
+    if not isinstance(plan, dict):
+        return []
+    plan_style = str(plan.get("style_id") or "").strip() or None
+    if plan_style and effective_style and plan_style != effective_style:
         return []
     cues = plan.get("music_cues")
-    return cues if isinstance(cues, list) else []
+    return list(cues) if isinstance(cues, list) else []
+
+
+def _derive_editorial_twist_music_cues(
+    audio_events: Dict[str, Any],
+    existing_cues: List[Dict[str, Any]],
+    total_dur: float,
+) -> List[Dict[str, Any]]:
+    """
+    editorial 模式下，自动读取 03_audio_events.json 中携带 music_silence_drop_hint
+    或 beat_hold_sec >= 0.35 的反转事件，合成反转前短促 BGM 抽真空骤降
+    （-16dB，60ms 平滑下潜与 120ms 平滑抬回）。
+    """
+    if not isinstance(audio_events, dict) or total_dur <= 0.5:
+        return []
+
+    existing_drop_starts: List[float] = []
+    for c in existing_cues or []:
+        if isinstance(c, dict) and c.get("type") == "silence_drop":
+            try:
+                existing_drop_starts.append(float(c["start_sec"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+
+    candidates: List[tuple[float, float]] = []
+    for ev in audio_events.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        hint = bool(ev.get("music_silence_drop_hint"))
+        hold = float(ev.get("beat_hold_sec") or 0.0)
+        if not (hint or hold >= 0.35):
+            continue
+        ev_type = str(ev.get("type") or "")
+        t_ev = float(ev.get("time_sec") or 0.0)
+        eff_hold = min(0.55, max(0.28, hold if hold > 0.0 else 0.40))
+        if ev_type == "pause_start":
+            s_t = max(0.0, t_ev)
+            e_t = min(total_dur, s_t + eff_hold)
+        elif ev_type == "sentence_start":
+            if ev.get("beat_hold_start_sec") is not None:
+                s_t = max(0.0, float(ev["beat_hold_start_sec"]))
+                e_t = min(total_dur, float(ev.get("beat_hold_end_sec") or t_ev))
+            else:
+                e_t = min(total_dur, t_ev)
+                s_t = max(0.0, e_t - eff_hold)
+        else:
+            s_t = max(0.0, t_ev)
+            e_t = min(total_dur, s_t + eff_hold)
+        if e_t - s_t >= 0.16:
+            candidates.append((s_t, e_t))
+
+    for sent in audio_events.get("sentences") or []:
+        if not isinstance(sent, dict):
+            continue
+        hint = bool(sent.get("music_silence_drop_hint"))
+        hold = float(sent.get("beat_hold_sec") or 0.0)
+        if not (hint or hold >= 0.35):
+            continue
+        s_t = max(0.0, float(sent.get("end_sec") or 0.0))
+        eff_hold = min(0.55, max(0.28, hold if hold > 0.0 else float(sent.get("pause_after_sec") or 0.40)))
+        e_t = min(total_dur, s_t + eff_hold)
+        if e_t - s_t >= 0.16:
+            candidates.append((s_t, e_t))
+
+    derived: List[Dict[str, Any]] = []
+    seen_starts = list(existing_drop_starts)
+    for s_t, e_t in sorted(candidates, key=lambda x: x[0]):
+        if any(abs(s_t - prev) < 0.80 for prev in seen_starts):
+            continue
+        seen_starts.append(s_t)
+        derived.append({
+            "type": "silence_drop",
+            "start_sec": round(s_t, 4),
+            "end_sec": round(e_t, 4),
+            "depth_db": -16.0,
+            "fade_in_ms": 60.0,
+            "fade_out_ms": 120.0,
+            "fade_ms": 60.0,
+            "source": "editorial_twist_beat_hold",
+        })
+    return derived
+
+
+def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
+    """
+    B-roll 现场动作声质量过滤：
+    剔除纯直流/准直流偏移、严重削波失真、以及 <120Hz 极低频轰鸣占主导的脏环境声。
+    """
+    a = np.asarray(arr, dtype=np.float32)
+    if a.size == 0 or len(a) < 64:
+        return {
+            "usable": False,
+            "reasons": ["too_short"],
+            "dc_offset": 0.0,
+            "clip_ratio": 0.0,
+            "low_rumble_ratio": 0.0,
+            "ac_rms": 0.0,
+        }
+    mono = a.mean(axis=1).astype(np.float64) if a.ndim == 2 else a.reshape(-1).astype(np.float64)
+    dc_mean = float(np.mean(mono))
+    dc_offset = abs(dc_mean)
+    ac = mono - dc_mean
+    ac_rms = float(np.sqrt(np.mean(ac * ac) + 1e-12))
+    total_pow = float(np.mean(mono * mono) + 1e-12)
+    dc_energy_ratio = (dc_offset * dc_offset) / total_pow
+
+    clip_ratio = float(np.mean(np.abs(a) >= 0.980))
+
+    # 仅取最多前 4 秒进行加窗 FFT 频谱占比评估，兼顾精度与速度
+    seg = ac[: min(len(ac), int(4 * sr))]
+    n_fft = len(seg)
+    if n_fft >= 128 and ac_rms >= 1e-5:
+        win = np.hanning(n_fft)
+        spec = np.fft.rfft(seg * win)
+        mag2 = spec.real * spec.real + spec.imag * spec.imag
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+        valid_mask = freqs >= 5.0
+        total_spec_pow = float(np.sum(mag2[valid_mask])) + 1e-12
+        low_mask = (freqs >= 5.0) & (freqs < 120.0)
+        low_rumble_ratio = float(np.sum(mag2[low_mask])) / total_spec_pow
+    else:
+        low_rumble_ratio = 0.0
+
+    reasons: List[str] = []
+    if dc_offset > 0.12 or ac_rms < 1e-4 or dc_energy_ratio > 0.45:
+        reasons.append("dc_dominant")
+    if clip_ratio > 0.015:
+        reasons.append("clipping_distortion")
+    if low_rumble_ratio > 0.82:
+        reasons.append("low_freq_rumble_dominant")
+
+    return {
+        "usable": len(reasons) == 0,
+        "reasons": reasons,
+        "dc_offset": round(dc_offset, 4),
+        "clip_ratio": round(clip_ratio, 4),
+        "low_rumble_ratio": round(low_rumble_ratio, 4),
+        "ac_rms": round(ac_rms, 5),
+    }
+
+
+def compute_broll_ambient_bridge(
+    clip: Dict[str, Any],
+    total_dur: float,
+    src_total_dur: Optional[float] = None,
+    *,
+    j_lead_sec: float = 0.22,
+    l_tail_sec: float = 0.28,
+) -> Optional[Dict[str, float]]:
+    """
+    计算 B-roll 现场动作声的跨镜头 J/L-cut 声桥延展窗口（0.20–0.30s）：
+    仅在源素材真实余量与时间线 [0, total_dur] 边界内安全延展，绝不越界。
+    """
+    t0 = max(0.0, float(clip.get("timeline_in_sec", 0.0)))
+    t1 = min(float(total_dur), float(clip.get("timeline_out_sec", t0)))
+    base_dur = t1 - t0
+    src_in = max(0.0, float(clip.get("source_in_sec", 0.0)))
+    src_out_raw = float(clip.get("source_out_sec") or 0.0)
+    if src_out_raw > src_in:
+        base_dur = min(base_dur, src_out_raw - src_in)
+    if src_total_dur is not None and src_total_dur > src_in:
+        base_dur = min(base_dur, float(src_total_dur) - src_in)
+    if base_dur < 0.25:
+        return None
+
+    eff_tl_out = min(float(total_dur), t0 + base_dur)
+    eff_src_out = src_in + (eff_tl_out - t0)
+
+    req_j = max(0.20, min(0.25, float(j_lead_sec)))
+    req_l = max(0.25, min(0.30, float(l_tail_sec)))
+
+    j_bridge = min(req_j, src_in, t0)
+    src_tail_avail = max(0.0, float(src_total_dur) - eff_src_out) if (src_total_dur is not None and src_total_dur > eff_src_out) else 0.0
+    tl_tail_avail = max(0.0, float(total_dur) - eff_tl_out)
+    l_bridge = min(req_l, src_tail_avail, tl_tail_avail)
+
+    ext_tl_in = max(0.0, t0 - j_bridge)
+    ext_tl_out = min(float(total_dur), eff_tl_out + l_bridge)
+    ext_src_in = max(0.0, src_in - j_bridge)
+    ext_src_out = eff_src_out + l_bridge
+    if src_total_dur is not None and src_total_dur > 0:
+        ext_src_out = min(float(src_total_dur), ext_src_out)
+    ext_dur = min(ext_tl_out - ext_tl_in, ext_src_out - ext_src_in)
+    if ext_dur < 0.25:
+        return None
+    return {
+        "orig_tl_in": round(t0, 4),
+        "orig_tl_out": round(eff_tl_out, 4),
+        "ext_tl_in": round(ext_tl_in, 4),
+        "ext_tl_out": round(ext_tl_in + ext_dur, 4),
+        "ext_src_in": round(ext_src_in, 4),
+        "ext_src_out": round(ext_src_in + ext_dur, 4),
+        "ext_dur": round(ext_dur, 4),
+        "j_bridge_sec": round(j_bridge, 4),
+        "l_bridge_sec": round(l_bridge, 4),
+    }
+
+
+def _probe_wav_duration_sec(path: Path) -> Optional[float]:
+    if path.suffix.lower() != ".wav" or not path.is_file():
+        return None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            fr = wf.getframerate()
+            nf = wf.getnframes()
+            if fr > 0 and nf > 0:
+                return float(nf) / float(fr)
+    except Exception:
+        return None
+    return None
+
+
+def _bandpass_nat_sound(arr: np.ndarray, sr: int = SR) -> np.ndarray:
+    """对通过质检的现场动作声去除直流偏置并做 150Hz–7500Hz 温和带通以防与人声低频/齿音冲突。"""
+    out = arr.astype(np.float32, copy=True)
+    if out.ndim == 2:
+        out -= np.mean(out, axis=0, keepdims=True).astype(np.float32)
+    else:
+        out -= float(np.mean(out))
+    if len(out) <= 128 or importlib.util.find_spec("scipy") is None:
+        return out
+    try:
+        from scipy.signal import butter, sosfiltfilt
+        hi_hz = min(7500.0, float(sr) * 0.46)
+        sos = butter(3, [150.0, hi_hz], btype="bandpass", fs=float(sr), output="sos")
+        return sosfiltfilt(sos, out.astype(np.float64), axis=0).astype(np.float32)
+    except Exception:
+        return out
 
 
 def _resolve_mix_profile(mix_profile: Optional[str], packaging: Dict[str, Any]) -> str:
@@ -428,6 +699,7 @@ def run_step8(
     packaging = read_json(pkg_p) if pkg_p.is_file() else {}
     eff_mix_profile = _resolve_mix_profile(mix_profile, packaging)
     editorial_mix = eff_mix_profile == "editorial"
+    creative_mode = _load_creative_mode(pipeline_dir)
     # editorial 模式默认目标 -14.5 ± 0.5 LUFS 且真峰 <= -1.0 dBTP
     eff_target_lufs = -14.5 if (editorial_mix and abs(float(target_lufs) - float(TARGET_LUFS)) < 1e-6) else float(target_lufs)
     eff_tp_target = min(-1.0, float(_MASTER_TP_TARGET)) if editorial_mix else float(_MASTER_TP_TARGET)
@@ -457,6 +729,7 @@ def run_step8(
 
     raw_v_arr, _ = load_stereo_wav_np(voice_in)
     noise_floor_db = _estimate_raw_noise_floor_db(pipeline_dir, raw_v_arr)
+    degrad = analyze_speech_degradation(raw_v_arr, SR)
     # 按输入人声活性电平动态确定压缩阈值，避免小声片段压缩不触发或大声过压
     act_samples = raw_v_arr[np.abs(raw_v_arr) > 0.005]
     if len(act_samples) > 100:
@@ -465,12 +738,64 @@ def run_step8(
     else:
         comp_thresh_db = -18.0
 
-    # 仅真实采得有效低静音噪底 (-55dB <= nf <= -28dB) 才启轻量降噪；高于 -28dB 说明无静音采样、绝不误杀持续信号
-    use_denoise = (not is_tts) and (-55.0 <= noise_floor_db <= -28.0)
-    afftdn_nf = max(-55.0, min(-38.0, noise_floor_db - 4.0))
-    denoise_stage = f",afftdn=nf={afftdn_nf:.1f}:tn=0" if use_denoise else ""
+    # 前置接入 neural_speech_enhance（ONNX DeepFilterNet3/GTCRN 或 STFT 维纳去噪+晚期去混响，默认 80% 干湿比）：
+    # 彻底取代过去“噪底 > -28dB 直接跳过 afftdn”的妥协，同时避免对纯数字零静音合成/TTS 信号画蛇添足。
+    trigger_reasons: List[str] = []
+    is_cont_no_pause = bool(degrad.get("continuous_no_pause"))
+    if not is_tts:
+        if degrad["has_high_noise"] or (noise_floor_db > -28.0 and degrad["noise_floor_db"] > -60.0 and not is_cont_no_pause):
+            trigger_reasons.append("high_noise_floor_gt_-28dB")
+        if degrad["has_reverb"]:
+            trigger_reasons.append("reverb_detected")
+        if degrad["has_nonstationary_noise"]:
+            trigger_reasons.append("nonstationary_noise")
+        if (not trigger_reasons) and (degrad["needs_enhance"] or (-55.0 <= noise_floor_db <= -28.0 and degrad["noise_floor_db"] > -60.0 and not is_cont_no_pause)):
+            trigger_reasons.append("moderate_noise_floor")
+
+    use_denoise = bool((not is_tts) and trigger_reasons)
+    voice_enhanced_wav = pipeline_dir / "08_voice_enhanced.wav"
+    voice_for_ffmpeg = voice_in
+    speech_enhance_diag: Dict[str, Any]
+    if use_denoise:
+        try:
+            speech_enhance_diag = enhance_speech_wav(
+                voice_in,
+                voice_enhanced_wav,
+                wet_dry=DEFAULT_WET_DRY,
+                mode="auto",
+                sr=SR,
+            )
+            speech_enhance_diag["trigger_reasons"] = trigger_reasons
+            speech_enhance_diag["degradation"] = degrad
+            if voice_enhanced_wav.is_file():
+                voice_for_ffmpeg = voice_enhanced_wav
+        except Exception as exc:
+            use_denoise = False
+            speech_enhance_diag = {
+                "applied": False,
+                "backend": "bypass",
+                "wet_dry": DEFAULT_WET_DRY,
+                "snr_before_db": degrad["estimated_snr_db"],
+                "snr_after_db": degrad["estimated_snr_db"],
+                "reverb_reduction_db": 0.0,
+                "trigger_reasons": trigger_reasons,
+                "degradation": degrad,
+                "error": str(exc),
+            }
+    else:
+        speech_enhance_diag = {
+            "applied": False,
+            "backend": "bypass",
+            "wet_dry": DEFAULT_WET_DRY,
+            "snr_before_db": degrad["estimated_snr_db"],
+            "snr_after_db": degrad["estimated_snr_db"],
+            "reverb_reduction_db": 0.0,
+            "reason": "tts_source" if is_tts else "clean_digital_signal",
+            "degradation": degrad,
+        }
+
     vocal_chain = (
-        f"highpass=f=80{denoise_stage},"
+        "highpass=f=80,"
         "equalizer=f=240:t=q:w=1.2:g=-2.5,"
         "equalizer=f=3400:t=q:w=1.4:g=2.2,"
         "deesser=i=0.35:m=0.5:f=0.5:s=o,"
@@ -480,7 +805,7 @@ def run_step8(
     voice_clean_wav = pipeline_dir / "08_voice_denoised.wav"
     run_cmd([
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(voice_in),
+        "-i", str(voice_for_ffmpeg),
         "-af", vocal_chain,
         "-ar", str(SR), "-ac", "2", "-acodec", "pcm_s16le",
         str(voice_clean_wav),
@@ -545,7 +870,12 @@ def run_step8(
     t_hops = (np.arange(n_hops, dtype=np.float32) + 0.5) * hop
     duck_factor = np.interp(np.arange(n_samples, dtype=np.float32), t_hops, duck_ctrl).astype(np.float32)
 
+    total_dur_sec = n_samples / float(SR)
     music_cues = _planned_music_cues(pipeline_dir, style_id, packaging)
+    if editorial_mix or creative_mode == "editorial":
+        twist_cues = _derive_editorial_twist_music_cues(audio_events, music_cues, total_dur_sec)
+        if twist_cues:
+            music_cues = list(music_cues) + twist_cues
     bgm_mid, bgm_outer, dual_band_ok = split_bgm_dual_band(bgm_arr, SR)
     if editorial_mix:
         # editorial：250Hz–4kHz 中频温和减法避让，外围低高频少压以保温暖感
@@ -598,9 +928,11 @@ def run_step8(
 
     pre_mix_nosfx = voice_arr * voice_headroom_gain + ducked_bgm
 
-    # B-roll 现场动作同期声轻混（彻底修复 step1 -an 导致旧版抽 media_path 100% 失败的死链：优先从 normalized_wav / ambient_audio_path 抽取）
+    # B-roll 现场动作同期声轻混（支持 0.20–0.30s 跨镜头 J/L-cut 声桥延展 + 脏环境声质量过滤 + 独立 08_nat_sound.wav 分轨）
     broll_ambient_arr = np.zeros_like(voice_arr)
     broll_ambient_mixed_count = 0
+    broll_ambient_bridges: List[Dict[str, Any]] = []
+    broll_ambient_rejected: List[Dict[str, Any]] = []
     edl_p = pipeline_dir / "04_edl.json"
     man_p2 = pipeline_dir / "01_manifest.json"
     wav_by_mp4: Dict[str, str] = {}
@@ -625,30 +957,94 @@ def run_step8(
                         aud_src = str(ac.get("ambient_audio_path") or wav_by_mp4.get(mp_path_str) or "")
                         if not aud_src or not Path(aud_src).is_file():
                             continue
-                        t0 = max(0.0, float(ac.get("timeline_in_sec", 0.0)))
-                        t1 = min(n_samples / float(SR), float(ac.get("timeline_out_sec", t0)))
-                        dur_a = t1 - t0
-                        src_in = max(0.0, float(ac.get("source_in_sec", 0.0)))
-                        src_cap = float(ac.get("source_out_sec") or dur_by_mp4.get(mp_path_str) or 0.0)
-                        if src_cap > src_in:
-                            dur_a = min(dur_a, src_cap - src_in)
-                        if dur_a < 0.25:
+                        aud_src_p = Path(aud_src)
+                        src_total_dur: Optional[float] = None
+                        if mp_path_str and mp_path_str in dur_by_mp4:
+                            src_total_dur = dur_by_mp4[mp_path_str]
+                        elif ac.get("source_duration_sec"):
+                            src_total_dur = float(ac["source_duration_sec"])
+                        else:
+                            src_total_dur = _probe_wav_duration_sec(aud_src_p)
+
+                        bridge = compute_broll_ambient_bridge(
+                            ac,
+                            total_dur_sec,
+                            src_total_dur=src_total_dur,
+                            j_lead_sec=float(ac.get("j_bridge_sec", 0.22)),
+                            l_tail_sec=float(ac.get("l_bridge_sec", 0.28)),
+                        )
+                        if bridge is None:
                             continue
-                        amb_wav = Path(amb_td) / f"amb_{ai:02d}.wav"
-                        res_a = run_cmd([
-                            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                            "-ss", f"{src_in:.4f}", "-t", f"{dur_a:.4f}",
-                            "-i", aud_src,
-                            "-vn", "-af", "highpass=f=150,lowpass=f=7500",
-                            "-ar", str(SR), "-ac", "2", "-acodec", "pcm_s16le",
-                            str(amb_wav),
-                        ], check=False)
-                        if res_a.returncode != 0 or not amb_wav.is_file():
+
+                        ext_src_in = bridge["ext_src_in"]
+                        ext_dur = bridge["ext_dur"]
+                        if aud_src_p.suffix.lower() == ".wav":
+                            full_amb, _ = load_stereo_wav_np(aud_src_p)
+                            if src_total_dur is None and len(full_amb) > 0:
+                                src_total_dur = len(full_amb) / float(SR)
+                                bridge = compute_broll_ambient_bridge(
+                                    ac,
+                                    total_dur_sec,
+                                    src_total_dur=src_total_dur,
+                                    j_lead_sec=float(ac.get("j_bridge_sec", 0.22)),
+                                    l_tail_sec=float(ac.get("l_bridge_sec", 0.28)),
+                                )
+                                if bridge is None:
+                                    continue
+                                ext_src_in = bridge["ext_src_in"]
+                                ext_dur = bridge["ext_dur"]
+                            rs0 = max(0, int(round(ext_src_in * SR)))
+                            rs1 = min(len(full_amb), rs0 + int(round(ext_dur * SR)))
+                            raw_amb = full_amb[rs0:rs1].copy()
+                        else:
+                            amb_raw_wav = Path(amb_td) / f"amb_raw_{ai:02d}.wav"
+                            res_a = run_cmd([
+                                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                                "-ss", f"{ext_src_in:.4f}", "-t", f"{ext_dur:.4f}",
+                                "-i", aud_src,
+                                "-vn",
+                                "-ar", str(SR), "-ac", "2", "-acodec", "pcm_s16le",
+                                str(amb_raw_wav),
+                            ], check=False)
+                            if res_a.returncode != 0 or not amb_raw_wav.is_file():
+                                continue
+                            raw_amb, _ = load_stereo_wav_np(amb_raw_wav)
+
+                        if len(raw_amb) < 128 or float(np.max(np.abs(raw_amb))) < 1e-4:
                             continue
-                        amb_arr, _ = load_stereo_wav_np(amb_wav)
+
+                        # 先在带通前对原始现场声进行质量过滤（剔除纯直流/削波失真/极低频轰鸣占主导脏环境声）
+                        qual = assess_nat_sound_quality(raw_amb, sr=SR)
+                        if not qual["usable"]:
+                            broll_ambient_rejected.append({
+                                "clip_id": str(ac.get("clip_id") or f"amb_{ai:02d}"),
+                                "reasons": qual["reasons"],
+                                "dc_offset": qual["dc_offset"],
+                                "clip_ratio": qual["clip_ratio"],
+                                "low_rumble_ratio": qual["low_rumble_ratio"],
+                            })
+                            continue
+
+                        # 质检合格后再做去直流与 150Hz–7500Hz 带通塑形
+                        if importlib.util.find_spec("scipy") is not None:
+                            amb_arr = _bandpass_nat_sound(raw_amb, sr=SR)
+                        else:
+                            amb_in_wav = Path(amb_td) / f"amb_in_{ai:02d}.wav"
+                            amb_bp_wav = Path(amb_td) / f"amb_bp_{ai:02d}.wav"
+                            save_stereo_wav_np(amb_in_wav, raw_amb, SR)
+                            res_bp = run_cmd([
+                                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                                "-i", str(amb_in_wav),
+                                "-af", "highpass=f=150,lowpass=f=7500",
+                                "-ar", str(SR), "-ac", "2", "-acodec", "pcm_s16le",
+                                str(amb_bp_wav),
+                            ], check=False)
+                            amb_arr = load_stereo_wav_np(amb_bp_wav)[0] if (res_bp.returncode == 0 and amb_bp_wav.is_file()) else _bandpass_nat_sound(raw_amb, sr=SR)
+
                         if len(amb_arr) < 128 or float(np.max(np.abs(amb_arr))) < 1e-4:
                             continue
-                        s_i = int(round(t0 * SR))
+
+                        s_i = max(0, int(round(bridge["ext_tl_in"] * SR)))
                         e_i = min(n_samples, s_i + len(amb_arr))
                         seg_len = e_i - s_i
                         if seg_len < 128:
@@ -660,13 +1056,30 @@ def run_step8(
                         a_seg_rms = float(np.sqrt(np.mean(seg_amb ** 2) + 1e-10))
                         v_ref_rms = max(v_seg_rms, 0.08) if v_seg_rms < 0.015 else v_seg_rms
                         lin_g = min(10.0 ** (gain_db / 20.0), (v_ref_rms * 0.30) / max(1e-5, a_seg_rms))
-                        fade_n = min(int(0.035 * SR), seg_len // 4)
-                        if fade_n > 1:
-                            seg_amb[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[:, None]
-                            seg_amb[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
+
+                        # 跨镜头 J/L-cut 余弦声桥淡入淡出
+                        fade_in_n = min(seg_len // 3, max(int(0.035 * SR), int(round(bridge["j_bridge_sec"] * SR))))
+                        fade_out_n = min(seg_len // 3, max(int(0.035 * SR), int(round(bridge["l_bridge_sec"] * SR))))
+                        if fade_in_n > 1:
+                            t_in = np.linspace(0.0, math.pi, fade_in_n, dtype=np.float32)
+                            seg_amb[:fade_in_n] *= (0.5 * (1.0 - np.cos(t_in)))[:, None]
+                        if fade_out_n > 1:
+                            t_out = np.linspace(0.0, math.pi, fade_out_n, dtype=np.float32)
+                            seg_amb[-fade_out_n:] *= (0.5 * (1.0 + np.cos(t_out)))[:, None]
+
                         broll_ambient_arr[s_i:e_i] += seg_amb * lin_g
                         pre_mix_nosfx[s_i:e_i] += seg_amb * lin_g
                         broll_ambient_mixed_count += 1
+                        broll_ambient_bridges.append({
+                            "clip_id": str(ac.get("clip_id") or f"amb_{ai:02d}"),
+                            "orig_tl_in": bridge["orig_tl_in"],
+                            "orig_tl_out": bridge["orig_tl_out"],
+                            "ext_tl_in": round(s_i / float(SR), 4),
+                            "ext_tl_out": round(e_i / float(SR), 4),
+                            "j_bridge_sec": bridge["j_bridge_sec"],
+                            "l_bridge_sec": bridge["l_bridge_sec"],
+                            "gain_db": round(20.0 * math.log10(max(1e-6, lin_g)), 2),
+                        })
         except Exception:
             pass
 
@@ -823,13 +1236,15 @@ def run_step8(
             cur_gain_db = max(-24.0, min(24.0, cur_gain_db))
             metrics = _render_master_pair(cur_gain_db)
 
-    # 同步导出三轨分离分轨 (人声规范母带 + 已闪避定电平 BGM含现场动作声 + 定电平 SFX)
-    # 统一采用与母带 alimiter 一致的 eff_limiter_lim 峰值上限，保证三轨求和真峰值不越线
+    # 同步导出严格正交四轨分离分轨 (人声母带 + 纯净已闪避 BGM + 独立 Nat Sound 现场声 + SFX)，
+    # 供 OTIO/NLE 多轨零双计叠放；主母带 08_mixed_master.wav 仍经 pre_mix_nosfx 完整保留现场声。
+    # 统一采用与母带 alimiter 一致的 eff_limiter_lim 峰值上限，保证四轨总线求和真峰值不越线。
     final_scale = 10.0 ** (cur_gain_db / 20.0)
     v_stem_raw = voice_arr * voice_headroom_gain * final_scale
-    b_stem_raw = (ducked_bgm + broll_ambient_arr) * final_scale
+    b_stem_raw = ducked_bgm * final_scale
+    nat_stem_raw = broll_ambient_arr * final_scale
     s_stem_raw = sfx_arr * sfx_headroom_gain * final_scale
-    bus_raw = v_stem_raw + b_stem_raw + s_stem_raw
+    bus_raw = v_stem_raw + b_stem_raw + nat_stem_raw + s_stem_raw
     if n_samples > 0:
         win_n = max(64, int(0.020 * SR))
         n_blocks = max(1, (n_samples + win_n - 1) // win_n)
@@ -854,9 +1269,11 @@ def run_step8(
         bus_safe_scale = 1.0
     voice_master_path = pipeline_dir / "08_voice_master.wav"
     bgm_ducked_path = pipeline_dir / "08_bgm_ducked.wav"
+    nat_sound_path = pipeline_dir / "08_nat_sound.wav"
     sfx_master_path = pipeline_dir / "08_sfx_master.wav"
     save_stereo_wav_np(voice_master_path, v_stem_raw * stem_gain_curve, SR)
     save_stereo_wav_np(bgm_ducked_path, b_stem_raw * stem_gain_curve, SR)
+    save_stereo_wav_np(nat_sound_path, nat_stem_raw * stem_gain_curve, SR)
     save_stereo_wav_np(sfx_master_path, s_stem_raw * stem_gain_curve, SR)
 
     # 使用 common 唯一权威函数 compute_sfx_band_windows 持久化全量 SFX 基准，供 #20 复验
@@ -872,6 +1289,7 @@ def run_step8(
     pre_mix_nosfx_wav.unlink(missing_ok=True)
     pre_mix_wav.unlink(missing_ok=True)
     voice_clean_wav.unlink(missing_ok=True)
+    voice_enhanced_wav.unlink(missing_ok=True)
 
     master_arr, _ = load_stereo_wav_np(master_wav)
     mono_phase_corr = compute_mono_phase_correlation(master_arr)
@@ -879,10 +1297,13 @@ def run_step8(
     out_metrics = {
         "step": "08_mix_audio",
         "mix_profile": eff_mix_profile,
+        "creative_mode": creative_mode,
         "master_wav": str(master_wav.resolve()),
         "stem_nosfx_wav": str(stem_nosfx_wav.resolve()),
         "voice_master_wav": str(voice_master_path.resolve()),
         "bgm_ducked_wav": str(bgm_ducked_path.resolve()),
+        "nat_sound_wav": str(nat_sound_path.resolve()),
+        "nat_sound_has_signal": bool(broll_ambient_mixed_count > 0),
         "sfx_master_wav": str(sfx_master_path.resolve()),
         "target_lufs": eff_target_lufs,
         "master_gain_db": round(cur_gain_db, 2),
@@ -896,6 +1317,7 @@ def run_step8(
         "vocal_broadcast_chain": True,
         "dual_band_ducking": dual_band_ok,
         "voice_denoised": bool(use_denoise),
+        "speech_enhance": speech_enhance_diag,
         "bgm_ducking_applied": True,
         "bgm_ref_norm_gain_db": bgm_ref_norm_gain_db,
         "bgm_fade_in_sec": bgm_fade_in_sec,
@@ -903,12 +1325,15 @@ def run_step8(
         "sfx_max_lift_scale": round(sfx_max_lift_scale, 3),
         "music_cue_metrics": music_cue_metrics,
         "broll_ambient_mixed_count": broll_ambient_mixed_count,
+        "broll_ambient_bridges": broll_ambient_bridges,
+        "broll_ambient_rejected": broll_ambient_rejected,
         "offmic_bleed_suppressed_count": len(offmic_bleed_hits),
         "offmic_bleed_hits": offmic_bleed_hits,
         "stem_bus_safe_scale": round(bus_safe_scale, 4),
         "duration_sec": round(n_samples / float(SR), 4),
     }
     write_json(pipeline_dir / "08_mix_metrics.json", out_metrics)
+    write_json(pipeline_dir / "08_mix_report.json", out_metrics)
 
     from compliance_guard import build_asset_license_manifest
     build_asset_license_manifest(pipeline_dir, out_dir=out_dir, licenses_path=licenses_path)

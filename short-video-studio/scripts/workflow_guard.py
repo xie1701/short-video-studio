@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import inspect
+import json
 import math
 import re
 import secrets
@@ -26,7 +28,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -72,6 +74,22 @@ USER_TYPES = (
 )
 BUDGET = 3
 LOCK_FILENAME = "approval_lock.json"
+MULTIMODAL_AUDIT_FILENAME = "10_multimodal_audit.json"
+MULTIMODAL_AUDIT_PREVIEW_FILENAME = "10_audit_preview.mp4"
+MULTIMODAL_REDLINE_KEYS: Tuple[str, ...] = (
+    "same_scene_consistency",
+    "lip_sync_authenticity",
+    "text_visual_emotion_match",
+    "frame_cleanliness",
+    "pacing_matches_theme",
+)
+MULTIMODAL_REDLINE_LABELS: Dict[str, str] = {
+    "same_scene_consistency": "同场一致性",
+    "lip_sync_authenticity": "真假口型检查",
+    "text_visual_emotion_match": "文图与情绪匹配",
+    "frame_cleanliness": "画面干净度",
+    "pacing_matches_theme": "节奏匹配主题",
+}
 
 TEMP_SUBDIRS = (
     "_render_final",
@@ -155,6 +173,7 @@ DELIVERABLE_SYNC_FILES = (
     "10_action_strips.jpg",
     "10_audit_preview.mp4",
     "10_multimodal_audit.md",
+    "10_multimodal_audit.json",
     "10_code_verify_evidence.json",
     "00_code_spec.json",
     "SPEC.md",
@@ -331,6 +350,10 @@ def write_confirm_plan_doc(
     mf = read_json(pipeline_dir / "01_manifest.json") if (pipeline_dir / "01_manifest.json").is_file() else {}
     tr = read_json(pipeline_dir / "02_transcript.json") if (pipeline_dir / "02_transcript.json").is_file() else {}
     inv = read_json(pipeline_dir / "00_inventory.json") if (pipeline_dir / "00_inventory.json").is_file() else {}
+    _ri_p = pipeline_dir / "00_raw_intel.json"
+    _ri_doc = read_json(_ri_p) if _ri_p.is_file() else None
+    _track = str((_ri_doc or {}).get("track") or "store")
+    style_label = _safe_style_label(style_id, _track)
 
     items = mf.get("items") or inv.get("clips") or []
     aroll_items = [x for x in items if x.get("role") == "a_roll" and x.get("video_grade", "usable") != "ng" and x.get("usable", True) is not False]
@@ -364,7 +387,7 @@ def write_confirm_plan_doc(
         f"- **真人出镜口播素材**：{len(aroll_items)} 段",
         f"- **实拍空镜/特写素材**：{len(broll_items)} 段",
         f"- **已拦截/标记作废镜头**：{len(ng_items)} 段（不会进入成片）",
-        f"- **本次默认采用画面风格**：`{style_id}`（可随时要求更换其他款式）",
+        f"- **本次默认采用画面风格**：{style_label}（可随时要求更换其他款式）",
         f"- **预计开剪后耗时**：**{eta_summary.get('eta_cn', '约 1～2 分钟')}**（{eta_summary.get('note', '含声音修顺、配画面、字幕与导出')}）",
         (f"- **文案口径**：Agent 已按「去口癖、合并半句、不改事实」整理过，共 **{len(polished_lines)} 句**"
          f"（原始逐字稿 {len(tr.get('segments') or [])} 句），说满 **{final_doc.get('total_dur', 0):.0f} 秒**"
@@ -416,18 +439,24 @@ def write_confirm_plan_doc(
         for ln in polished_lines:
             t_ln = str(ln.get("text") or "").strip()
             if t_ln:
-                lint_items.append({"text": t_ln, "say": t_ln})
+                rec_ln: Dict[str, Any] = {"text": t_ln, "say": t_ln}
+                if ln.get("dur") is not None:
+                    rec_ln["dur"] = ln.get("dur")
+                lint_items.append(rec_ln)
     else:
         for seg in raw_segs:
             t_seg = str(seg.get("text") or "").strip()
             if t_seg:
-                lint_items.append({"text": t_seg, "say": t_seg})
+                rec_seg: Dict[str, Any] = {"text": t_seg, "say": t_seg}
+                if seg.get("start_sec") is not None:
+                    rec_seg["start_sec"] = seg.get("start_sec")
+                if seg.get("end_sec") is not None:
+                    rec_seg["end_sec"] = seg.get("end_sec")
+                lint_items.append(rec_seg)
     lint_issues: List[Dict[str, Any]] = []
     if lint_items:
         try:
             from raw_intel_ingest import lint_script as _lint_script
-            _ri_p = pipeline_dir / "00_raw_intel.json"
-            _ri_doc = read_json(_ri_p) if _ri_p.is_file() else None
             _lint_res = _lint_script(lint_items, raw_intel=_ri_doc)
             lint_issues = list(_lint_res.get("issues") or [])
         except Exception:
@@ -443,6 +472,25 @@ def write_confirm_plan_doc(
             msg_s = str(iss.get("message") or "")
             lines.append(f"- ⚠️ 第 {ln_no} 句「{txt_s}」：{msg_s}")
         next_sec += 1
+
+    # 一手实证与开头兑现自检 + 节奏与时长止损建议（有 00_raw_intel.json 或检出干瘪/注水/空话风险时展示）
+    inv_for_pacing = inv if inv.get("clips") else (mf if mf.get("items") else None)
+    from raw_intel_ingest import render_confirm_plan_intel_sections as _render_intel_sections
+    extra_intel_lines, next_sec, _ = _render_intel_sections(
+        start_sec_no=next_sec,
+        raw_intel=_ri_doc,
+        script_items=lint_items,
+        inventory=inv_for_pacing,
+        track=_track,
+    )
+    if extra_intel_lines:
+        try:
+            from plan_account_calendar import validate_plain_cn as _validate_plain_cn
+        except ImportError:
+            _validate_plain_cn = None
+        if _validate_plain_cn is not None:
+            _validate_plain_cn("\n".join(extra_intel_lines), "00_confirm_plan.md 一手实证与时长止损小节")
+        lines.extend(extra_intel_lines)
 
     lines.extend([
         "",
@@ -595,11 +643,238 @@ def verify_lock(pipeline_dir: Path) -> Tuple[int, str, Dict[str, Any]]:
     return 0, f"方案锁有效 (sha={cur[:12]}, 锁定于 {st.get('locked_at')})", st
 
 
+def _normalize_multimodal_redlines(raw_redlines: Any) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """校验并规范化 5 条多模态审片红线：每项必须含 passed(bool)、note(str)、evidence_timestamps(list)。"""
+    errors: List[str] = []
+    mapped: Dict[str, Any] = {}
+    if isinstance(raw_redlines, dict):
+        mapped = dict(raw_redlines)
+    elif isinstance(raw_redlines, list):
+        for idx, item in enumerate(raw_redlines):
+            if not isinstance(item, dict):
+                errors.append(f"redlines[{idx}] 必须为对象")
+                continue
+            key = str(item.get("key") or item.get("id") or "").strip()
+            if not key and idx < len(MULTIMODAL_REDLINE_KEYS):
+                key = MULTIMODAL_REDLINE_KEYS[idx]
+            if key:
+                mapped[key] = item
+    else:
+        return {}, ["redlines 必须为包含 5 条红线的 JSON 对象"]
+
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for key in MULTIMODAL_REDLINE_KEYS:
+        lbl = MULTIMODAL_REDLINE_LABELS.get(key, key)
+        if key not in mapped:
+            errors.append(f"缺少红线项：{lbl}[{key}]")
+            continue
+        entry = mapped[key]
+        if not isinstance(entry, dict):
+            errors.append(f"红线项 {lbl}[{key}] 必须为对象")
+            continue
+        passed_val = entry.get("passed")
+        if type(passed_val) is not bool:
+            errors.append(f"红线项 {lbl}[{key}] 的 passed 必须为布尔值")
+            continue
+        note_val = entry.get("note")
+        if not isinstance(note_val, str):
+            errors.append(f"红线项 {lbl}[{key}] 的 note 必须为字符串")
+            continue
+        ts_val = entry.get("evidence_timestamps")
+        if not isinstance(ts_val, list):
+            errors.append(f"红线项 {lbl}[{key}] 的 evidence_timestamps 必须为列表")
+            continue
+        normalized[key] = {
+            "passed": passed_val,
+            "note": note_val.strip(),
+            "evidence_timestamps": list(ts_val),
+        }
+    return normalized, errors
+
+
+def record_multimodal_audit(
+    pipeline_dir: Path,
+    *,
+    auditor: str,
+    redlines: Any,
+    preview_mp4: Optional[str] = None,
+    output_final_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """落盘结构化整片音画审片回执 10_multimodal_audit.json（绑定成片 SHA-256 与 5 条红线）。"""
+    pipeline_dir = Path(pipeline_dir)
+    pipeline_dir.mkdir(parents=True, exist_ok=True)
+    auditor_clean = str(auditor or "").strip()
+    if not auditor_clean:
+        raise ValueError("auditor 不能为空，请填写审片模型或审片人标识。")
+
+    final_mp4 = pipeline_dir / "output_final.mp4"
+    if output_final_sha256 and str(output_final_sha256).strip():
+        final_sha = str(output_final_sha256).strip()
+    else:
+        if not final_mp4.is_file():
+            raise FileNotFoundError(f"缺少 {final_mp4.name}，无法绑定审片指纹。")
+        final_sha = sha256_file(final_mp4)
+
+    preview_name = str(preview_mp4 or MULTIMODAL_AUDIT_PREVIEW_FILENAME).strip() or MULTIMODAL_AUDIT_PREVIEW_FILENAME
+    preview_path = Path(preview_name)
+    preview_cand = preview_path if preview_path.is_absolute() else (pipeline_dir / preview_path)
+    preview_sha = sha256_file(preview_cand) if preview_cand.is_file() else None
+
+    normalized, errors = _normalize_multimodal_redlines(redlines)
+    if errors:
+        raise ValueError("多模态审片 5 条红线校验失败：" + "；".join(errors))
+
+    all_passed = all(normalized[k]["passed"] is True for k in MULTIMODAL_REDLINE_KEYS)
+    payload: Dict[str, Any] = {
+        "version": 1,
+        "audited_at": _now_iso(),
+        "output_final_sha256": final_sha,
+        "preview_mp4": preview_name,
+        "preview_mp4_sha256": preview_sha,
+        "auditor": auditor_clean,
+        "all_passed": all_passed,
+        "redlines": normalized,
+    }
+    write_json(pipeline_dir / MULTIMODAL_AUDIT_FILENAME, payload)
+    return payload
+
+
+def validate_multimodal_audit(
+    pipeline_dir: Path,
+    expected_final_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """核验 10_multimodal_audit.json 存在性、output_final_sha256 一致性与 5 条红线全绿。"""
+    pipeline_dir = Path(pipeline_dir)
+    audit_p = pipeline_dir / MULTIMODAL_AUDIT_FILENAME
+    if not audit_p.is_file():
+        return {
+            "passed": False,
+            "errors": [
+                f"缺少结构化整片审片回执 {MULTIMODAL_AUDIT_FILENAME}，"
+                "请先完整观看 10_audit_preview.mp4 并运行 workflow_guard.py record-audit"
+            ],
+            "audit": None,
+            "path": str(audit_p),
+        }
+    try:
+        audit = read_json(audit_p)
+    except Exception as exc:
+        return {
+            "passed": False,
+            "errors": [f"{MULTIMODAL_AUDIT_FILENAME} 读取或解析失败：{exc}"],
+            "audit": None,
+            "path": str(audit_p),
+        }
+    if not isinstance(audit, dict):
+        return {
+            "passed": False,
+            "errors": [f"{MULTIMODAL_AUDIT_FILENAME} 内容必须是 JSON 对象"],
+            "audit": None,
+            "path": str(audit_p),
+        }
+
+    errors: List[str] = []
+    recorded_sha = str(audit.get("output_final_sha256") or "").strip()
+    if not recorded_sha:
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 output_final_sha256")
+    else:
+        expected_sha = str(expected_final_sha256 or "").strip()
+        if not expected_sha and (pipeline_dir / "output_final.mp4").is_file():
+            expected_sha = sha256_file(pipeline_dir / "output_final.mp4")
+        if expected_sha and recorded_sha != expected_sha:
+            errors.append(
+                f"审片回执成片指纹不匹配（audit={recorded_sha[:12]} != final={expected_sha[:12]}），"
+                "成片已变化，请重新完整看片并 record-audit"
+            )
+
+    if not str(audit.get("preview_mp4") or "").strip():
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 preview_mp4")
+    if not str(audit.get("auditor") or "").strip():
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 缺少 auditor")
+
+    normalized, redline_errors = _normalize_multimodal_redlines(audit.get("redlines"))
+    errors.extend(redline_errors)
+    if not redline_errors:
+        for key in MULTIMODAL_REDLINE_KEYS:
+            item = normalized[key]
+            if item["passed"] is not True:
+                lbl = MULTIMODAL_REDLINE_LABELS.get(key, key)
+                note_s = f"（{item['note']}）" if item.get("note") else ""
+                errors.append(f"红线未通过：{lbl}[{key}]{note_s}")
+
+    if audit.get("all_passed") is False and not any("红线未通过" in e for e in errors):
+        errors.append(f"{MULTIMODAL_AUDIT_FILENAME} 标记 all_passed=False")
+
+    return {
+        "passed": len(errors) == 0,
+        "errors": errors,
+        "audit": audit,
+        "path": str(audit_p),
+    }
+
+
+def _parse_cli_redline_entry(raw: str) -> Tuple[str, Dict[str, Any]]:
+    """解析 CLI 单条红线参数：key=pass|note|00:00,00:12（支持 pass/fail/true/false）。"""
+    text = str(raw or "").strip()
+    if "=" not in text:
+        raise ValueError(f"--redline 格式错误（需 key=pass|note|t1,t2）：{raw}")
+    key, rhs = text.split("=", 1)
+    key = key.strip()
+    if key not in MULTIMODAL_REDLINE_KEYS:
+        raise ValueError(f"未知红线键 {key!r}，可选：{', '.join(MULTIMODAL_REDLINE_KEYS)}")
+    parts = rhs.split("|", 2)
+    status_raw = parts[0].strip().lower()
+    if status_raw in ("pass", "passed", "true", "yes", "1"):
+        passed = True
+    elif status_raw in ("fail", "failed", "false", "no", "0"):
+        passed = False
+    else:
+        raise ValueError(f"红线 {key} 状态必须为 pass/fail/true/false，收到：{parts[0]!r}")
+    note = parts[1].strip() if len(parts) >= 2 else ""
+    ts_list = [t.strip() for t in parts[2].split(",") if t.strip()] if len(parts) >= 3 else []
+    return key, {"passed": passed, "note": note, "evidence_timestamps": ts_list}
+
+
+def _load_cli_redlines(redlines_json: str, redline_entries: List[str]) -> Dict[str, Dict[str, Any]]:
+    """汇总 --redlines-json（文件路径或内联 JSON）与 --redline 命令行逐条覆盖。"""
+    merged: Dict[str, Any] = {}
+    raw_src = str(redlines_json or "").strip()
+    if raw_src:
+        if raw_src.startswith("{") or raw_src.startswith("["):
+            parsed = json.loads(raw_src)
+        else:
+            cand_path = Path(raw_src)
+            if not cand_path.is_file():
+                raise FileNotFoundError(f"找不到 --redlines-json 文件：{cand_path}")
+            parsed = read_json(cand_path)
+        if isinstance(parsed, dict) and isinstance(parsed.get("redlines"), (dict, list)):
+            parsed = parsed["redlines"]
+        if isinstance(parsed, dict):
+            merged.update(parsed)
+        elif isinstance(parsed, list):
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, dict):
+                    raise ValueError(f"--redlines-json 第 {idx} 项必须为对象")
+                key = str(item.get("key") or item.get("id") or "").strip()
+                if not key and idx < len(MULTIMODAL_REDLINE_KEYS):
+                    key = MULTIMODAL_REDLINE_KEYS[idx]
+                if not key:
+                    raise ValueError(f"--redlines-json 第 {idx} 项缺少 key/id")
+                merged[key] = item
+        else:
+            raise ValueError("--redlines-json 必须指向 JSON 对象或包含 redlines 的文件")
+    for entry in redline_entries or []:
+        k, v = _parse_cli_redline_entry(entry)
+        merged[k] = v
+    return merged
+
+
 def approve_final(
     pipeline_dir: Path,
     note: str = "",
     reviewed_checks: tuple[str, ...] = (),
     out_dir: Optional[Path] = None,
+    require_multimodal_audit: Optional[bool] = None,
 ) -> Dict[str, Any]:
     qa_p = pipeline_dir / "10_qa_report.json"
     if not qa_p.is_file():
@@ -636,6 +911,22 @@ def approve_final(
         raise RuntimeError(f"当前 EDL/字幕/包装/音色方案已被修改 (sha={cur_digest[:12]} != 锁={st['plan_sha256'][:12]})，请先重新渲染并质检。")
     if st.get("output_final_sha256") and st["output_final_sha256"] != cur_mp4_sha:
         raise RuntimeError("output_final.mp4 与锁定指纹不一致，禁止人工签字。")
+
+    audit_preview_p = pipeline_dir / MULTIMODAL_AUDIT_PREVIEW_FILENAME
+    need_multimodal_audit = (
+        bool(require_multimodal_audit)
+        if require_multimodal_audit is not None
+        else audit_preview_p.is_file()
+    )
+    audit_report: Optional[Dict[str, Any]] = None
+    if need_multimodal_audit:
+        audit_res = validate_multimodal_audit(pipeline_dir, expected_final_sha256=cur_mp4_sha)
+        if not audit_res["passed"]:
+            raise RuntimeError(
+                "多模态整片审片硬门禁未通过，禁止终审签字：" + "；".join(audit_res["errors"])
+            )
+        audit_report = audit_res["audit"]
+
     if not st.get("plan_sha256"):
         st["plan_sha256"] = cur_digest
         st["locked_at"] = _now_iso()
@@ -647,6 +938,9 @@ def approve_final(
     st["reviewed_checks"] = sorted(set(reviewed_checks))
     st["export_mode"] = qa.get("export_mode", "auto")
     st["required_package_hashes"] = qa.get("required_package_hashes", {})
+    if audit_report is not None:
+        st["multimodal_audit_passed"] = True
+        st["multimodal_auditor"] = audit_report.get("auditor")
     write_json(pipeline_dir / LOCK_FILENAME, st)
 
     qa["approval_status"] = "APPROVED"
@@ -690,6 +984,10 @@ def approve_final(
         if md_p.is_file():
             shutil.copy2(md_p, target_out / "10_qa_report.md")
         updated_out_docs: List[str] = []
+        audit_json_src = pipeline_dir / MULTIMODAL_AUDIT_FILENAME
+        if audit_json_src.is_file():
+            shutil.copy2(audit_json_src, target_out / MULTIMODAL_AUDIT_FILENAME)
+            updated_out_docs.append(MULTIMODAL_AUDIT_FILENAME)
         for prog_fn in ("00_progress_card.json", "00_进度看板.md"):
             prog_src = pipeline_dir / prog_fn
             if prog_src.is_file():
@@ -720,7 +1018,7 @@ def approve_final(
             files_map = receipt.setdefault("files", {})
             for doc_name in updated_out_docs:
                 out_doc_p = target_out / doc_name
-                if out_doc_p.is_file() and doc_name in files_map:
+                if out_doc_p.is_file() and (doc_name in files_map or doc_name == MULTIMODAL_AUDIT_FILENAME):
                     files_map[doc_name] = sha256_file(out_doc_p)
             write_json(receipt_p, receipt)
     return st
@@ -893,6 +1191,108 @@ def _analyze_video_profile(video_path: Path, tmp_dir: Path, tag: str) -> Dict[st
     }
 
 
+def generate_blind_review_page(
+    ref_mp4: Optional[Any] = None,
+    out_mp4: Optional[Any] = None,
+    out_dir: Optional[Any] = None,
+    contrast_mp4: Optional[Any] = None,
+    *,
+    candidates: Optional[List[Dict[str, Any]]] = None,
+    title: str = "同素材双盲品质对战",
+    topic_hint: str = "",
+    reference_facts: Optional[List[str]] = None,
+    concrete_proof_keywords: Optional[List[str]] = None,
+    seed: Optional[int] = None,
+    media_mode: str = "auto",
+    write_legacy_aliases: bool = True,
+) -> Dict[str, Any]:
+    """
+    生成同素材匿名乱序 ABX 双盲品质对战页（默认委派至 blind_abx_elo.build_blind_abx_package）。
+    完全向后兼容旧式调用：
+    - generate_blind_review_page(ref_mp4, out_mp4, out_dir, contrast_mp4=...)
+    - generate_blind_review_page(candidates, out_dir, ...)
+    - generate_blind_review_page(out_dir=..., candidates=[...], ...)
+    """
+    from blind_abx_elo import build_blind_abx_package
+
+    eff_candidates = candidates
+    eff_out_dir = out_dir
+
+    # 兼容位置参数 (candidates, out_dir)
+    if isinstance(ref_mp4, (list, tuple)) and eff_candidates is None:
+        eff_candidates = list(ref_mp4)
+        if eff_out_dir is None and out_mp4 is not None:
+            eff_out_dir = out_mp4
+        ref_mp4 = None
+        out_mp4 = None
+
+    if eff_out_dir is None:
+        raise ValueError("generate_blind_review_page 缺少 out_dir 参数。")
+    target_dir = Path(eff_out_dir)
+
+    if eff_candidates is None:
+        if ref_mp4 is None or out_mp4 is None:
+            raise ValueError("必须提供 candidates 列表，或同时提供 ref_mp4 与 out_mp4。")
+        ref_p = Path(ref_mp4)
+        out_p = Path(out_mp4)
+        eff_candidates = [
+            {
+                "arm_id": "reference_style",
+                "role": "human_anchor",
+                "display_name": "参考风格原片 (Reference)",
+                "video_path": str(ref_p),
+            },
+            {
+                "arm_id": "candidate_ours",
+                "role": "candidate",
+                "display_name": "我方复刻成片 (Ours)",
+                "video_path": str(out_p),
+            },
+        ]
+        if contrast_mp4 is not None and Path(contrast_mp4).is_file():
+            eff_candidates.append({
+                "arm_id": "contrast_baseline",
+                "role": "baseline",
+                "display_name": "异风格对照组 (Contrast)",
+                "video_path": str(Path(contrast_mp4)),
+            })
+
+    pkg = build_blind_abx_package(
+        eff_candidates,
+        target_dir,
+        seed=seed,
+        title=title,
+        topic_hint=topic_hint,
+        reference_facts=reference_facts,
+        concrete_proof_keywords=concrete_proof_keywords,
+        media_mode=media_mode,
+    )
+
+    if write_legacy_aliases:
+        legacy_html_path = target_dir / "replication_blind_test.html"
+        legacy_html_path.write_text(
+            Path(pkg["html_path"]).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        answer_mapping: Dict[str, Dict[str, str]] = {}
+        for slot_char, info in (pkg["blind_key"].get("slots") or {}).items():
+            answer_mapping[slot_char] = {
+                "role": str(info.get("display_name") or info.get("role") or ""),
+                "arm_id": str(info.get("arm_id") or ""),
+                "filename": str(info.get("source_filename") or ""),
+            }
+        legacy_key_path = target_dir / "blind_test_answer_key.json"
+        write_json(legacy_key_path, {
+            "created_at": pkg["blind_key"].get("created_at") or _now_iso(),
+            "arena_id": pkg["arena_id"],
+            "mapping": answer_mapping,
+        })
+        pkg["legacy_html_path"] = str(legacy_html_path)
+        pkg["legacy_key_path"] = str(legacy_key_path)
+
+    return pkg
+
+
 def run_replication_diff(
     ref_mp4: Path,
     out_mp4: Path,
@@ -974,65 +1374,22 @@ def run_replication_diff(
         md_lines.append(f"| {d['display_dim']} | {d['ref']} | {d['out']} | {d['tol']} | {'✅' if d['ok'] else '⚠️'} |")
     (out_dir / "replication_diff.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # 3. 乱序 A/B/C 风格盲测 HTML 页（使用真随机洗牌并将答案分离存至独立 answer_key JSON，绝不内嵌剧透）
-    samples = [("参考风格原片 (Reference)", ref_mp4), ("我方复刻成片 (Ours)", out_mp4)]
-    if contrast_mp4 and contrast_mp4.is_file():
-        samples.append(("异风格对照组 (Contrast)", contrast_mp4))
-    secrets.SystemRandom().shuffle(samples)
-
-    cards_html = []
-    answer_mapping: Dict[str, Dict[str, str]] = {}
-    for label_char, (role_name, vp) in zip(("A", "B", "C"), samples):
-        cards_html.append(
-            f'<div class="card"><h3>样片 {label_char}</h3>'
-            f'<video controls playsinline src="{html.escape(vp.resolve().as_uri())}"></video>'
-            f'<label>风格相似度 (1-5)：<input type="range" class="blind-score" data-label="{label_char}" min="1" max="5" value="4" '
-            f'oninput="this.nextElementSibling.textContent=this.value"><span>4</span></label></div>'
-        )
-        answer_mapping[label_char] = {"role": role_name, "filename": vp.name}
-
-    write_json(out_dir / "blind_test_answer_key.json", {
-        "created_at": _now_iso(),
-        "mapping": answer_mapping,
-    })
-
-    blind_html = f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<title>风格复刻乱序盲测页 (Blind A/B/C Test)</title>
-<style>
-  body {{ font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 24px; }}
-  .grid {{ display: flex; gap: 20px; flex-wrap: wrap; }}
-  .card {{ background: #1e293b; padding: 16px; border-radius: 14px; width: 300px; border: 1px solid #334155; }}
-  video {{ width: 100%; border-radius: 10px; background: #000; }}
-  button {{ margin-top: 16px; background: #38bdf8; color: #0f172a; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; cursor: pointer; }}
-  .hint {{ margin-top: 16px; color: #94a3b8; font-size: 13px; }}
-</style>
-</head>
-<body>
-  <h2>风格复刻乱序盲测 (请凭直觉判断哪两条气质同源)</h2>
-  <div class="grid">{''.join(cards_html)}</div>
-  <button type="button" onclick="exportBlindJson()">导出盲测结果 JSON</button>
-  <p class="hint">注：为保证双盲客观性，本页不含任何标签剧透。完成打分并导出 JSON 后，可打开同目录 <code>blind_test_answer_key.json</code> 核对真相。</p>
-  <script>
-    function exportBlindJson() {{
-      const scores = Array.from(document.querySelectorAll('.blind-score')).map(el => ({{
-        sample: el.dataset.label,
-        similarity_score: Number(el.value)
-      }}));
-      const payload = {{ exported_at: new Date().toISOString(), scores }};
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'blind_test_results.json';
-      a.click();
-    }}
-  </script>
-</body>
-</html>
-"""
-    (out_dir / "replication_blind_test.html").write_text(blind_html, encoding="utf-8")
+    # 3. 同素材匿名乱序 ABX 双盲对战页（委派至 blind_abx_elo，并兼容写出 replication_blind_test.html / blind_test_answer_key.json）
+    blind_pkg = generate_blind_review_page(
+        ref_mp4,
+        out_mp4,
+        out_dir,
+        contrast_mp4=contrast_mp4,
+        title="风格复刻与同素材双盲品质对战",
+        write_legacy_aliases=True,
+    )
+    report["blind_abx"] = {
+        "arena_id": blind_pkg["arena_id"],
+        "html_filename": Path(blind_pkg["html_path"]).name,
+        "key_filename": Path(blind_pkg["key_path"]).name,
+        "legacy_html_filename": "replication_blind_test.html",
+        "legacy_key_filename": "blind_test_answer_key.json",
+    }
     return report
 
 
@@ -1411,6 +1768,36 @@ def _safe_style_label(style_id: str, track: str) -> str:
     return "门店实在实景款" if track == "store" else "个人清亮口播款"
 
 
+def _audit_style_lock_with_applied_mode(
+    audit_fn: Callable[..., Dict[str, Any]],
+    pipeline_dir: Path,
+) -> Dict[str, Any]:
+    """从 style_spectrum_applied.json 读取 creative_mode，并通过签名探测安全透传给 style_lock。"""
+    creative_mode: Optional[str] = None
+    applied_p = Path(pipeline_dir) / "style_spectrum_applied.json"
+    if applied_p.is_file():
+        try:
+            applied_doc = read_json(applied_p)
+            raw_cm = str((applied_doc or {}).get("creative_mode") or "").strip().lower()
+            if raw_cm in ("editorial", "replica"):
+                creative_mode = raw_cm
+        except Exception:
+            creative_mode = None
+    if creative_mode is not None:
+        try:
+            sig = inspect.signature(audit_fn)
+            params = sig.parameters
+            accepts_kw = (
+                "creative_mode" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return audit_fn(pipeline_dir, creative_mode=creative_mode)
+    return audit_fn(pipeline_dir)
+
+
 def render_progress_card(
     pipeline_dir: Path,
     user_type: Optional[str] = None,
@@ -1672,7 +2059,7 @@ def render_progress_card(
         _sid_applied = load_style_applied(pipeline_dir)
         if _sid_applied:
             from style_lock import audit_pipeline as _audit_style_lock
-            _sl = _audit_style_lock(pipeline_dir)
+            _sl = _audit_style_lock_with_applied_mode(_audit_style_lock, pipeline_dir)
             _style_label = _safe_style_label(_sid_applied, eff_track)
             if _sl.get("ok"):
                 _waived = _sl.get("waived") or []
@@ -1759,12 +2146,53 @@ def main() -> None:
     p_ap.add_argument("--out-dir", help="可选：自定义归档 out 目录路径")
     p_ap.add_argument("--note", default="", help="记录实际复核结果。剪映导入请写明版本和检查到的轨道")
     p_ap.add_argument("--reviewed", action="append", default=[], help="已完成的人工检查 ID，可重复传参")
+    p_ap.add_argument(
+        "--require-multimodal-audit",
+        action="store_true",
+        help="强制校验 10_multimodal_audit.json（即使目录无 10_audit_preview.mp4 也要求通过 5 条红线）",
+    )
+
+    p_ra = sub.add_parser("record-audit", help="记录整片多模态音画审片 5 红线结构化回执 (10_multimodal_audit.json)")
+    p_ra.add_argument("--pipeline-dir", required=True, type=Path)
+    p_ra.add_argument("--auditor", required=True, help="审片模型或人工审片人标识")
+    p_ra.add_argument("--preview-mp4", default=MULTIMODAL_AUDIT_PREVIEW_FILENAME, help="审片轻量视频文件名或路径")
+    p_ra.add_argument("--redlines-json", default="", help="5 条红线 JSON 文件路径或内联 JSON 字符串")
+    p_ra.add_argument(
+        "--redline",
+        action="append",
+        default=[],
+        help="逐条录入红线，格式 key=pass|note|00:00,00:12（可重复传参）",
+    )
+    p_ra.add_argument("--output-final-sha256", default="", help="可选：显式指定 output_final.mp4 的 SHA-256")
 
     p_rd = sub.add_parser("replication-diff")
     p_rd.add_argument("--reference", required=True)
     p_rd.add_argument("--output", required=True)
     p_rd.add_argument("--contrast")
     p_rd.add_argument("--out-dir", required=True)
+
+    p_abx_b = sub.add_parser("blind-abx-build", help="生成同素材匿名乱序 ABX 双盲品质对战包与独立 blind_key.json")
+    p_abx_b.add_argument("--out-dir", required=True, type=Path)
+    p_abx_b.add_argument("--arm", action="append", default=[], help="参赛视频项 arm_id:role:video_path（可重复）")
+    p_abx_b.add_argument("--candidates-json", default="", help="可选：候选视频清单 JSON 路径")
+    p_abx_b.add_argument("--seed", type=int, default=None)
+    p_abx_b.add_argument("--title", default="同素材双盲品质对战")
+    p_abx_b.add_argument("--topic-hint", default="")
+    p_abx_b.add_argument("--fact", action="append", default=[])
+    p_abx_b.add_argument("--proof-kw", action="append", default=[])
+    p_abx_b.add_argument("--media-mode", choices=("auto", "copy", "none"), default="auto")
+    p_abx_b.add_argument("--no-legacy-aliases", action="store_true")
+
+    p_abx_s = sub.add_parser("blind-abx-score", help="回收匿名盲测投票并执行 Bradley-Terry / Elo 统计裁判")
+    p_abx_s.add_argument("--blind-key", required=True, type=Path)
+    p_abx_s.add_argument("--votes", required=True, action="append")
+    p_abx_s.add_argument("--out-dir", type=Path, default=None)
+    p_abx_s.add_argument("--fact", action="append", default=None)
+    p_abx_s.add_argument("--proof-kw", action="append", default=None)
+    p_abx_s.add_argument("--candidate-arm", default=None)
+    p_abx_s.add_argument("--baseline-arm", default=None)
+    p_abx_s.add_argument("--human-anchor-arm", default=None)
+    p_abx_s.add_argument("--fail-on-gate", action="store_true")
 
     p_td = sub.add_parser("tidy")
     p_td.add_argument("--pipeline-dir", required=True)
@@ -1813,8 +2241,25 @@ def main() -> None:
             note=args.note,
             reviewed_checks=tuple(args.reviewed),
             out_dir=Path(args.out_dir) if args.out_dir else None,
+            require_multimodal_audit=True if args.require_multimodal_audit else None,
         )
         print(f"[workflow] 人工终审签字完成 -> APPROVED (at={st['approved_at']})")
+    elif args.cmd == "record-audit":
+        redlines = _load_cli_redlines(args.redlines_json, list(args.redline or []))
+        rec = record_multimodal_audit(
+            args.pipeline_dir,
+            auditor=args.auditor,
+            redlines=redlines,
+            preview_mp4=args.preview_mp4,
+            output_final_sha256=args.output_final_sha256 or None,
+        )
+        status_tag = "PASS" if rec["all_passed"] else "FAIL"
+        print(
+            f"[workflow] 多模态审片回执已落盘 [{status_tag}] -> {args.pipeline_dir / MULTIMODAL_AUDIT_FILENAME} "
+            f"(sha={rec['output_final_sha256'][:12]}, auditor={rec['auditor']})"
+        )
+        if not rec["all_passed"]:
+            raise SystemExit(2)
     elif args.cmd == "verify-out":
         result = verify_archive(args.out_dir)
         print(result)
@@ -1832,6 +2277,47 @@ def main() -> None:
             f"匹配维度={rep['dimensions_matched']}/{rep['dimensions_total']}"
         )
         if rep["clean_room_block"]:
+            raise SystemExit(2)
+    elif args.cmd == "blind-abx-build":
+        from blind_abx_elo import load_candidates_for_cli
+        cands = load_candidates_for_cli(args.arm, args.candidates_json or None)
+        pkg = generate_blind_review_page(
+            out_dir=args.out_dir,
+            candidates=cands,
+            title=args.title,
+            topic_hint=args.topic_hint,
+            reference_facts=args.fact,
+            concrete_proof_keywords=args.proof_kw,
+            seed=args.seed,
+            media_mode=args.media_mode,
+            write_legacy_aliases=not args.no_legacy_aliases,
+        )
+        print(
+            f"[workflow] 双盲对战包已生成 arena={pkg['arena_id']} "
+            f"({pkg['clip_count']} 条样片 / {pkg['pair_count']} 场对决) -> {pkg['html_path']}"
+        )
+    elif args.cmd == "blind-abx-score":
+        from blind_abx_elo import _load_vote_objects, evaluate_blind_abx_votes
+        all_votes: List[Dict[str, Any]] = []
+        for vp in args.votes:
+            all_votes.extend(_load_vote_objects(vp))
+        target_out = args.out_dir if args.out_dir is not None else args.blind_key.parent
+        rep = evaluate_blind_abx_votes(
+            all_votes,
+            args.blind_key,
+            output_dir=target_out,
+            reference_facts=args.fact,
+            concrete_proof_keywords=args.proof_kw,
+            candidate_arm=args.candidate_arm,
+            baseline_arm=args.baseline_arm,
+            human_anchor_arm=args.human_anchor_arm,
+        )
+        g = rep["gates"]
+        print(
+            f"[workflow] 双盲裁判完成 votes={rep['vote_count']} "
+            f"gates={'PASS' if g['all_passed'] else 'FAIL'}"
+        )
+        if args.fail_on_gate and not g["all_passed"]:
             raise SystemExit(2)
     elif args.cmd == "tidy":
         tidy_workspace(

@@ -62,6 +62,7 @@ from sfx_policy import (
     select_editorial_sfx_cues,
 )
 from sfx_policy import format_table as format_sfx_table
+from text_utils import clean_punctuation, cut_at_word_boundary, strip_dangling_tail
 
 
 _SFX_ROLES = ("cut", "hook", "info", "accent", "receipt", "misc")
@@ -258,7 +259,7 @@ def _extract_clean_flower_phrase(
         if 2 <= len(pks) <= max_len and pks in txt and pks not in _FLOWER_BAN_EXACT and not text_quality_issue(pks):
             return pks
 
-    # 提取数字+量词/核心实体短语（如 25张卡座、8个包房、99元双人餐；避免「三百万喺金湾开」在「开/嘅/咗」处断句）
+    # 提取数字+量词/核心实体短语（如 25张卡座、8个包房、99元双人餐；避免在虚词/助词处断句）
     num_m = re.search(r"([零一二两三四五六七八九十百千万\d]+(?:\.\d+)?[个张间家次倍元块万亿%％折平米天小时分钟秒](?:[喺在嘅的][^，。！？\s]{0,2}|[\u4e00-\u9fff]{0,3}))", clean_txt)
     if num_m:
         cand_nm = num_m.group(1)
@@ -303,31 +304,18 @@ def _extract_clean_flower_phrase(
 
 
 def _cut_at_word_boundary(text: str, max_len: int) -> str:
-    """按词边界截断，绝不把词劈成两半。
-
-    2026-11-24 实测：`我哋嘅四大天王虾饺…` 硬截 8 字变成「我哋嘅四大天王虾」，
-    上屏就是个残词。用 jieba 切词后往后累加，最后一个能装下的完整词收口。
-    """
-    t = str(text or "")
-    if len(t) <= max_len:
-        return t
-    try:
-        import jieba  # type: ignore
-        toks = [w for w in jieba.lcut(t) if w]
-    except Exception:
-        toks = [t[i:i + 2] for i in range(0, len(t), 2)]
-    out = ""
-    for w in toks:
-        if len(out) + len(w) > max_len:
-            break
-        out += w
-    if len(out) >= 2:
-        return out
-    return t[:max_len]
+    """按词边界截断，绝不把词劈成两半（委托公共 text_utils 模块）。"""
+    return cut_at_word_boundary(
+        text,
+        max_len,
+        min_chars=2,
+        strip_tail=False,
+        protect_num_units=True,
+    )
 
 
 # 花字不是「句子前几个字」。源草稿里 24 套的花字全部是**名词性短语或数字**（中位 4 字，1~5 字），
-# 从来没有把半句话搬上屏的。以前按词边界截前 5 字，实测会打出「我系牛哥我」「上边摆好多」这种半句话，
+# 从来没有把半句话搬上屏的。直接截前 5 字会打出「我是小王我」「上边摆好多」这种半句话，
 # 观众一眼就看出是机器拼的——这也是「看着乱」的一部分。
 _FLOWER_LEAD_STOP = (
     "我", "你", "佢", "他", "她", "我哋", "你哋", "佢哋", "呢", "嗰", "咁", "就", "都", "仲", "又",
@@ -338,24 +326,20 @@ _FLOWER_BAD_TAIL = (
     "嘅", "系", "係", "同", "跟", "既", "嘅话", "啦", "喇", "嗰", "呢",
     "是", "在", "的", "地", "得", "了", "着", "过", "把", "被", "给", "和", "与", "向", "从",
 )
+_FLOWER_BAD_TAIL_CHARS = tuple(x for x in _FLOWER_BAD_TAIL if len(x) == 1)
+_FLOWER_BAD_TAIL_WORDS = tuple(x for x in _FLOWER_BAD_TAIL if len(x) > 1)
 
 
 def _strip_flower_bad_tail(text: str, min_len: int = 2) -> str:
-    res = str(text or "").strip()
-    while len(res) >= min_len and not res.endswith("实事求是"):
-        hit = next((tl for tl in _FLOWER_BAD_TAIL if res.endswith(tl)), None)
-        if not hit or len(res) - len(hit) < min_len:
-            break
-        try:
-            import jieba  # type: ignore
-
-            toks = [w for w in jieba.lcut(res) if w]
-            if toks and len(toks[-1]) > len(hit):
-                break
-        except Exception:
-            pass
-        res = res[:-len(hit)].strip()
-    return res
+    return strip_dangling_tail(
+        text,
+        min_len=min_len,
+        tail_chars=_FLOWER_BAD_TAIL_CHARS,
+        tail_words=_FLOWER_BAD_TAIL_WORDS,
+        check_dangling_numeral=False,
+        check_zhen=False,
+        protect_whole_word=True,
+    )
 # 场记口令：这些字本身不是内容，绝不上屏（实测曾把「三二一组」打成花字）
 CUE_WORDS = {
     "三二一", "一二三", "三二一组", "开始", "停", "嚟啦", "来啦", "预备", "起", "action",
@@ -381,7 +365,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
     if not t:
         return ""
     # 用词性挑「名词性短语」：源草稿里花字全部是名词/名词串（卡座、中空、岭南元素、招牌特色）
-    # 或者数字（三百万、两百平），没有一条是动词短语或半句话。
+    # 或者数字（五十万、两百平），没有一条是动词短语或半句话。
     _NOUN_TAGS = ("n", "nr", "ns", "nt", "nz", "j", "l", "ng", "vn", "an")
     best = ""
     try:
@@ -393,7 +377,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
     if pairs:
         run: List[str] = []
         for w, f in pairs + [("", "x")]:
-            # 数字不进名词串：数字单独走 NUM_MEASURE_RE（「三百万／两百平／十几年」），
+            # 数字不进名词串：数字单独走 NUM_MEASURE_RE（「五十万／两百平／十几年」），
             # 混进来会拼出「多卡座一个」这种不是人话的东西。
             is_noun = (f.startswith("n") or f in _NOUN_TAGS) and f != "m"
             if is_noun and w and len("".join(run)) + len(w) <= cap:
@@ -436,7 +420,7 @@ def _flower_label_for_style(label: str, chars_max: int) -> str:
             best2 = w
     if best2:
         return best2
-    # 整句本身够短且干净（例如「干炒蚝」这种专名句），才允许整句上屏
+    # 整句本身够短且干净（例如「现烤羊排」这种专名句），才允许整句上屏
     t_clean = _strip_flower_bad_tail(t)
     if (
         2 <= len(t_clean) <= cap
@@ -458,7 +442,7 @@ def _display_keywords(sent: Dict[str, Any]) -> List[str]:
     )
     _stop_kws = {
         "一个", "一些", "这种", "那个", "这个", "什么", "怎么", "两个", "一次", "下来", "出来",
-        "印出来", "么活", "干分", "拜师仪", "法找他", "二一组",
+        "三二一", "二一组",
     }
     _bad_head = set("的了呢吗吧啊呀么嘅啲喺唔把被从跟比和与括")
     _bad_tail = set("的了呢吗吧啊呀么嘅啲喺从跟比和与改")
@@ -949,17 +933,21 @@ def flower_budget_from_source(style_id: str, total_dur: float, legacy: int) -> i
 
 def _trim_giant_phrase(text: str, max_chars: int = 5) -> str:
     """将巨字候选裁剪到清晰短词（不含标点，剥离截断残留的尾虚字/孤立代词）。"""
-    clean = re.sub(r"[\s，。！？、；：“”‘’\"'（）()【】\[\]—…·.!?,;:]+", "", str(text or ""))
+    clean = clean_punctuation(text, remove_all=True)
     if not clean:
         return ""
     lim = max(1, int(max_chars or 5))
-    if len(clean) > lim:
-        cut = _cut_at_word_boundary(clean, lim)
-        clean = cut or clean[:lim]
     _tail_particles = set("的得地了着过嘅咗啦呀啊呢嘛我你他她它佢喺在系是就到和与把被给向从")
-    while len(clean) >= 3 and clean[-1] in _tail_particles and not clean.endswith("实事求是"):
-        clean = clean[:-1]
-    return clean
+    return cut_at_word_boundary(
+        clean,
+        lim,
+        min_chars=2,
+        strip_tail=True,
+        protect_num_units=True,
+        tail_chars=_tail_particles,
+        tail_words=(),
+        check_zhen=False,
+    )
 
 
 def _pick_giant_tier_px(text: str, giant_spec: Dict[str, Any], fallback_fs: int = 140) -> int:
@@ -2494,7 +2482,7 @@ def run_step6(
                         )
                         break
             hook_cand = ""
-            # 优先挑含真实数字/实体词（如三百万、六百平、点赞茶楼）的开场钩子，绝不拿「我系牛哥我」当大字主标
+            # 优先挑含真实数字/实体词的开场钩子，绝不拿纯自我介绍短句当大字主标
             for s_op in open_sents:
                 phr_num = _extract_clean_flower_phrase(s_op, raw_pain_kws=raw_pain_kws, max_len=8)
                 if re.search(r"\d|[两三四五六七八九十百千万]", phr_num):

@@ -27,7 +27,9 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
 - **选画面样式不甩全表也不背编号**：按用户所属人群与有无真人出镜素材运行 `apply_style_spectrum.py --menu <store|creator> [--has-aroll no]`，把现算出的 **3~4 款大白话点单**原样给用户选 A/B/C/D；全仓默认输出风格为 **`style_01`（门店爆款原生风，以全屏实拍为主、按源草稿少量叠加抠像/推近窗）**。
 - **字幕是「阴影」不是「描边」，一个字都不许自己加边（2026-11-23 实测纠正）**：解密草稿里 24 套字幕共 2945 个文字样式，**真描边只有 5.6%，阴影占 75.7%**；24 套里 23 套是「白/彩字 + 向右下偏移 14–20px 的半透明黑影」，`style_08` 连阴影都没有。v4.0 之前库里的 `stroke_width` 是 `sub_stroke_ratio × 5` 这个凭空值（而 `sub_stroke_ratio` 又把剪映面板的 `border_width` 默认 0.08 当成描边），于是 24 套全被画上 5px 黑边——用户实测抓到的「style_01 明明是深灰阴影，却变成描黑边」就是这个。现在 `subtitle_spec` 里 `stroke_mode` / `stroke_width` / `shadow` / `shadow_color` / `shadow_offset` / `shadow_blur_px` 全部来自 `forensic/text_style_truth.json`（`dev_tools/measure_text_style_truth.py` 从 `styles[].strokes` / `styles[].shadows` 量），花字同理（24 套 1636 个花字样式，真描边 0 个）。**不要凭手感加描边，也不要凭手感把阴影改成描边。**
 - **过程文件只许落在两个地方：工作区，或素材目录下的 `_SVS工作区/`（2026-11-23 实测纠正）**：用户实测 Agent 跑完把中间产物撒在他的素材目录里。现在的规则是——默认工作区 `~/.short-video-studio/workspaces`（或 `--workspace-root` / `SVS_WORKSPACE_ROOT`）；如果那个目录写不进去（沙箱只允许写工作目录），自动回落到 `<素材目录>/_SVS工作区/`，所有 `pipeline/ state/ out/` 全在这一个目录下面，素材目录根上**一个文件都不许落**（`素材说明.txt` 骨架也改成写进 `_SVS工作区/素材说明_待填写.txt`，要贴着素材放就用 `--notes-out` 自己指定）。
-- **风格必须 100% 照做，没有用户点头一项都不许改（硬门禁）**：一旦选定了 `style_XX`，就**完整套用库里这套的全部参数**——字号、关键词倍数、主色/关键词色、描边、底框、纵向位置、每行字数、B-roll 占比、画中画构图、转场（恒为硬切）、巨字条数、花字密度、调色与 LUT。**未经用户明确同意，禁止自行"优化"任何一项**（常见犯规：觉得字太小就放大、觉得颜色不够跳就换色、觉得节奏慢就加转场、觉得素材不够就调低 B-roll 占比、觉得花字少就多塞几条）。想改，先把"库里是 X、我想改成 Y、为什么"说清楚，等用户点头；用户点头后用 `style_lock.py --waive <字段> --reason "用户原话"` 留痕，再改。没有这条豁免记录就改，`run_pipeline.py` 在出片前会直接停下（退出码 3），`qa_inspector` 的 `style_lock_intact` 也会 FAIL。
+- **双模式分治：`editorial`（默认创作模式）vs `replica`（1:1 复刻模式）**：
+  - **`editorial`（默认，`--creative-mode editorial` / `--preset editorial` / `--preset quick`）**：所选 `style_XX` 作为**视觉品牌 Design Tokens**（字族、描边/阴影规范、主色与关键词色、安全区）由 `style_lock.py` 强锁，镜长、B-roll 占比、花字数量遵循元素因果软边界（[references/element-causality.md](references/element-causality.md) 与 `assets/style_spectrum/style_trigger_rules_visual.json`）；默认唤醒克制物理拟音（`--sfx-mode editorial`）与减法混音（`--mix-profile auto` 自动随其走 `editorial`）；`--preset quick` 在此基础上默认直出 MP4（`--exports mp4`）。
+  - **`replica`（1:1 复刻，`--creative-mode replica` / `--preset replica`）**：全维度 100% 硬锁源草稿参数——字号、关键词倍数、主色/关键词色、描边/阴影、底框、纵向位置、每行字数、B-roll 占比、画中画构图、转场（恒为硬切）、巨字条数、花字密度、调色与 LUT，并自动保持原草稿 `legacy` 音效与混音契约。**未经用户明确同意，禁止自行“优化”任何一项**。想改，先把“库里是 X、我想改成 Y、为什么”说清楚，等用户点头后用 `style_lock.py --waive <字段> --reason "用户原话"` 留痕，再改。没有豁免记录即偏离时，`run_pipeline.py` 在出片前直接阻断（退出码 3），`qa_inspector` 的 `style_lock_intact` 也会 FAIL。
   ```bash
   python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline        # PASS / FAIL 逐项列出「库是多少、实际是多少」
   python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline --waive subtitles.font_size --reason "用户说字太小"
@@ -172,13 +174,22 @@ python3 scripts/script_polish.py --pipeline-dir <pipeline> --apply   # -> 02c_sc
 整理后的成稿是确认单、字幕、剪辑共同读的那份；听不准的地方必须写进 `note`，
 确认单会单列成「需要你核一下的地方」，**不许猜**。`--no-polish` 可关（不建议）。
 
-**4) 成片交付前必做大模型多模态完整看片审片（硬门禁，严禁只看静态拼图放行）。**
+**4) 成片交付前必做大模型多模态完整看片审片 + 结构化回执硬门禁（严禁只看静态拼图放行）。**
 出片收尾会自动生成轻量音画同步审片版 `out/10_audit_preview.mp4`（约 1.8–3 MB）与检查清单 `out/10_multimodal_audit.md`。交付给用户前，Agent 必须用大模型多模态能力从 `00:00` 到片尾**完整观看并聆听 `10_audit_preview.mp4`**，逐条核过 5 条红线（发现任意一条不达标必须立刻重剪返工，重新看片确认后再交付）：
-1. **同场一致性**：同一条片子严格使用同一场地/同一主题原材，严禁混入别的门店、住宅客厅/卧室、景区或无关样板；
-2. **真假口型检查**：配音外插画面中严禁出现人物静音对镜头张嘴说话（必须口型一致或用纯实操/空镜）；
-3. **文图与情绪匹配**：台词语气/情绪与画面事件、人物表情严丝合缝，不出现严肃话题配大笑、说 A 事切 B 物；
-4. **画面干净度**：严禁横屏原片硬裁切造成残字或半截物件、严禁原片底部字幕与新字幕重叠打架、严禁片尾收尾卡片出现被省略号截断的半句话；
-5. **节奏匹配主题**：镜长与切换频率符合片子叙事气氛，不乱套高频快切与刺耳音效。
+1. **同场一致性 (`same_scene_consistency`)**：同一条片子严格使用同一场地/同一主题原材，严禁混入别的门店、住宅客厅/卧室、景区或无关样板；
+2. **真假口型检查 (`lip_sync_authenticity`)**：配音外插画面中严禁出现人物静音对镜头张嘴说话（必须口型一致或用纯实操/空镜）；
+3. **文图与情绪匹配 (`text_visual_emotion_match`)**：台词语气/情绪与画面事件、人物表情严丝合缝，不出现严肃话题配大笑、说 A 事切 B 物；
+4. **画面干净度 (`frame_cleanliness`)**：严禁横屏原片硬裁切造成残字或半截物件、严禁原片底部字幕与新字幕重叠打架、严禁片尾收尾卡片出现被省略号截断的半句话；
+5. **节奏匹配主题 (`pacing_matches_theme`)**：镜长与切换频率符合片子叙事气氛，不乱套高频快切与刺耳音效。
+
+完整看片后必须先落盘结构化审片回执 `10_multimodal_audit.json`（自动绑定当前 `output_final.mp4` SHA-256 与 5 条红线 `{passed, note, evidence_timestamps}`），再执行人工终审签字；只要项目中存在 `10_audit_preview.mp4`（或显式传入 `--require-multimodal-audit`），`approve-final` 会强制核验回执存在、SHA-256 一致且 5 条红线全绿，否则直接拒绝签字：
+```bash
+python3 scripts/workflow_guard.py record-audit \
+  --pipeline-dir <pipeline目录> \
+  --auditor "<审片模型或审片人>" \
+  --redlines-json <五红线JSON路径或内联JSON>
+python3 scripts/workflow_guard.py approve-final --pipeline-dir <pipeline目录> --note "<实查结果>"
+```
 
 完整中间文件契约见 [references/pipeline-schemas.md](references/pipeline-schemas.md)，安全区与居中字幕规范见 [references/platform-safe-zones.md](references/platform-safe-zones.md)。
 
@@ -189,6 +200,10 @@ python3 scripts/run_pipeline.py \
   --raw-dir <原素材目录> \
   --track <store|creator> \
   --mode <plan-only|full|code-video|knowledge-animation|lock-preview|reedit-visuals|relock-voice|patch-lines|render-locked> \
+  [--creative-mode editorial|replica] \
+  [--preset quick|editorial|replica] \
+  [--sfx-mode editorial|legacy] \
+  [--mix-profile auto|editorial|legacy] \
   [--style-id style_01] \
   [--pro-director] \
   [--non-interactive] \
@@ -233,7 +248,7 @@ python3 scripts/qa_inspector.py --pipeline-dir <pipeline目录> [--sync-window <
 - **特性图自查**：`dev_tools/render_style_feature_sheet.py` 每套出 5 格（源素材 / 真草稿构图 / 库字幕 / 蓝图花字 / 源真值特效）并标出构图与源帧的逐像素差，供人眼核对，不必靠指标自述。
 - **B-roll 必须和台词对得上，对不上就说对不上**：`broll_semantics.py` 是离线概念桥（场景/实体/动作/意图/人物 × 行业域），把台词和素材的文字线索概念化后再比，零依据就是 0 分。每个外来画面在剪辑表里带 `sem_match`（verdict + basis），md 表里有「凭什么对得上」一列。素材侧唯一的主题词来源是：中文文件名、中文文件夹名、画面 OCR、以及用户手写的 `素材说明.txt`（一行一条 `文件名 一句画面内容`，`inventory_media` 会自动读，缺失时盘点报告点名并生成填空骨架）。素材没线索时系统标 `none` 并计入 QA，不许假配。
 - **小窗/推近以人脸为中心取景**：`face_framing.py` 抽 3 帧用 Apple Vision 找人脸，取最大一张跨帧中位作锚点；横向正中、纵向落窗高 44%（大特写自动往正中收），脸太大先退远再裁，贴边钳位。`step4` 把锚点写进 EDL（`face_anchor`/`secondary_face_anchor`/`face_framing`），渲染、封面、导出共用一份依据；检测不到人脸就退回居中并明写 `no_face_center_crop`。
-- **人工终审签字与归档验证**：核对后执行 `workflow_guard.py approve-final --pipeline-dir <dir> [--reviewed <ID> ...] --note "<实查结果>"` 签字，并可用 `workflow_guard.py verify-out --out-dir <out目录>` 核对成品指纹。风格复刻场景用 `workflow_guard.py replication-diff` 跑洁净室防抄袭与乱序盲测。
+- **多模态审片回执、人工终审签字与归档验证**：完整观看 `10_audit_preview.mp4` 后先执行 `workflow_guard.py record-audit --pipeline-dir <dir> --auditor "<审片人>" --redlines-json <五红线JSON>` 写入 `10_multimodal_audit.json`，再执行 `workflow_guard.py approve-final --pipeline-dir <dir> [--reviewed <ID> ...] --note "<实查结果>"` 签字（有 `10_audit_preview.mp4` 时强制校验回执与成片 SHA-256 及 5 红线全绿），并可用 `workflow_guard.py verify-out --out-dir <out目录>` 核对成品指纹。风格复刻场景用 `workflow_guard.py replication-diff` 跑洁净室防抄袭与乱序盲测。
 
 ---
 

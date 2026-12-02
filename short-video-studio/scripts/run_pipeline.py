@@ -14,11 +14,13 @@ short-video-studio 专业制片流水线编排器
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -39,12 +41,15 @@ from common import (
     SUBTITLE_CENTER_X,
     detect_browser_renderer,
     estimate_task_eta,
+    ffprobe_media,
     find_bin,
     fit_text_line,
     default_style_id,
     load_style_applied,
     load_style_spectrum_entry,
     maybe_reexec_in_venv,
+    media_duration_sec,
+    parse_fps,
     read_json,
     resolve_workspace_paths,
     run_cmd,
@@ -108,8 +113,12 @@ from step6_packaging import run_step6
 from step7_color_grade import run_step7
 from step8_mix_audio import run_step8
 from step9_title_cover import (
+    _extract_fact_signals,
     _make_attribution_code,
+    _semantic_phrase_trim,
+    audit_three_track_complementarity,
     build_publish_copy_pack,
+    measure_360px_thumb_contrast,
     render_dual_4k_code_covers,
     run_step9,
     write_publish_ops_doc,
@@ -151,95 +160,690 @@ def _run_script_prelint(
         )
 
 
+def _probe_keyframe_times(video_path: Path) -> List[float]:
+    """用 ffprobe 获取视频流关键帧时间戳（秒），供零重渲染中后段切片吸附。"""
+    ffprobe = find_bin("ffprobe")
+    if not ffprobe or not video_path.is_file():
+        return []
+    res = run_cmd([
+        ffprobe, "-v", "error",
+        "-select_streams", "v:0",
+        "-skip_frame", "nokey",
+        "-show_entries", "frame=pts_time",
+        "-of", "csv=p=0",
+        str(video_path),
+    ], check=False)
+    if res.returncode != 0:
+        return []
+    out: List[float] = []
+    for ln in (res.stdout or "").splitlines():
+        s = ln.strip().strip(",")
+        if not s:
+            continue
+        try:
+            t = float(s)
+            if t >= 0.0:
+                out.append(t)
+        except ValueError:
+            continue
+    return sorted(set(out))
+
+
+def _select_hook_cut_sec(
+    total_dur: float,
+    audio_events: Dict[str, Any],
+    edl: Dict[str, Any],
+    keyframes: List[float],
+) -> Tuple[float, bool]:
+    """按句界/镜头界在 3.0–5.0s 选择模块化开篇切点，尽量吸附关键帧以实现零重渲染中后段复用。"""
+    if total_dur <= 0.0:
+        return 3.5, False
+    if total_dur < 5.5:
+        cut_short = round(min(max(1.0, total_dur * 0.45), max(0.8, total_dur - 0.8)), 3)
+        near_kf = min(keyframes, key=lambda k: abs(k - cut_short)) if keyframes else -1.0
+        if near_kf >= 0.8 and near_kf <= total_dur - 0.6 and abs(near_kf - cut_short) <= 0.25:
+            return round(near_kf, 4), True
+        return cut_short, False
+
+    lo, hi = 3.0, min(5.0, max(3.2, total_dur - 1.2))
+    boundary_cands: List[float] = []
+    for s in (audio_events.get("sentences") or []):
+        try:
+            en = float(s.get("end_sec") or 0.0)
+            if lo <= en <= hi:
+                boundary_cands.append(en)
+        except (TypeError, ValueError):
+            pass
+    for c in (edl.get("clips") or []):
+        try:
+            tout = float(c.get("timeline_out_sec") or 0.0)
+            if lo <= tout <= hi:
+                boundary_cands.append(tout)
+        except (TypeError, ValueError):
+            pass
+
+    target = 3.8
+    base_cut = min(boundary_cands, key=lambda t: abs(t - target)) if boundary_cands else 3.5
+    kf_in_band = [k for k in keyframes if lo <= k <= hi]
+    if kf_in_band:
+        best_kf = min(kf_in_band, key=lambda k: abs(k - base_cut))
+        if abs(best_kf - base_cut) <= 1.0:
+            return round(best_kf, 4), True
+    return round(max(lo, min(hi, base_cut)), 4), False
+
+
+def _render_hook_overlay_png(
+    angle: str,
+    *,
+    width: int,
+    height: int,
+    headline: str,
+    subline: str,
+    badge: str,
+    big_number: str,
+    font_path: Optional[str],
+    base_frame: Optional[Image.Image] = None,
+) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
+    """
+    用 Pillow 离屏绘制各心理切角专属视觉开篇层（纯 PNG 透明叠层，100% 兼容 FFmpeg 9.0.2），
+    按实际视频分辨率等比适配安全区，返回 (图像, 评估文字框 eval_box)。
+    """
+    sx = width / float(CANVAS_WIDTH)
+    sy = height / float(CANVAS_HEIGHT)
+    safe_x0 = max(16, int(round(SAFE_ZONE["x_min"] * sx)))
+    safe_x1 = min(width - 16, int(round(SAFE_ZONE["x_max"] * sx)))
+    safe_y0 = max(20, int(round(SAFE_ZONE["y_min"] * sy)))
+    safe_y1 = min(height - 24, int(round(SAFE_ZONE["y_max"] * sy)))
+    safe_w = max(120, safe_x1 - safe_x0)
+
+    if angle == "result_reverse":
+        if base_frame is not None:
+            canvas = base_frame.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
+        else:
+            canvas = Image.new("RGBA", (width, height), (18, 22, 34, 255))
+        scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(scrim)
+        # 顶部轻暗角 + 中下部高对比结果悬念深墨幕布
+        top_band_h = max(48, int(height * 0.22))
+        sd.rectangle([(0, 0), (width, top_band_h)], fill=(8, 12, 22, 165))
+        card_y0 = max(safe_y0 + int(height * 0.42), int(height * 0.52))
+        card_y1 = min(safe_y1 - int(height * 0.04), card_y0 + max(110, int(height * 0.22)))
+        card_x0 = max(safe_x0, int(width * 0.06))
+        card_x1 = min(safe_x1, int(width * 0.90))
+        sd.rounded_rectangle(
+            [(card_x0, card_y0), (card_x1, card_y1)],
+            radius=max(10, int(22 * sx)),
+            fill=(10, 14, 24, 232),
+            outline=(245, 158, 11, 240),
+            width=max(2, int(4 * sx)),
+        )
+        canvas = Image.alpha_composite(canvas, scrim)
+        draw = ImageDraw.Draw(canvas)
+        badge_y0 = safe_y0 + int(12 * sy)
+        badge_h = max(28, int(62 * sy))
+        f_badge, fit_badge = fit_text_line(
+            draw, badge or "先看结果", font_path,
+            max_width=max(100, int(safe_w * 0.55)),
+            max_size=max(16, int(38 * sx)),
+            min_size=12,
+        )
+        bb_b = draw.textbbox((0, 0), fit_badge, font=f_badge)
+        bw = min(safe_w, max(80, int(bb_b[2] - bb_b[0]) + int(44 * sx)))
+        bx0 = card_x0
+        draw.rounded_rectangle(
+            [(bx0, badge_y0), (bx0 + bw, badge_y0 + badge_h)],
+            radius=max(6, int(14 * sx)),
+            fill=(245, 158, 11, 245),
+        )
+        draw.text(
+            (bx0 + bw // 2, badge_y0 + badge_h // 2),
+            fit_badge, font=f_badge, fill=(14, 18, 28, 255), anchor="mm",
+        )
+        f_hl, fit_hl = fit_text_line(
+            draw, headline, font_path,
+            max_width=max(100, (card_x1 - card_x0) - int(48 * sx)),
+            max_size=max(22, int(74 * sx)),
+            min_size=14,
+            stroke_width=max(1, int(4 * sx)),
+        )
+        hl_cy = card_y0 + int((card_y1 - card_y0) * 0.42)
+        draw.text(
+            ((card_x0 + card_x1) // 2, hl_cy),
+            fit_hl, font=f_hl, fill=(255, 245, 214, 255), anchor="mm",
+            stroke_width=max(1, int(4 * sx)), stroke_fill=(8, 10, 16, 255),
+        )
+        if subline:
+            f_sub, fit_sub = fit_text_line(
+                draw, subline, font_path,
+                max_width=max(100, (card_x1 - card_x0) - int(56 * sx)),
+                max_size=max(14, int(36 * sx)),
+                min_size=12,
+            )
+            draw.text(
+                ((card_x0 + card_x1) // 2, card_y0 + int((card_y1 - card_y0) * 0.78)),
+                fit_sub, font=f_sub, fill=(250, 204, 21, 255), anchor="mm",
+            )
+        return canvas, (card_x0, card_y0, card_x1, card_y1)
+
+    if angle == "contrarian_closeup":
+        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        # 置于安全区上部避开中段人脸（y 位于 10%..28%）
+        box_y0 = safe_y0 + int(10 * sy)
+        box_h = max(84, int(220 * sy))
+        box_y1 = min(int(height * 0.34), box_y0 + box_h)
+        box_x0 = max(safe_x0, int(width * 0.05))
+        box_x1 = min(safe_x1, int(width * 0.90))
+        draw.rounded_rectangle(
+            [(box_x0, box_y0), (box_x1, box_y1)],
+            radius=max(10, int(20 * sx)),
+            fill=(24, 10, 14, 232),
+            outline=(239, 68, 68, 245),
+            width=max(2, int(4 * sx)),
+        )
+        # 左侧红色竖条视觉锚点
+        bar_w = max(5, int(14 * sx))
+        draw.rounded_rectangle(
+            [(box_x0 + int(14 * sx), box_y0 + int(18 * sy)), (box_x0 + int(14 * sx) + bar_w, box_y1 - int(18 * sy))],
+            radius=max(2, bar_w // 2),
+            fill=(239, 68, 68, 255),
+        )
+        tx_left = box_x0 + int(42 * sx)
+        tx_w = max(90, box_x1 - tx_left - int(24 * sx))
+        f_tag, fit_tag = fit_text_line(
+            draw, badge or "反常识实测", font_path,
+            max_width=tx_w, max_size=max(14, int(34 * sx)), min_size=12,
+        )
+        draw.text(
+            (tx_left, box_y0 + int((box_y1 - box_y0) * 0.24)),
+            fit_tag, font=f_tag, fill=(252, 165, 165, 255), anchor="lm",
+        )
+        f_hl, fit_hl = fit_text_line(
+            draw, headline, font_path,
+            max_width=tx_w, max_size=max(20, int(68 * sx)), min_size=14,
+            stroke_width=max(1, int(4 * sx)),
+        )
+        draw.text(
+            (tx_left, box_y0 + int((box_y1 - box_y0) * 0.64)),
+            fit_hl, font=f_hl, fill=(255, 255, 255, 255), anchor="lm",
+            stroke_width=max(1, int(4 * sx)), stroke_fill=(12, 8, 10, 255),
+        )
+        return canvas, (box_x0, box_y0, box_x1, box_y1)
+
+    # angle == "number_proof": 深墨玻璃态高对比数据物证卡
+    canvas = Image.new("RGBA", (width, height), (8, 14, 26, 178))
+    draw = ImageDraw.Draw(canvas)
+    card_x0 = max(safe_x0, int(width * 0.06))
+    card_x1 = min(safe_x1, int(width * 0.90))
+    card_y0 = max(safe_y0 + int(height * 0.14), int(height * 0.22))
+    card_y1 = min(safe_y1 - int(height * 0.18), card_y0 + max(160, int(height * 0.34)))
+    draw.rounded_rectangle(
+        [(card_x0, card_y0), (card_x1, card_y1)],
+        radius=max(12, int(28 * sx)),
+        fill=(12, 19, 36, 242),
+        outline=(56, 189, 248, 245),
+        width=max(2, int(5 * sx)),
+    )
+    inner_w = max(100, (card_x1 - card_x0) - int(56 * sx))
+    card_cx = (card_x0 + card_x1) // 2
+    f_b, fit_b = fit_text_line(
+        draw, badge or "真实数据核对", font_path,
+        max_width=inner_w, max_size=max(14, int(34 * sx)), min_size=12,
+    )
+    draw.text((card_cx, card_y0 + int((card_y1 - card_y0) * 0.16)), fit_b, font=f_b, fill=(125, 211, 252, 255), anchor="mm")
+
+    num_display = big_number or headline
+    sub_display = headline if headline != num_display else (subline or "一线实拍直接核对")
+    f_num, fit_num = fit_text_line(
+        draw, num_display, font_path,
+        max_width=inner_w, max_size=max(32, int(136 * sx)), min_size=18,
+        stroke_width=max(2, int(5 * sx)),
+    )
+    draw.text(
+        (card_cx, card_y0 + int((card_y1 - card_y0) * 0.48)),
+        fit_num, font=f_num, fill=(250, 204, 21, 255), anchor="mm",
+        stroke_width=max(2, int(5 * sx)), stroke_fill=(6, 10, 18, 255),
+    )
+
+    f_hl, fit_hl = fit_text_line(
+        draw, sub_display, font_path,
+        max_width=inner_w, max_size=max(18, int(54 * sx)), min_size=13,
+    )
+    draw.text(
+        (card_cx, card_y0 + int((card_y1 - card_y0) * 0.80)),
+        fit_hl, font=f_hl, fill=(248, 250, 252, 255), anchor="mm",
+    )
+    return canvas, (card_x0, card_y0, card_x1, card_y1)
+
+
 def _generate_hook_variants(pipeline_dir: Path, count: int) -> Optional[Path]:
-    """根据已生成的标题与成片，产出多版本真 3 秒开篇视频钩子变体（零模板词污染、全对齐安全区）。"""
+    """
+    真·模块化 3-Hook 视频赛马生成器（纯 Pillow 透明叠层 + 标准滤镜，严格兼容 FFmpeg 9.0.2）：
+    1. 锁定并提取 output_final.mp4 中后段 [hook_cut_sec, end]（3.0–5.0s 句界/镜头界），零重渲染复用中后段；
+    2. 按三大心理切角（result_reverse / contrarian_closeup / number_proof）构建 3 段实质不同的开篇画面；
+    3. 每个变体均经黄金 3 秒三轨互补审计与 360px 缩略对比度实测，拼接产出 3 条完整可发布 MP4。
+    """
+    pipeline_dir = Path(pipeline_dir)
     n_var = max(2, min(3, int(count)))
     cov_p = pipeline_dir / "09_title_cover.json"
-    if not cov_p.is_file():
-        return None
-    cov = read_json(cov_p)
-    titles = [str(t).strip() for t in (cov.get("titles") or []) if str(t).strip()]
-    base_jpg = Path(cov.get("cover_jpg") or (pipeline_dir / "09_cover.jpg"))
-    subs = read_json(pipeline_dir / "05_subtitles.json") if (pipeline_dir / "05_subtitles.json").exists() else {}
-    font_path = subs.get("font_path")
     final_mp4 = pipeline_dir / "output_final.mp4"
+    if not final_mp4.is_file() and not cov_p.is_file():
+        return None
+
+    cov = read_json(cov_p) if cov_p.is_file() else {}
+    ae = read_json(pipeline_dir / "03_audio_events.json") if (pipeline_dir / "03_audio_events.json").is_file() else {}
+    edl = read_json(pipeline_dir / "04_edl.json") if (pipeline_dir / "04_edl.json").is_file() else {}
+    raw_intel = read_json(pipeline_dir / "00_raw_intel.json") if (pipeline_dir / "00_raw_intel.json").is_file() else {}
+    manifest = read_json(pipeline_dir / "01_manifest.json") if (pipeline_dir / "01_manifest.json").is_file() else {}
+    subs = read_json(pipeline_dir / "05_subtitles.json") if (pipeline_dir / "05_subtitles.json").is_file() else {}
+    font_path = subs.get("font_path")
     ffmpeg = find_bin("ffmpeg")
 
-    titles = list(dict.fromkeys(title[:18] for title in titles)) or [str(cov.get("cover_main") or "")[:18]]
-    sub_tpl_style = (subs.get("template_config") or subs.get("template") or {}) if isinstance(subs, dict) else {}
-    bg_val = str(sub_tpl_style.get("bg_box_color") or sub_tpl_style.get("bg_box") or "").strip().lower()
-    use_borderless = bg_val in ("", "none", "false", "transparent") or bg_val.endswith("00")
+    sentences = list(ae.get("sentences") or [])
+    first_spoken = str(sentences[0].get("text") or "").strip() if sentences else ""
+    signals = _extract_fact_signals(sentences, raw_intel=raw_intel)
+    later_signals = _extract_fact_signals(sentences[1:] if len(sentences) > 1 else [], raw_intel=raw_intel)
+
+    # 准备三大心理切角的初始文案锚点（随后全部走 audit_three_track_complementarity 护栏）
+    cov_titles = [str(t).strip() for t in (cov.get("titles") or []) if str(t).strip()]
+    top_num_tok = (
+        (later_signals["intel_numbers"][0] if later_signals["intel_numbers"] else "")
+        or (later_signals["script_numbers"][0][0] if later_signals["script_numbers"] else "")
+        or (signals["intel_numbers"][0] if signals["intel_numbers"] else "")
+        or (signals["script_numbers"][0][0] if signals["script_numbers"] else "")
+    )
+    top_num_clause = (
+        (later_signals["evidence_items"][0] if later_signals["evidence_items"] else "")
+        or (later_signals["script_numbers"][0][1] if later_signals["script_numbers"] else "")
+        or (signals["script_numbers"][0][1] if signals["script_numbers"] else "")
+    )
+    result_seed = (
+        (later_signals["evidence_items"][0] if later_signals["evidence_items"] else "")
+        or (later_signals["contrast_clauses"][0] if later_signals["contrast_clauses"] else "")
+        or (later_signals["event_clauses"][0] if later_signals["event_clauses"] else "")
+        or (cov_titles[0] if cov_titles else "实测结果对比")
+    )
+    contrarian_seed = (
+        (later_signals["contrast_clauses"][0] if later_signals["contrast_clauses"] else "")
+        or (signals["contrast_clauses"][0] if signals["contrast_clauses"] else "")
+        or (signals["customer_quotes"][0] if signals["customer_quotes"] else "")
+        or (cov_titles[1] if len(cov_titles) > 1 else "真相和直觉相反")
+    )
+    number_seed = (
+        _semantic_phrase_trim(top_num_clause, 10)
+        if top_num_clause
+        else (f"{top_num_tok}实测账" if top_num_tok else "现场实拍核对账")
+    )
+
+    angle_specs = [
+        {
+            "angle": "result_reverse",
+            "badge": "先看实拍结果",
+            "visual_cue": "中后段高光结果物证前置开场",
+            "seed_headline": _semantic_phrase_trim(result_seed, 10) or "实测结果先看",
+            "subline": _semantic_phrase_trim(top_num_clause or contrarian_seed, 14) or "先看结果再倒推过程",
+            "big_number": "",
+        },
+        {
+            "angle": "contrarian_closeup",
+            "badge": "近景直说真相",
+            "visual_cue": "主讲人1.18倍近景特写镜头",
+            "seed_headline": _semantic_phrase_trim(contrarian_seed, 10) or "差价出在这步",
+            "subline": "",
+            "big_number": "",
+        },
+        {
+            "angle": "number_proof",
+            "badge": "一线物证数字卡",
+            "visual_cue": "高对比数字物证数据卡舞台",
+            "seed_headline": _semantic_phrase_trim(number_seed, 10) or "真实成本数据",
+            "subline": _semantic_phrase_trim(signals["evidence_items"][0], 14) if signals["evidence_items"] else "",
+            "big_number": top_num_tok or "实测账",
+        },
+    ][:n_var]
+
+    # 探测主视频参数与切点
+    total_dur = 0.0
+    vid_w, vid_h = CANVAS_WIDTH, CANVAS_HEIGHT
+    fps_int = DEFAULT_FPS
+    orig_timescale = 90000
+    has_audio = False
+    a_sr, a_ch = 48000, 2
+    keyframes: List[float] = []
+
+    if final_mp4.is_file() and ffmpeg:
+        try:
+            meta = ffprobe_media(final_mp4)
+            total_dur = media_duration_sec(meta)
+            v_stream = next((s for s in (meta.get("streams") or []) if s.get("codec_type") == "video"), {})
+            a_stream = next((s for s in (meta.get("streams") or []) if s.get("codec_type") == "audio"), None)
+            vid_w = int(v_stream.get("width") or CANVAS_WIDTH)
+            vid_h = int(v_stream.get("height") or CANVAS_HEIGHT)
+            fps_f = parse_fps(str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "30/1"))
+            if fps_f > 0:
+                fps_int = max(15, min(60, int(round(fps_f))))
+            tb_s = str(v_stream.get("time_base") or "1/90000")
+            if "/" in tb_s:
+                try:
+                    tb_den = int(tb_s.split("/", 1)[1])
+                    if tb_den > 0:
+                        orig_timescale = tb_den
+                except ValueError:
+                    orig_timescale = 90000
+            if isinstance(a_stream, dict):
+                has_audio = True
+                a_sr = int(a_stream.get("sample_rate") or 48000)
+                a_ch = int(a_stream.get("channels") or 2)
+            keyframes = _probe_keyframe_times(final_mp4)
+        except Exception:
+            total_dur = 0.0
+
+    hook_cut_sec, snapped_kf = _select_hook_cut_sec(total_dur, ae, edl, keyframes)
+
+    # 定位主讲人脸中心（供 contrarian_closeup 1.18x 推近）
+    face_cx, face_cy = 0.5, 0.35
+    for it in (manifest.get("items") or []):
+        if it.get("role") == "a_roll" and it.get("faces"):
+            f0 = it["faces"][0]
+            bb0 = f0.get("bbox") if isinstance(f0, dict) and isinstance(f0.get("bbox"), dict) else f0
+            if isinstance(bb0, dict):
+                fx = float(bb0.get("x", 0.3))
+                fy = float(bb0.get("y", 0.15))
+                fw = float(bb0.get("w", 0.25))
+                fh = float(bb0.get("h", 0.25))
+                if max(fx, fy, fw, fh) > 1.5:
+                    fx /= float(max(1, CANVAS_WIDTH))
+                    fw /= float(max(1, CANVAS_WIDTH))
+                    fy /= float(max(1, CANVAS_HEIGHT))
+                    fh /= float(max(1, CANVAS_HEIGHT))
+                face_cx = max(0.2, min(0.8, fx + fw * 0.5))
+                face_cy = max(0.18, min(0.65, fy + fh * 0.5))
+                break
+
+    # 选出结果倒叙的高光/物证帧时间点（严格落在 hook_cut_sec 之后以保证首帧像素迥异）
+    reverse_ts = round(
+        min(max(hook_cut_sec + 0.5, total_dur * 0.65), max(0.4, total_dur - 0.4)),
+        3,
+    ) if total_dur > 1.2 else 0.2
+    for c in (edl.get("clips") or []):
+        if c.get("track_role") == "b_roll":
+            tin = float(c.get("timeline_in_sec") or 0.0)
+            tout = float(c.get("timeline_out_sec") or 0.0)
+            if tin >= hook_cut_sec and tout - tin >= 0.4:
+                reverse_ts = round(tin + (tout - tin) * 0.5, 3)
+                break
+
     variants: List[Dict[str, Any]] = []
-    for idx, raw_t in enumerate(titles[:n_var]):
-        clean_headline = raw_t.replace("\n", " ").strip()[:18]
-        out_img = pipeline_dir / f"09_cover_v{idx + 1}.jpg"
-        out_vid = pipeline_dir / f"09_hook_v{idx + 1}.mp4"
+    with tempfile.TemporaryDirectory(prefix="svs_modular_hooks_") as td:
+        td_p = Path(td)
+        body_mp4 = td_p / "body_reused.mp4"
+        body_ready = False
+        body_timescale = orig_timescale
+        body_expected = max(0.4, total_dur - hook_cut_sec) if total_dur > hook_cut_sec else 0.0
 
-        if base_jpg.is_file():
-            with Image.open(base_jpg) as im:
-                canvas = im.convert("RGBA")
-                draw = ImageDraw.Draw(canvas)
-                card_y = int(cov.get("card_y", 260))
-                badge_y0 = max(SAFE_ZONE["y_min"] + 16, card_y - 72 if card_y > 320 else card_y + 348)
-                badge_y1 = min(1140, badge_y0 + 62)
-                max_w = min(640, SAFE_ZONE["x_max"] - SAFE_ZONE["x_min"] - 40)
-                fnt, fitted = fit_text_line(draw, clean_headline, font_path, max_width=max_w - 40, max_size=34 if use_borderless else 30, min_size=22)
-                if use_borderless:
-                    cy_t = (badge_y0 + badge_y1) // 2
-                    draw.text((SUBTITLE_CENTER_X, cy_t), fitted, font=fnt, fill=(255, 224, 51, 255), anchor="mm", stroke_width=5, stroke_fill=(12, 12, 12, 245))
-                else:
-                    bb = draw.textbbox((0, 0), fitted, font=fnt)
-                    bw = min(max_w, max(240, int(bb[2] - bb[0]) + 44))
-                    bx0 = max(SAFE_ZONE["x_min"] + 10, SUBTITLE_CENTER_X - bw // 2)
-                    draw.rounded_rectangle([(bx0, badge_y0), (bx0 + bw, badge_y1)], radius=14, fill=(18, 24, 38, 224), outline=(250, 204, 21, 220), width=2)
-                    draw.text((bx0 + bw // 2, (badge_y0 + badge_y1) // 2), fitted, font=fnt, fill=(255, 255, 255, 255), anchor="mm")
-                canvas.convert("RGB").save(out_img, quality=92)
-
-        # 生成真实可播放的 3 秒开篇标题对比 MP4
-        vid_ok = False
-        if ffmpeg and final_mp4.is_file():
-            ov_png = pipeline_dir / f"_tmp_hook_v{idx + 1}.png"
-            ov_im = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0, 0))
-            ov_d = ImageDraw.Draw(ov_im)
-            max_w = min(640, SAFE_ZONE["x_max"] - SAFE_ZONE["x_min"] - 40)
-            fnt, fitted = fit_text_line(ov_d, clean_headline, font_path, max_width=max_w - 40, max_size=42 if use_borderless else 34, min_size=22)
-            by0, by1 = SAFE_ZONE["y_min"] + 20, SAFE_ZONE["y_min"] + 96
-            if use_borderless:
-                ov_d.text((SUBTITLE_CENTER_X, (by0 + by1) // 2), fitted, font=fnt, fill=(255, 224, 51, 255), anchor="mm", stroke_width=6, stroke_fill=(12, 12, 12, 250))
-            else:
-                bb = ov_d.textbbox((0, 0), fitted, font=fnt)
-                bw = min(max_w, max(260, int(bb[2] - bb[0]) + 48))
-                bx0 = max(SAFE_ZONE["x_min"] + 10, SUBTITLE_CENTER_X - bw // 2)
-                ov_d.rounded_rectangle([(bx0, by0), (bx0 + bw, by1)], radius=16, fill=(15, 23, 42, 226), outline=(250, 204, 21, 230), width=2)
-                ov_d.text((bx0 + bw // 2, (by0 + by1) // 2), fitted, font=fnt, fill=(250, 204, 21, 255), anchor="mm")
-            ov_im.save(ov_png)
-            try:
-                result = run_cmd([
+        # 一次性提取共享中后段 [hook_cut_sec, end]：优先零重渲染 -c copy，GOP 过长时单次切片后 3 变体共用 -c copy 拼接
+        if ffmpeg and final_mp4.is_file() and body_expected >= 0.4:
+            if snapped_kf:
+                r_cp = run_cmd([
                     ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-t", "3.0", "-i", str(final_mp4),
-                    "-i", str(ov_png),
-                    "-filter_complex", "[0:v][1:v]overlay=0:0:enable='between(t,0,3.0)'[v]",
-                    "-map", "[v]", "-map", "0:a?",
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k", "-t", "3.0",
-                    str(out_vid),
+                    "-ss", f"{hook_cut_sec:.4f}",
+                    "-i", str(final_mp4),
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    str(body_mp4),
                 ], check=False)
-                vid_ok = result.returncode == 0 and out_vid.is_file() and out_vid.stat().st_size > 0
-            finally:
-                ov_png.unlink(missing_ok=True)
+                if r_cp.returncode == 0 and body_mp4.is_file() and body_mp4.stat().st_size > 0:
+                    try:
+                        bd = media_duration_sec(ffprobe_media(body_mp4))
+                        if abs(bd - body_expected) <= 0.45:
+                            body_ready = True
+                            body_timescale = orig_timescale
+                    except Exception:
+                        body_ready = False
+            if not body_ready:
+                body_timescale = 90000
+                audio_args = (
+                    ["-c:a", "aac", "-ar", str(a_sr), "-ac", str(a_ch), "-b:a", "128k"]
+                    if has_audio else ["-an"]
+                )
+                r_re = run_cmd([
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{hook_cut_sec:.4f}",
+                    "-i", str(final_mp4),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                    "-pix_fmt", "yuv420p", "-r", str(fps_int),
+                    "-video_track_timescale", str(body_timescale),
+                    *audio_args,
+                    str(body_mp4),
+                ], check=False)
+                body_ready = r_re.returncode == 0 and body_mp4.is_file() and body_mp4.stat().st_size > 0
 
-        variants.append({
-            "variant_id": f"hook_v{idx + 1}",
-            "changed_variable": "opening_title_overlay",
-            "headline": raw_t,
-            "cover_jpg": str(out_img.resolve()) if out_img.is_file() else None,
-            "video_mp4": str(out_vid.resolve()) if vid_ok else None,
-            "duration_sec": 3.0 if vid_ok else 0.0,
-        })
+        # 抽取结果倒叙高光底帧（来自中后段）
+        rev_frame_img: Optional[Image.Image] = None
+        if ffmpeg and final_mp4.is_file():
+            rev_png = td_p / "rev_source_frame.png"
+            r_rf = run_cmd([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{reverse_ts:.3f}",
+                "-i", str(final_mp4),
+                "-frames:v", "1",
+                str(rev_png),
+            ], check=False)
+            if r_rf.returncode == 0 and rev_png.is_file():
+                with Image.open(rev_png) as rf_im:
+                    rev_frame_img = rf_im.convert("RGB")
+
+        enc_audio_args = (
+            ["-c:a", "aac", "-ar", str(a_sr), "-ac", str(a_ch), "-b:a", "128k"]
+            if has_audio else ["-an"]
+        )
+
+        for idx, spec in enumerate(angle_specs):
+            angle = spec["angle"]
+            audit_res = audit_three_track_complementarity(
+                spec["visual_cue"],
+                spec["seed_headline"],
+                first_spoken,
+                sentences=sentences,
+                raw_intel=raw_intel,
+            )
+            final_headline = str(audit_res.get("final_opening_text") or spec["seed_headline"]).strip()
+            out_img = pipeline_dir / f"09_cover_v{idx + 1}.jpg"
+            out_vid = pipeline_dir / f"09_hook_v{idx + 1}.mp4"
+
+            ov_img, eval_box = _render_hook_overlay_png(
+                angle,
+                width=vid_w,
+                height=vid_h,
+                headline=final_headline,
+                subline=spec["subline"],
+                badge=spec["badge"],
+                big_number=spec["big_number"],
+                font_path=font_path,
+                base_frame=rev_frame_img if angle == "result_reverse" else None,
+            )
+            ov_png = td_p / f"ov_v{idx + 1}.png"
+            (ov_img.convert("RGB") if angle == "result_reverse" else ov_img).save(ov_png)
+
+            intro_mp4 = td_p / f"intro_v{idx + 1}.mp4"
+            intro_ok = False
+            vid_ok = False
+            body_reused_flag = False
+            full_dur = 0.0
+
+            if ffmpeg and final_mp4.is_file() and total_dur > 0.5:
+                if angle == "result_reverse":
+                    cmd_intro = [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-loop", "1", "-t", f"{hook_cut_sec:.4f}", "-i", str(ov_png),
+                        "-t", f"{hook_cut_sec:.4f}", "-i", str(final_mp4),
+                        "-filter_complex", f"[0:v]fps={fps_int},scale={vid_w}:{vid_h},format=yuv420p[v]",
+                        "-map", "[v]",
+                        *(["-map", "1:a:0"] if has_audio else []),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                        "-pix_fmt", "yuv420p", "-r", str(fps_int),
+                        "-video_track_timescale", str(body_timescale),
+                        *enc_audio_args,
+                        "-t", f"{hook_cut_sec:.4f}",
+                        str(intro_mp4),
+                    ]
+                elif angle == "contrarian_closeup":
+                    zw = int(round(vid_w * 1.18))
+                    zh = int(round(vid_h * 1.18))
+                    zw += zw % 2
+                    zh += zh % 2
+                    cx_px = max(0, min(zw - vid_w, int(round(face_cx * zw - vid_w * 0.5))))
+                    cy_px = max(0, min(zh - vid_h, int(round(face_cy * zh - vid_h * 0.38))))
+                    cmd_intro = [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-t", f"{hook_cut_sec:.4f}", "-i", str(final_mp4),
+                        "-i", str(ov_png),
+                        "-filter_complex",
+                        f"[0:v]scale={zw}:{zh},crop={vid_w}:{vid_h}:{cx_px}:{cy_px},fps={fps_int},format=rgba[bg];"
+                        f"[bg][1:v]overlay=0:0,format=yuv420p[v]",
+                        "-map", "[v]",
+                        *(["-map", "0:a:0"] if has_audio else []),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                        "-pix_fmt", "yuv420p", "-r", str(fps_int),
+                        "-video_track_timescale", str(body_timescale),
+                        *enc_audio_args,
+                        "-t", f"{hook_cut_sec:.4f}",
+                        str(intro_mp4),
+                    ]
+                else:  # number_proof
+                    blur_l = max(2, min(6, min(vid_w, vid_h) // 60))
+                    blur_c = max(1, min(3, blur_l // 2))
+                    cmd_intro = [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-t", f"{hook_cut_sec:.4f}", "-i", str(final_mp4),
+                        "-i", str(ov_png),
+                        "-filter_complex",
+                        f"[0:v]scale={vid_w}:{vid_h},boxblur=luma_radius={blur_l}:chroma_radius={blur_c},fps={fps_int},format=rgba[bg];"
+                        f"[bg][1:v]overlay=0:0,format=yuv420p[v]",
+                        "-map", "[v]",
+                        *(["-map", "0:a:0"] if has_audio else []),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                        "-pix_fmt", "yuv420p", "-r", str(fps_int),
+                        "-video_track_timescale", str(body_timescale),
+                        *enc_audio_args,
+                        "-t", f"{hook_cut_sec:.4f}",
+                        str(intro_mp4),
+                    ]
+                r_in = run_cmd(cmd_intro, check=False)
+                intro_ok = r_in.returncode == 0 and intro_mp4.is_file() and intro_mp4.stat().st_size > 0
+
+                if intro_ok and body_ready:
+                    concat_list = td_p / f"concat_v{idx + 1}.txt"
+                    def _esc_concat(p: Path) -> str:
+                        return str(p.resolve()).replace("'", "'\\''")
+                    concat_list.write_text(
+                        f"file '{_esc_concat(intro_mp4)}'\nfile '{_esc_concat(body_mp4)}'\n",
+                        encoding="utf-8",
+                    )
+                    r_cat = run_cmd([
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "concat", "-safe", "0",
+                        "-i", str(concat_list),
+                        "-c", "copy",
+                        "-movflags", "+faststart",
+                        str(out_vid),
+                    ], check=False)
+                    if r_cat.returncode == 0 and out_vid.is_file() and out_vid.stat().st_size > 0:
+                        try:
+                            full_dur = media_duration_sec(ffprobe_media(out_vid))
+                            if abs(full_dur - total_dur) <= 0.9:
+                                vid_ok = True
+                                body_reused_flag = True
+                        except Exception:
+                            vid_ok = False
+                    if not vid_ok:
+                        # 安全兜底：滤镜拼接共享 body_mp4，保证输出完整可播
+                        fc_cat = (
+                            "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]"
+                            if has_audio else
+                            "[0:v][1:v]concat=n=2:v=1:a=0[v]"
+                        )
+                        r_fb = run_cmd([
+                            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(intro_mp4),
+                            "-i", str(body_mp4),
+                            "-filter_complex", fc_cat,
+                            "-map", "[v]",
+                            *(["-map", "[a]"] if has_audio else []),
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                            "-pix_fmt", "yuv420p", "-r", str(fps_int),
+                            *enc_audio_args,
+                            "-movflags", "+faststart",
+                            str(out_vid),
+                        ], check=False)
+                        if r_fb.returncode == 0 and out_vid.is_file() and out_vid.stat().st_size > 0:
+                            vid_ok = True
+                            body_reused_flag = True
+                            try:
+                                full_dur = media_duration_sec(ffprobe_media(out_vid))
+                            except Exception:
+                                full_dur = total_dur
+                elif intro_ok:
+                    shutil.copy2(intro_mp4, out_vid)
+                    vid_ok = True
+                    full_dur = hook_cut_sec
+
+            # 抽取真实首帧保存为 09_cover_v{i}.jpg，确保与视频首帧像素一致并实测 360px 缩略图对比度
+            if vid_ok and ffmpeg:
+                r_cov = run_cmd([
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", "0.10",
+                    "-i", str(out_vid),
+                    "-frames:v", "1",
+                    "-q:v", "2",
+                    str(out_img),
+                ], check=False)
+                if r_cov.returncode != 0 or not out_img.is_file():
+                    ov_img.convert("RGB").save(out_img, quality=92)
+            else:
+                base_jpg = Path(cov.get("cover_jpg") or (pipeline_dir / "09_cover.jpg"))
+                if base_jpg.is_file():
+                    with Image.open(base_jpg) as bim:
+                        comp_cov = Image.alpha_composite(
+                            bim.convert("RGBA").resize((vid_w, vid_h), Image.Resampling.LANCZOS),
+                            ov_img,
+                        ).convert("RGB")
+                        comp_cov.save(out_img, quality=92)
+                else:
+                    ov_img.convert("RGB").save(out_img, quality=92)
+
+            c360 = measure_360px_thumb_contrast(out_img, eval_box=eval_box) if out_img.is_file() else {
+                "width_px": 360, "height_px": 640, "contrast_ratio": 0.0, "luma_std": 0.0, "legible_ok": False,
+            }
+
+            variants.append({
+                "variant_id": f"hook_v{idx + 1}",
+                "angle": angle,
+                "changed_variable": f"modular_hook_{angle}",
+                "headline": final_headline,
+                "visual_cue": spec["visual_cue"],
+                "cover_jpg": str(out_img.resolve()) if out_img.is_file() else None,
+                "video_mp4": str(out_vid.resolve()) if vid_ok else None,
+                "hook_cut_sec": round(hook_cut_sec, 3),
+                "duration_sec": round(full_dur, 3) if vid_ok else 0.0,
+                "full_duration_sec": round(full_dur, 3) if vid_ok else 0.0,
+                "body_reused": body_reused_flag,
+                "three_track_passed": bool(audit_res.get("passed")),
+                "three_track_audit": audit_res,
+                "thumb_360px_contrast": float(c360.get("contrast_ratio", 0.0)),
+                "thumb_360px_metrics": c360,
+            })
 
     out_json = pipeline_dir / "09_hook_variants.json"
     src_sha = sha256_file(final_mp4) if final_mp4.is_file() else ""
-    write_json(out_json, {"kind": "opening_title_overlay_preview", "source_video_sha256": src_sha, "count": len(variants), "variants": variants})
+    write_json(out_json, {
+        "kind": "modular_true_hook_variants",
+        "source_video_sha256": src_sha,
+        "hook_cut_sec": round(hook_cut_sec, 3),
+        "source_duration_sec": round(total_dur, 3),
+        "count": len(variants),
+        "variants": variants,
+    })
     return out_json
 
 
@@ -628,7 +1232,7 @@ def write_delivery_summary(
     hv_note = ""
     if hv_p.is_file():
         hv = read_json(hv_p)
-        hv_note = f"\n- **多版本开头标题预览**：已生成 {hv.get('count', 0)} 版开篇样片（`09_hook_variants.json` / `09_cover_v1..jpg`）"
+        hv_note = f"\n- **多版本开场成片对比**：已生成 {hv.get('count', 0)} 条完整可发布成片（`09_hook_variants.json` / `09_hook_v1..mp4` / `09_cover_v1..jpg`）"
 
     pend_manual = list(qa_report.get("required_manual_checks") or [])
     _manual_cn_map = {
@@ -1822,8 +2426,51 @@ def _record_cli_style_choices(
         print(f"[pipeline] [WARN] 命令行风格选择未记录为豁免：{exc}")
 
 
-def _enforce_style_lock(pipeline_dir: Path, allow_deviation: bool = False) -> None:
-    """出片前最后一道闸：未经用户同意，不许偏离所选风格的库标准。
+CREATIVE_MODES: Tuple[str, ...] = ("editorial", "replica")
+PIPELINE_PRESETS: Tuple[str, ...] = ("quick", "editorial", "replica")
+
+
+def _persist_applied_creative_mode(pipeline_dir: Path, creative_mode: str) -> None:
+    """将当前 creative_mode 持久化写入 style_spectrum_applied.json，供下游 QA 与进度卡读取。"""
+    applied_p = pipeline_dir / "style_spectrum_applied.json"
+    if not applied_p.is_file():
+        return
+    eff_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    try:
+        applied_obj = read_json(applied_p)
+    except Exception:
+        return
+    if isinstance(applied_obj, dict) and applied_obj.get("creative_mode") != eff_mode:
+        applied_obj["creative_mode"] = eff_mode
+        write_json(applied_p, applied_obj)
+
+
+def _audit_style_lock_compat(
+    audit_fn: Callable[..., Dict[str, Any]],
+    pipeline_dir: Path,
+    creative_mode: str = "editorial",
+) -> Dict[str, Any]:
+    """通过签名探测安全透传 creative_mode，兼容新旧 style_lock.audit_pipeline。"""
+    try:
+        sig = inspect.signature(audit_fn)
+        params = sig.parameters
+        accepts_creative_mode = (
+            "creative_mode" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        accepts_creative_mode = False
+    if accepts_creative_mode:
+        return audit_fn(pipeline_dir, creative_mode=creative_mode)
+    return audit_fn(pipeline_dir)
+
+
+def _enforce_style_lock(
+    pipeline_dir: Path,
+    allow_deviation: bool = False,
+    creative_mode: str = "editorial",
+) -> None:
+    """出片前最后一道闸：按创作模式（editorial 视觉 Design Tokens / replica 1:1 全硬锁）校验风格锁。
 
     用户实测过「Agent 会默认改风格的标准」——放大字号、换颜色、加转场、动 B-roll 比例，
     而且不说。这里在渲染前把「库里写的」和「管线里实际在用的」对撞一次，
@@ -1831,7 +2478,8 @@ def _enforce_style_lock(pipeline_dir: Path, allow_deviation: bool = False) -> No
     """
     from style_lock import audit_pipeline, render_report
 
-    rep = audit_pipeline(pipeline_dir)
+    eff_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    rep = _audit_style_lock_compat(audit_pipeline, pipeline_dir, creative_mode=eff_mode)
     if rep.get("ok"):
         return
     print("\n" + render_report(rep))
@@ -1921,6 +2569,27 @@ def _prepare_v6_director(
             raw = read_json(Path(director_plan_path))
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"外部导演总谱 {director_plan_path} 读取失败：{exc}") from exc
+        if director_plan.is_compact_director_plan(raw):
+            try:
+                expanded = director_plan.expand_compact_director_plan(
+                    raw,
+                    audio,
+                    style_id=style_id or raw.get("style_id") or "style_02",
+                    composition_profile=profile,
+                    inventory=inventory,
+                    visual_index=visual_index,
+                    pipeline_dir=pipeline_dir,
+                    valid_broll_names=valid_broll,
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"外部紧凑导演总谱 {director_plan_path} 展开校验失败，已停止出片：{exc}") from exc
+            write_json(plan_path, expanded)
+            print(f"[pipeline] 已展开校验并落盘紧凑导演总谱 -> {plan_path}")
+            return {
+                "source": expanded.get("source"),
+                "plan_path": str(plan_path),
+                "native_style_mode": bool(expanded.get("native_style_mode")),
+            }
         checked = director_plan.validate_director_plan(
             raw, audio, profile,
             valid_broll_names=valid_broll,
@@ -2138,10 +2807,19 @@ def run_visual_to_delivery(
     cover_photo: Optional[Path] = None,
     cover_group_photo: Optional[Path] = None,
     hero_photo: Optional[Path] = None,
-    sfx_mode: str = "legacy",
+    sfx_mode: Optional[str] = None,
     audio_palette: Optional[str] = None,
     mix_profile: Optional[str] = None,
+    creative_mode: str = "editorial",
 ) -> Dict[str, Any]:
+    eff_creative_mode = "replica" if str(creative_mode or "editorial").strip().lower() == "replica" else "editorial"
+    eff_sfx_mode = (
+        str(sfx_mode).strip().lower()
+        if sfx_mode is not None
+        else ("legacy" if eff_creative_mode == "replica" else "editorial")
+    )
+    eff_mix_profile = str(mix_profile or "auto").strip().lower()
+    _persist_applied_creative_mode(pipeline_dir, eff_creative_mode)
     _ensure_reedit_compliance_report(pipeline_dir, whitelist_path=whitelist_path)
     # 口播干净度：锁定人声再转写一遍，看还有多少秒对不上成稿（别人的话/废话）。
     # 用户实测过「16-19 秒、35-39 秒还有导演/摄影师的声音」——离线指标全绿也拦不住，
@@ -2224,19 +2902,23 @@ def run_visual_to_delivery(
         step6_kwargs: Dict[str, Any] = dict(
             style_id=style_id, no_flower_text=no_flower_text,
             keep_manual_texts=keep_existing_edl and keep_edl, no_v6_director=no_v6_director,
-            sfx_mode=sfx_mode, audio_palette=audio_palette,
+            sfx_mode=eff_sfx_mode, audio_palette=audio_palette,
         )
         if use_kinetic_stage:
             step6_kwargs["enable_v6_director"] = True
         run_step6(pipeline_dir, **step6_kwargs)
         write_source_review(pipeline_dir)
         run_step7(pipeline_dir, track=track, lut_name=lut_name, style_id=style_id)
-        _enforce_style_lock(pipeline_dir, allow_deviation=allow_style_deviation)
+        _enforce_style_lock(
+            pipeline_dir,
+            allow_deviation=allow_style_deviation,
+            creative_mode=eff_creative_mode,
+        )
         run_step8(
             pipeline_dir,
             licenses_path=licenses_path,
             out_dir=(ws or {}).get("out_dir"),
-            mix_profile=mix_profile,
+            mix_profile=eff_mix_profile,
         )
         run_step9(
             pipeline_dir,
@@ -3028,7 +3710,7 @@ def _finalize_knowledge_animation_qa(
     return qa_payload
 
 
-def main() -> None:
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="short-video-studio 专业端到端流水线编排器 (支持三入口与多账号隔离)")
 
     g_entry = parser.add_argument_group("1. 核心入口与项目定位")
@@ -3043,6 +3725,18 @@ def main() -> None:
         choices=["full", "plan-only", "lock-preview", "reedit-visuals", "relock-voice", "patch-lines", "render-locked", "code-video", "knowledge-animation"],
         default=None,
         help="精细执行动作（plan-only 出确认单 / full 全流程 / patch-lines 改几句 / reedit-visuals 只改画面）",
+    )
+    g_entry.add_argument(
+        "--creative-mode",
+        choices=list(CREATIVE_MODES),
+        default=None,
+        help="创作模式：editorial（默认：风格作视觉 Design Tokens + 元素因果软边界 + 减法混音）| replica（1:1 像素硬锁 + 原草稿 legacy 音效契约）",
+    )
+    g_entry.add_argument(
+        "--preset",
+        choices=list(PIPELINE_PRESETS),
+        default=None,
+        help="快捷高频预设：quick（默认 editorial 快速直出 MP4）| editorial（标准创作模式）| replica（1:1 像素复刻模式）",
     )
     g_entry.add_argument("--track", choices=["store", "creator"], default="store", help="账号轨道：store(门店) / creator(个人博主)")
     g_entry.add_argument("--style-id", help="可选：套用风格谱模板 ID (style_01 ~ style_24)")
@@ -3067,8 +3761,18 @@ def main() -> None:
     g_audio.add_argument("--force-tts", action="store_true", help="强制使用文案生成 TTS 配音")
     g_audio.add_argument("--bgm", help="自定义 BGM 文件路径")
     g_audio.add_argument("--audio-palette", help="指定 editorial 声学套系 palette_id（未传 --bgm 时使用 audio_editorial/bgm/<palette_id>）")
-    g_audio.add_argument("--sfx-mode", choices=["legacy", "editorial"], default="legacy", help="音效模式：legacy（默认）| editorial（克制物理拟音）")
-    g_audio.add_argument("--mix-profile", choices=["auto", "legacy", "editorial"], default="auto", help="混音曲线：auto（默认随 sfx_mode）| legacy | editorial")
+    g_audio.add_argument(
+        "--sfx-mode",
+        choices=["legacy", "editorial"],
+        default=None,
+        help="音效模式：未显式指定时 editorial 模式默认 editorial（克制物理拟音），replica 模式默认 legacy（原草稿音效）",
+    )
+    g_audio.add_argument(
+        "--mix-profile",
+        choices=["auto", "legacy", "editorial"],
+        default="auto",
+        help="混音曲线：auto（默认随 sfx_mode 自动切换 editorial 减法混音 / legacy）| legacy | editorial",
+    )
     g_audio.add_argument("--pause-sec", type=float, help="基准句间停顿，显式值覆盖账号配置 (0.14-0.32s)")
     g_audio.add_argument("--patch-json", help="patch-lines 模式：增量改句 JSON 路径（仅替换指定 sentence_id，不动其余原声）")
     g_audio.add_argument("--dialect", choices=["mandarin", "cantonese", "dialect"], default="mandarin", help="口播语种，用于转写与盲听复核")
@@ -3189,8 +3893,62 @@ def main() -> None:
         default=None,
         help="入口 3 (code-video)：7 大美学视觉预设",
     )
+    return parser
+
+
+def resolve_runtime_modes(args: argparse.Namespace) -> Dict[str, Any]:
+    """统一解析 --preset / --creative-mode / --sfx-mode / --mix-profile 的优先级与默认值。"""
+    preset = getattr(args, "preset", None)
+    explicit_creative = getattr(args, "creative_mode", None)
+    if explicit_creative in CREATIVE_MODES:
+        creative_mode = str(explicit_creative)
+    elif preset == "replica":
+        creative_mode = "replica"
+    else:
+        creative_mode = "editorial"
+
+    explicit_sfx = getattr(args, "sfx_mode", None)
+    if explicit_sfx in ("legacy", "editorial"):
+        sfx_mode = str(explicit_sfx)
+    elif creative_mode == "replica":
+        sfx_mode = "legacy"
+    else:
+        sfx_mode = "editorial"
+
+    mix_profile = str(getattr(args, "mix_profile", "auto") or "auto").strip().lower()
+    if mix_profile not in ("auto", "legacy", "editorial"):
+        mix_profile = "auto"
+    resolved_mix_profile = sfx_mode if mix_profile == "auto" else mix_profile
+
+    exports = getattr(args, "exports", None)
+    if exports is None and preset == "quick":
+        exports = "mp4"
+
+    return {
+        "preset": preset,
+        "creative_mode": creative_mode,
+        "sfx_mode": sfx_mode,
+        "mix_profile": mix_profile,
+        "resolved_mix_profile": resolved_mix_profile,
+        "exports": exports,
+    }
+
+
+def main() -> None:
+    parser = build_argument_parser()
     args = parser.parse_args()
+    runtime_modes = resolve_runtime_modes(args)
+    args.creative_mode = runtime_modes["creative_mode"]
+    args.sfx_mode = runtime_modes["sfx_mode"]
+    args.mix_profile = runtime_modes["mix_profile"]
+    if args.exports is None and runtime_modes["exports"] is not None:
+        args.exports = runtime_modes["exports"]
     non_interactive = bool(args.non_interactive or os.environ.get("SVS_NON_INTERACTIVE") == "1")
+    print(
+        f"[pipeline] 创作模式={args.creative_mode}"
+        + (f" (preset={runtime_modes['preset']})" if runtime_modes.get("preset") else "")
+        + f" | 音效={args.sfx_mode} | 混音={args.mix_profile}->{runtime_modes['resolved_mix_profile']}"
+    )
     if args.mode is None:
         if args.entry == "new":
             args.mode = "plan-only"
@@ -3342,12 +4100,13 @@ def main() -> None:
             j_cut_frames = int(rt_cfg["j_cut_frames"])  # 严格保留 0 帧直切，禁止 `or 3` 吞掉
         if args.mode != "render-locked":
             applied_p = apply_to_pipeline(lib_once, active_style_id, pipeline_dir)
+            applied_obj = read_json(applied_p)
+            applied_obj["creative_mode"] = args.creative_mode
             if args.j_cut_frames is not None or args.subtitle_template or args.lut:
-                applied_obj = read_json(applied_p)
                 applied_obj["subtitle_template"] = subtitle_template
                 applied_obj["lut_file"] = lut_name
                 applied_obj["j_cut_frames"] = j_cut_frames
-                write_json(applied_p, applied_obj)
+            write_json(applied_p, applied_obj)
         if bgm_p is None and not getattr(args, "audio_palette", None):
             try:
                 from vibe_sound import get_style_sound_profile
@@ -3817,6 +4576,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
     elif args.mode == "plan-only":
         if args.entry == "new" and not args.raw_dir:
@@ -3950,6 +4710,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
     else:
         if args.mode in ("full", "lock-preview"):
@@ -4098,6 +4859,7 @@ def main() -> None:
             sfx_mode=args.sfx_mode,
             audio_palette=args.audio_palette,
             mix_profile=args.mix_profile,
+            creative_mode=args.creative_mode,
         )
 
     if res.get("paused_for_director"):

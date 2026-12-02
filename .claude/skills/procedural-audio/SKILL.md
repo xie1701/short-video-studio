@@ -46,7 +46,7 @@ ak.write("impact.wav", ak.master(ak.fade(mix, fade_out=0.6)))
 - `render()` returns a peak-normalised `(2, n)` array, so levels are set only by the `place(..., gain_db)` call.
 - `noise_sweep(dur, f0, f1)` rises when f1 > f0 and falls (a whoosh) when f1 < f0.
 - `sub_drop()` makes a falling sine boom.
-- `master()` drives the limiter by a fixed 2 dB, then peaks at −1 dBFS.
+- `master()` drives the limiter by a fixed 2 dB, then peaks at −1 dBFS (when rendering stems destined for final AAC short-video delivery, pull `peak_db` down to around −1.7 to −2.0 dBFS or leave master bus headroom to guard against AAC true-peak overshoot).
 
 ## Workflow
 0. On a new machine, follow the setup guide and verify the needed engine with `probe` before composing.
@@ -79,4 +79,4 @@ Healthy pitched sounds show the played note plus its harmonics (+12, +19, +24), 
 - **Limiting:** don't slam a limiter after summing. It flattens exactly the hit you want to stand out.
 - **Run-to-run variation:** some Surge presets contain randomness, so re-renders can differ by about 1–2 dB.
 - **Built-in patterns:** Sequences, Rhythms and Arps presets run their own internal patterns. Write the notes yourself when timing must lock to a BPM.
-- **Target levels:** around −16 to −14 LUFS with peaks at −1 dBFS works well for video beds and stingers.
+- **Target levels (aligned with short-video delivery hard gate):** final short-video deliverables target **-14.0 LUFS** (±1.5 LUFS) with decoded true peak **≤ -0.5 dBTP**. Guard against **AAC true-peak overshoot** (+1.0 to +1.2 dBTP from AAC MDCT reconstruction): leave ≥ 1.2 dB headroom on intermediate 48 kHz WAV masters (target ≤ -1.7 dBTP before AAC encoding) and remeasure the final encoded file with `ebur128=peak=true`. The **-16 LUFS** figure is an optional reference for podcasts / broadcast long-form programs only.

@@ -16,7 +16,8 @@
   3. 应用配置：pipeline/style_spectrum_applied.json vs 风格库条目
 
 用法：
-  python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline          # 只检查，PASS/FAIL
+  python3 scripts/style_lock.py --pipeline-dir <项目>/pipeline          # 只检查，PASS/FAIL（默认 replica）
+  python3 scripts/style_lock.py --pipeline-dir <p> --creative-mode editorial  # 仅硬锁视觉品牌 Design Tokens
   python3 scripts/style_lock.py --style-id style_01                     # 只查库与蓝图自洽
   python3 scripts/style_lock.py --style-id style_01 --check-dna         # 附加深层 DNA 自检
   python3 scripts/style_lock.py --pipeline-dir <p> --json               # 机读
@@ -39,12 +40,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import ASSETS_DIR, read_json, write_json
+from common import ASSETS_DIR, read_json, resolve_render_subtitle_template, write_json
 
 LIB_PATH = ASSETS_DIR / "style_spectrum" / "style_spectrum_library.json"
 TPL_PATH = ASSETS_DIR / "subtitle_templates" / "templates.json"
 BP_PATH = ASSETS_DIR / "style_spectrum" / "template_blueprints.json"
 WAIVER_NAME = "00_style_waiver.json"
+
+CREATIVE_MODES: Tuple[str, ...] = ("replica", "editorial")
+DEFAULT_CREATIVE_MODE: str = "replica"
 
 # 字幕模板里必须 100% 一致的字段（这些直接决定屏幕上长什么样）
 SUBTITLE_FIELDS: Tuple[Tuple[str, str], ...] = (
@@ -99,6 +103,37 @@ APPLIED_BLOCKS: Tuple[Tuple[str, str], ...] = (
     ("source_jianying_font", "源字体名"),
 )
 
+# editorial 模式下放行的叙事节奏/结构项（仅 replica 模式硬锁；视觉品牌 Design Tokens 始终硬锁）
+EDITORIAL_RELAXED_APPLIED_KEYS = frozenset({
+    "transition_and_packaging",
+    "broll_overlay_ratio_target",
+    "packaging_techniques",
+    "pip_composition_spec",
+    "giant_text_spec",
+})
+
+
+def _normalize_creative_mode(creative_mode: Optional[str]) -> str:
+    """规范化校验模式：支持 replica（100% 硬锁）与 editorial（仅硬锁视觉品牌 Design Tokens）。"""
+    if creative_mode is None:
+        return DEFAULT_CREATIVE_MODE
+    mode = str(creative_mode).strip().lower()
+    if not mode:
+        return DEFAULT_CREATIVE_MODE
+    if mode not in CREATIVE_MODES:
+        raise ValueError(f"不支持的 creative_mode={creative_mode!r}，仅支持 {' | '.join(CREATIVE_MODES)}")
+    return mode
+
+
+def _visual_truth_subtitle_patch(style_id: str) -> Dict[str, Any]:
+    """读取 style_visual_truth.py 中残余的 subtitle_patch（单一真源下必须为空字典）。"""
+    try:
+        import style_visual_truth
+        raw = (style_visual_truth.get_visual_truth(style_id) or {}).get("subtitle_patch")
+        return dict(raw) if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
 
 def _load_lib() -> Dict[str, Any]:
     return read_json(LIB_PATH)
@@ -148,15 +183,28 @@ class LockReport(dict):
         return bool(self.get("ok"))
 
 
-def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
+def audit_pipeline(pipeline_dir: Path, creative_mode: Optional[str] = None) -> Dict[str, Any]:
     lib = _load_lib()
     tpls = _templates()
     bps = _blueprints()
     deviations: List[Dict[str, Any]] = []
+    relaxed: List[Dict[str, Any]] = []
     notes: List[str] = []
 
     applied_p = pipeline_dir / "style_spectrum_applied.json"
     applied: Dict[str, Any] = read_json(applied_p) if applied_p.exists() else {}
+    if creative_mode is not None:
+        mode = _normalize_creative_mode(creative_mode)
+    else:
+        raw_applied_mode = str(applied.get("creative_mode") or "").strip().lower()
+        if raw_applied_mode in CREATIVE_MODES:
+            mode = raw_applied_mode
+        else:
+            if raw_applied_mode:
+                notes.append(
+                    f"style_spectrum_applied.json 中 creative_mode={raw_applied_mode!r} 非法，已回退 {DEFAULT_CREATIVE_MODE}"
+                )
+            mode = DEFAULT_CREATIVE_MODE
     style_id = str(applied.get("style_id") or "")
 
     # 管线里没记风格时，退回 04_edl.json 里的 style_id（仍算"用哪套"的证据）
@@ -172,34 +220,48 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
 
     if not style_id:
         return {
-            "ok": False, "style_id": "", "deviations": [], "waived": [],
+            "ok": False, "style_id": "", "creative_mode": mode,
+            "deviations": [], "waived": [], "relaxed": [],
             "notes": notes + ["管线没有记录用的是哪套风格（style_spectrum_applied.json / 04_edl.json 都没有）"],
         }
 
     entry = _lib_entry(lib, style_id)
     if entry is None:
         return {
-            "ok": False, "style_id": style_id, "deviations": [], "waived": [],
+            "ok": False, "style_id": style_id, "creative_mode": mode,
+            "deviations": [], "waived": [], "relaxed": [],
             "notes": notes + [f"风格库里没有 {style_id}"],
         }
 
-    # ---- 1. 字幕：管线实际用的 template_config vs templates.json
+    # ---- 1. 字幕：直接校验最终生效模板 vs templates.json，并封堵已废除的 truth_subtitle_patch 旁路
     subs_p = pipeline_dir / "05_subtitles.json"
     if subs_p.exists():
         subs = read_json(subs_p) or {}
         tid = str(subs.get("template_id") or "")
         expect_tpl = tpls.get(tid) or tpls.get(style_id)
         actual_tpl = subs.get("template_config")
+        raw_bypass_patch = subs.get("truth_subtitle_patch")
+        if raw_bypass_patch:
+            deviations.append({
+                "field": "subtitles.truth_subtitle_patch", "cn": "已废除的字幕旁路覆写",
+                "expected": None, "actual": raw_bypass_patch,
+            })
         if not expect_tpl:
             notes.append(f"05_subtitles.json 的模板 {tid} 在 templates.json 里不存在，跳过字幕比对")
         elif isinstance(actual_tpl, dict):
+            effective_tpl = resolve_render_subtitle_template(subs, None, tpls, style_id, exact_dur=15.0)
             for key, cn in SUBTITLE_FIELDS:
-                if key not in expect_tpl and key not in actual_tpl:
+                if key not in expect_tpl and key not in actual_tpl and key not in effective_tpl:
                     continue
                 if not _same(expect_tpl.get(key), actual_tpl.get(key)):
                     deviations.append({
                         "field": f"subtitles.{key}", "cn": f"字幕{cn}",
                         "expected": expect_tpl.get(key), "actual": actual_tpl.get(key),
+                    })
+                elif not _same(expect_tpl.get(key), effective_tpl.get(key)):
+                    deviations.append({
+                        "field": f"subtitles.{key}", "cn": f"字幕最终渲染{cn}",
+                        "expected": expect_tpl.get(key), "actual": effective_tpl.get(key),
                     })
         # 模板身份本身也要一致
         if tid and tid != style_id and tid != str(applied.get("subtitle_template") or style_id):
@@ -210,7 +272,7 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
     else:
         notes.append("还没有 05_subtitles.json（未跑字幕步），字幕项未比对")
 
-    # ---- 2. 蓝图：subtitle_override / giant_count vs 单源
+    # ---- 2. 蓝图：subtitle_override（视觉品牌 Design Tokens 恒锁）/ giant_count（editorial 放行）
     bp = bps.get(style_id) or {}
     so = bp.get("subtitle_override") or {}
     if so:
@@ -236,10 +298,14 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
     exp_giant = ((entry.get("packaging_techniques") or {}).get("giant_impact_count"))
     if ov.get("giant_count") is not None and exp_giant is not None:
         if not _same(ov.get("giant_count"), exp_giant):
-            deviations.append({
+            item = {
                 "field": "blueprint.overlay_style.giant_count", "cn": "蓝图巨字条数",
                 "expected": exp_giant, "actual": ov.get("giant_count"),
-            })
+            }
+            if mode == "editorial":
+                relaxed.append(item)
+            else:
+                deviations.append(item)
 
     # ---- 3. 应用配置：style_spectrum_applied.json vs 库
     for key, cn in APPLIED_BLOCKS:
@@ -249,10 +315,14 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
         # subtitle_template 在库里不单存一份：它就是 style_id（resolve_style_runtime_config 同一个口径）
         expect_v = style_id if key == "subtitle_template" else entry.get(key)
         if not _same(expect_v, applied.get(key)):
-            deviations.append({
+            item = {
                 "field": f"applied.{key}", "cn": cn,
                 "expected": expect_v, "actual": applied.get(key),
-            })
+            }
+            if mode == "editorial" and key in EDITORIAL_RELAXED_APPLIED_KEYS:
+                relaxed.append(item)
+            else:
+                deviations.append(item)
 
     # 源草稿零转场是硬约束：任何风格都必须是硬切
     tr = (applied.get("transition_and_packaging") or {}).get("transitions")
@@ -287,6 +357,12 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
                         "expected": exp_lut_name, "actual": act_lut_name,
                     })
 
+    if mode == "editorial" and relaxed:
+        notes.append(
+            "editorial 模式放行叙事节奏项（不触发 FAIL）："
+            + ", ".join(r["field"] for r in relaxed)
+        )
+
     # ---- 豁免：只认点名字段，且必须写着是用户同意的
     waiver_p = pipeline_dir / WAIVER_NAME
     waiver = read_json(waiver_p) if waiver_p.exists() else {}
@@ -306,34 +382,57 @@ def audit_pipeline(pipeline_dir: Path) -> Dict[str, Any]:
         "ok": not blocking,
         "style_id": style_id,
         "style_name_cn": entry.get("style_name_cn"),
+        "creative_mode": mode,
         "deviations": blocking,
         "waived": waived,
+        "relaxed": relaxed,
         "notes": notes,
         "waiver_path": str(waiver_p) if waiver else "",
     }
 
 
-def audit_assets(style_id: str) -> Dict[str, Any]:
-    """不给管线目录时，只查「库 / 蓝图 / 字幕模板」三份资产自己自洽不自洽。"""
+def audit_assets(style_id: str, creative_mode: str = DEFAULT_CREATIVE_MODE) -> Dict[str, Any]:
+    """不给管线目录时，只查「库 / 蓝图 / 字幕模板 / 视觉真源」资产自己自洽不自洽。"""
+    mode = _normalize_creative_mode(creative_mode)
     lib = _load_lib()
     entry = _lib_entry(lib, style_id)
     if entry is None:
-        return {"ok": False, "style_id": style_id, "deviations": [{"field": "style", "cn": "风格", "expected": "库里存在", "actual": "不存在"}], "waived": [], "notes": []}
+        return {
+            "ok": False, "style_id": style_id, "creative_mode": mode,
+            "deviations": [{"field": "style", "cn": "风格", "expected": "库里存在", "actual": "不存在"}],
+            "waived": [], "relaxed": [], "notes": [],
+        }
     tpls = _templates()
     bp = _blueprints().get(style_id) or {}
     so = bp.get("subtitle_override") or {}
     base = tpls.get(style_id) or {}
-    devs = []
+    devs: List[Dict[str, Any]] = []
+    relaxed: List[Dict[str, Any]] = []
+    notes: List[str] = []
     for key, cn in BLUEPRINT_SUBTITLE_FIELDS:
         if key in ("name",):
             continue
         if key in base and key in so and not _same(base.get(key), so.get(key)):
             devs.append({"field": f"blueprint.subtitle_override.{key}", "cn": f"蓝图字幕{cn}", "expected": base.get(key), "actual": so.get(key)})
+    vt_patch = _visual_truth_subtitle_patch(style_id)
+    if vt_patch:
+        devs.append({
+            "field": "visual_truth.subtitle_patch", "cn": "视觉真源表违规字幕旁路补丁",
+            "expected": {}, "actual": vt_patch,
+        })
     exp_giant = (entry.get("packaging_techniques") or {}).get("giant_impact_count")
     ov = bp.get("overlay_style") or {}
     if ov.get("giant_count") is not None and exp_giant is not None and not _same(ov.get("giant_count"), exp_giant):
-        devs.append({"field": "blueprint.overlay_style.giant_count", "cn": "蓝图巨字条数", "expected": exp_giant, "actual": ov.get("giant_count")})
-    return {"ok": not devs, "style_id": style_id, "deviations": devs, "waived": [], "notes": []}
+        item = {"field": "blueprint.overlay_style.giant_count", "cn": "蓝图巨字条数", "expected": exp_giant, "actual": ov.get("giant_count")}
+        if mode == "editorial":
+            relaxed.append(item)
+            notes.append("editorial 模式放行叙事节奏项：blueprint.overlay_style.giant_count")
+        else:
+            devs.append(item)
+    return {
+        "ok": not devs, "style_id": style_id, "creative_mode": mode,
+        "deviations": devs, "waived": [], "relaxed": relaxed, "notes": notes,
+    }
 
 
 def check_style_dna_integrity(style_id: str) -> Dict[str, Any]:
@@ -387,21 +486,24 @@ def check_style_dna_integrity(style_id: str) -> Dict[str, Any]:
     _add("subtitle_template_present", "字幕模板存在", bool(tpl), "templates.json 有该风格", "缺失")
     _add("blueprint_present", "风格蓝图存在", bool(bp), "template_blueprints.json 有该风格", "缺失")
 
-    # 1) 描边真值：库里实测无描边，字幕/蓝图就不许悄悄改出粗黑描边
+    # 1) 描边真值：库里实测无描边，字幕/蓝图/视觉真源表就不许悄悄改出粗黑描边
     flower = entry.get("flower_text_spec") or {}
     sub_spec = entry.get("subtitle_spec") or {}
     bp_sub = bp.get("subtitle_override") or {}
+    vt_patch = _visual_truth_subtitle_patch(sid)
     stroke_modes = {
         "flower": str(flower.get("stroke_mode") or "none").strip().lower(),
         "subtitle": str(sub_spec.get("stroke_mode") or "").strip().lower(),
         "template": str(tpl.get("stroke_mode") or "").strip().lower(),
         "blueprint": str(bp_sub.get("stroke_mode") or "").strip().lower(),
+        "visual_truth_patch": str(vt_patch.get("stroke_mode") or "").strip().lower(),
     }
     stroke_widths = {
         "flower": flower.get("stroke_width"),
         "subtitle": sub_spec.get("stroke_width"),
         "template": tpl.get("stroke_width"),
         "blueprint": bp_sub.get("stroke_width"),
+        "visual_truth_patch": vt_patch.get("stroke_width"),
     }
     bad_widths = {}
     for key, value in stroke_widths.items():
@@ -414,13 +516,13 @@ def check_style_dna_integrity(style_id: str) -> Dict[str, Any]:
             bad_widths[key] = value
     if stroke_modes["flower"] == "none":
         stroke_ok = (
-            all(stroke_modes[k] in ("", "none") for k in ("subtitle", "template", "blueprint"))
+            all(stroke_modes[k] in ("", "none") for k in ("subtitle", "template", "blueprint", "visual_truth_patch"))
             and not bad_widths
             and all(float(stroke_widths[k] or 0.0) == 0.0
-                    for k in ("flower", "subtitle", "template", "blueprint"))
+                    for k in ("flower", "subtitle", "template", "blueprint", "visual_truth_patch"))
         )
     else:
-        observed = {stroke_modes[k] for k in ("subtitle", "template", "blueprint") if stroke_modes[k]}
+        observed = {stroke_modes[k] for k in ("subtitle", "template", "blueprint", "visual_truth_patch") if stroke_modes[k]}
         stroke_ok = len(observed) <= 1 and (not observed or stroke_modes["flower"] in observed) and not bad_widths
     _add(
         "stroke_mode_consistency",
@@ -642,13 +744,18 @@ def render_report(rep: Dict[str, Any]) -> str:
     lines: List[str] = []
     sid = rep.get("style_id") or "（未记录）"
     name = rep.get("style_name_cn") or ""
+    mode = str(rep.get("creative_mode") or DEFAULT_CREATIVE_MODE)
+    mode_tag = " [editorial 视觉品牌模式]" if mode == "editorial" else ""
     dna = rep.get("dna")
     if rep.get("ok"):
-        lines.append(f"[风格锁] PASS：{sid} {name} 完全按库里标准执行（未发现未经同意的改动）")
+        if mode == "editorial":
+            lines.append(f"[风格锁] PASS{mode_tag}：{sid} {name} 视觉品牌 Design Tokens 完全合规")
+        else:
+            lines.append(f"[风格锁] PASS：{sid} {name} 完全按库里标准执行（未发现未经同意的改动）")
     elif isinstance(dna, dict) and not rep.get("deviations"):
-        lines.append(f"[风格锁] FAIL：{sid} {name} 的深层 DNA 自检没通过")
+        lines.append(f"[风格锁] FAIL{mode_tag}：{sid} {name} 的深层 DNA 自检没通过")
     else:
-        lines.append(f"[风格锁] FAIL：{sid} {name} 有 {len(rep.get('deviations') or [])} 处偏离库标准，且没有用户同意")
+        lines.append(f"[风格锁] FAIL{mode_tag}：{sid} {name} 有 {len(rep.get('deviations') or [])} 处偏离库标准，且没有用户同意")
     for d in rep.get("deviations") or []:
         lines.append(f"  ✗ {d['cn']}（{d['field']}）：库里是 {_fmt(d['expected'])}，实际是 {_fmt(d['actual'])}")
     if rep.get("waived"):
@@ -668,9 +775,15 @@ def render_report(rep: Dict[str, Any]) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="风格锁：校验管线是否 100% 套用了所选风格的库标准")
+    ap = argparse.ArgumentParser(description="风格锁：校验管线是否按模式套用所选风格的库标准")
     ap.add_argument("--pipeline-dir", type=Path, default=None)
     ap.add_argument("--style-id", default=None, help="不给管线目录时，只查该风格的库与蓝图是否自洽")
+    ap.add_argument(
+        "--creative-mode",
+        choices=list(CREATIVE_MODES),
+        default=None,
+        help="校验模式：replica（100%% 硬锁库参数）| editorial（仅硬锁视觉品牌 Design Tokens，放行镜长/B-roll 占比/花字数量等叙事节奏项）；不传时优先读 style_spectrum_applied.json 的 creative_mode，缺省回退 replica",
+    )
     ap.add_argument("--waive", action="append", default=[], help="记录一个用户已同意的偏离字段（可多次）")
     ap.add_argument("--reason", default="", help="用户同意偏离的原话")
     ap.add_argument("--approved-by", default="用户")
@@ -680,7 +793,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.style_id and not args.pipeline_dir:
-        rep = audit_assets(args.style_id)
+        rep = audit_assets(args.style_id, creative_mode=args.creative_mode or DEFAULT_CREATIVE_MODE)
         if args.check_dna:
             rep = _merge_dna_report(rep, check_style_dna_integrity(args.style_id))
         print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else render_report(rep))
@@ -696,7 +809,7 @@ def main() -> None:
         (pdir / WAIVER_NAME).unlink(missing_ok=True)
         print(f"[风格锁] 已删除 {WAIVER_NAME}，回到严格 100% 套用")
 
-    rep = audit_pipeline(pdir)
+    rep = audit_pipeline(pdir, creative_mode=args.creative_mode)
     if args.waive:
         if not rep.get("style_id"):
             ap.error("管线里没记录风格，无法登记豁免")
@@ -706,7 +819,7 @@ def main() -> None:
             print(f"[风格锁] 注意：{', '.join(unknown)} 当前并不是偏离项（记下来也无害，但请确认字段名）")
         path = write_waiver(pdir, rep["style_id"], args.waive, args.reason, args.approved_by)
         print(f"[风格锁] 已记录用户同意的偏离 -> {path}")
-        rep = audit_pipeline(pdir)
+        rep = audit_pipeline(pdir, creative_mode=args.creative_mode)
 
     if args.check_dna:
         dna_style_id = str(rep.get("style_id") or args.style_id or "").strip()

@@ -104,7 +104,7 @@ class StyleLock24PipelineTests(unittest.TestCase):
         for sid in ("style_01", "style_11", "style_15", "style_08", "style_03"):
             entry = apply_style_spectrum.get_style_entry(lib, sid)
             track = str(entry.get("recommended_track") or "store")
-            expected_patch = dict(style_visual_truth.get_visual_truth(sid).get("subtitle_patch") or {})
+            self.assertEqual(dict(style_visual_truth.get_visual_truth(sid).get("subtitle_patch") or {}), {}, sid)
             with tempfile.TemporaryDirectory() as td:
                 pdir = Path(td) / "pipeline"
                 _seed_minimal_pipeline(pdir, sid, duration_sec=4.2)
@@ -112,43 +112,32 @@ class StyleLock24PipelineTests(unittest.TestCase):
                 subs = step5_subtitles.run_step5(pdir, track=track, template_id=sid)
 
                 self.assertEqual(subs["template_config"], templates[sid], sid)
-                self.assertEqual(subs.get("truth_subtitle_patch"), expected_patch, sid)
+                self.assertNotIn("truth_subtitle_patch", subs, sid)
                 self.assertFalse(subs.get("kinetic_stage_suppressed"), sid)
 
                 ass_txt = (pdir / "05_subtitles.ass").read_text(encoding="utf-8")
-                patched_kw = expected_patch.get("keyword_color")
-                if patched_kw:
-                    self.assertIn(_bgr_ass_color(patched_kw), ass_txt, sid)
-                    orig_kw = templates[sid]["keyword_color"]
-                    if orig_kw.upper() != patched_kw.upper():
-                        self.assertNotIn(_bgr_ass_color(orig_kw), ass_txt, sid)
+                self.assertIn(_bgr_ass_color(templates[sid]["keyword_color"]), ass_txt, sid)
 
-                if sid == "style_15":
-                    style_line = next(
-                        ln for ln in ass_txt.splitlines() if ln.startswith("Style: Default,")
-                    )
-                    self.assertEqual(style_line.split(",")[2], "58")
-                    render_tpl = {**templates[sid], **expected_patch}
-                    first_entry = subs["entries"][0]
-                    expected_bb, _ = step5_subtitles._compute_authoritative_subtitle_bbox(
-                        first_entry["text"],
-                        render_tpl,
-                        subs["font_path"],
-                        [],
-                        keywords=first_entry.get("keywords"),
-                    )
-                    self.assertEqual(first_entry["final_bbox"], expected_bb)
-                    unpatched_bb, _ = step5_subtitles._compute_authoritative_subtitle_bbox(
-                        first_entry["text"],
-                        templates[sid],
-                        subs["font_path"],
-                        [],
-                        keywords=first_entry.get("keywords"),
-                    )
-                    self.assertLess(first_entry["final_bbox"]["h"], unpatched_bb["h"])
+                style_line = next(
+                    ln for ln in ass_txt.splitlines() if ln.startswith("Style: Default,")
+                )
+                ass_parts = style_line.split(",")
+                self.assertEqual(ass_parts[2], str(templates[sid]["font_size"]), sid)
+                self.assertEqual(ass_parts[16], "0", f"{sid} ASS Outline 必须归 0（单一真源无描边）")
+
+                first_entry = subs["entries"][0]
+                expected_bb, _ = step5_subtitles._compute_authoritative_subtitle_bbox(
+                    first_entry["text"],
+                    templates[sid],
+                    subs["font_path"],
+                    [],
+                    keywords=first_entry.get("keywords"),
+                )
+                self.assertEqual(first_entry["final_bbox"], expected_bb, sid)
 
                 if sid == "style_03":
-                    self.assertFalse(any("display_lines" in e for e in subs["entries"]))
+                    self.assertTrue(subs["template_config"].get("dual_line_banner"))
+                    self.assertTrue(any("display_lines" in e for e in subs["entries"]))
 
         # style_02 默认走 kinetic_stage，不应写入 truth_subtitle_patch，且模板隔离保持完整
         with tempfile.TemporaryDirectory() as td:
@@ -166,7 +155,6 @@ class StyleLock24PipelineTests(unittest.TestCase):
         for sid in ("style_01", "style_11", "style_15", "style_08"):
             entry = apply_style_spectrum.get_style_entry(lib, sid)
             track = str(entry.get("recommended_track") or "store")
-            expected_patch = dict(style_visual_truth.get_visual_truth(sid).get("subtitle_patch") or {})
             with tempfile.TemporaryDirectory() as td:
                 pdir = Path(td) / "pipeline"
                 _seed_minimal_pipeline(pdir, sid, duration_sec=4.2)
@@ -174,30 +162,28 @@ class StyleLock24PipelineTests(unittest.TestCase):
                 subs = step5_subtitles.run_step5(pdir, track=track, template_id=sid)
                 pkg = {"style_id": sid, "kinetic_stage": {"enabled": False}, "visual_elements": []}
 
-                # <12s 短片也必须合并 truth_subtitle_patch，确保与 step5 final_bbox 100% 同源
+                # 单一视觉真源：<12s 短片解析出的模板与 step5 template_config / templates[sid] 100% 同源
                 resolved_tpl = render_mp4.resolve_render_subtitle_template(
                     subs, pkg, templates, sid, exact_dur=4.2,
                 )
-                for k, v in expected_patch.items():
-                    self.assertEqual(resolved_tpl.get(k), v, (sid, k))
+                self.assertEqual(resolved_tpl, templates[sid], sid)
 
-                # kinetic_stage 启用时不叠加 patch
+                # kinetic_stage 启用时同样严格保持单一真源模板
                 resolved_ks = render_mp4.resolve_render_subtitle_template(
                     subs, {"style_id": sid, "kinetic_stage": {"enabled": True}}, templates, sid, exact_dur=15.0,
                 )
                 self.assertEqual(resolved_ks, templates[sid], sid)
 
-                # export_hyperframes CSS 与 patch 一致
+                # export_hyperframes CSS 与 templates[sid] 单一真源一致（全 24 套均无描边）
                 css, _ = export_hyperframes._build_captions_track_html(
                     subs, templates, track_index=2, font_info=None, total_dur=4.2, pkg=pkg, style_id=sid,
                 )
-                self.assertIn(f"color: {expected_patch['keyword_color']};", css, sid)
-                if "font_size" in expected_patch:
-                    self.assertIn(f"font-size: {expected_patch['font_size']}px;", css, sid)
+                self.assertIn(f"color: {templates[sid]['keyword_color']};", css, sid)
+                self.assertIn(f"font-size: {templates[sid]['font_size']}px;", css, sid)
                 if sid == "style_08":
-                    self.assertIn(f"background: {expected_patch['bg_box_color']};", css)
+                    self.assertIn(f"background: {templates['style_08']['bg_box_color']};", css)
                 if sid == "style_01":
-                    self.assertIn(f"-webkit-text-stroke: 8px {expected_patch['stroke_color']};", css)
+                    self.assertIn("-webkit-text-stroke: 0px;", css)
 
                 # export_jianying 必须与 render_mp4 真实生成的 sub_cache_key 100% 一致并直接命中缓存 PNG
                 work_tmp = pdir / "_render_final"
@@ -299,8 +285,7 @@ class StyleLock24PipelineTests(unittest.TestCase):
                     fcpxml = export_jianying.build_fcpxml_tree(
                         pdir, "test_proj", layers, clip_media_map, {}, subs, pkg=pkg, exact_dur=4.2,
                     )
-                    self.assertIn('fontSize="58"', fcpxml)
-                    self.assertNotIn('fontSize="94"', fcpxml)
+                    self.assertIn(f'fontSize="{templates["style_15"]["font_size"]}"', fcpxml)
 
     def test_legacy_unpatched_duration_fallback_symmetric_across_all_outputs(self) -> None:
         lib = apply_style_spectrum.load_library()
@@ -316,7 +301,6 @@ class StyleLock24PipelineTests(unittest.TestCase):
                     _seed_minimal_pipeline(pdir, sid, duration_sec=dur)
                     apply_style_spectrum.apply_to_pipeline(lib, sid, pdir)
                     subs = step5_subtitles.run_step5(pdir, track=track, template_id=sid)
-                    # 模拟旧产物：移除 truth_subtitle_patch
                     subs.pop("truth_subtitle_patch", None)
                     common.write_json(pdir / "05_subtitles.json", subs)
                     common.write_json(pdir / "04_edl.json", {
@@ -369,13 +353,14 @@ class StyleLock24PipelineTests(unittest.TestCase):
                         pdir, "legacy_proj", layers, clip_media_map, {}, subs, pkg=pkg, exact_dur=dur,
                     )
 
+                    # 无论 <12s 或 >=12s 均绝不触发静默旁路覆写，三端 100% 遵循 templates[sid] 单一真源
                     if sid == "style_15":
-                        expected_fs = 58 if dur >= 12.0 else 94
+                        expected_fs = templates["style_15"]["font_size"]
                         self.assertEqual(rm_tpl["font_size"], expected_fs, dur)
                         self.assertIn(f"font-size: {expected_fs}px;", hf_css, dur)
                         self.assertIn(f'fontSize="{expected_fs}"', fcpxml, dur)
                     if sid == "style_08":
-                        expected_bg = "#0F1116CC" if dur >= 12.0 else templates["style_08"]["bg_box_color"]
+                        expected_bg = templates["style_08"]["bg_box_color"]
                         self.assertEqual(rm_tpl["bg_box_color"], expected_bg, dur)
                         self.assertIn(f"background: {expected_bg};", hf_css, dur)
 
@@ -392,7 +377,7 @@ class StyleLock24PipelineTests(unittest.TestCase):
                 apply_style_spectrum.apply_to_pipeline(lib, sid, pdir)
                 subs = step5_subtitles.run_step5(pdir, track=track, template_id=sid)
                 self.assertFalse(subs.get("kinetic_stage_suppressed"), sid)
-                self.assertTrue(subs.get("truth_subtitle_patch"), sid)
+                self.assertNotIn("truth_subtitle_patch", subs, sid)
 
                 pkg = {"style_id": sid, "kinetic_stage": {"enabled": True}, "visual_elements": []}
                 common.write_json(pdir / "06_packaging.json", pkg)
@@ -454,8 +439,7 @@ class StyleLock24PipelineTests(unittest.TestCase):
                     pdir, "ks_proj", layers, clip_media_map, {}, subs,
                 )
                 if sid == "style_15":
-                    self.assertIn('fontSize="94"', fcpxml)
-                    self.assertNotIn('fontSize="58"', fcpxml)
+                    self.assertIn(f'fontSize="{templates["style_15"]["font_size"]}"', fcpxml)
 
     def test_step5_infers_style_id_from_applied_when_template_omitted(self) -> None:
         lib = apply_style_spectrum.load_library()

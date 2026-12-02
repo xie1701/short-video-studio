@@ -37,6 +37,25 @@ TOL_B_ABS = 0.08              # B 覆盖占比：真值带外再放宽 8pp
 TOL_OPENING_ABS = 0           # 开场 3s 切数：必须等于真值
 TOL_LONGEST_REL = 1.30        # 最长镜 ≤ 真值 p90 × 1.3
 
+# ── 双模式分治常量（replica=精确复刻他片刀法 | editorial=降级为防极端失衡软护栏）──
+CREATIVE_MODES = ("replica", "editorial")
+DEFAULT_CREATIVE_MODE = "replica"
+EDITORIAL_MIN_SHOT_SEC = 0.50           # 软护栏下限：防止连续 <0.5s 频闪
+EDITORIAL_MAX_SHOT_SEC = 8.0            # 软护栏上限：防止单镜 >8.0s 死屏
+EDITORIAL_MAX_CONSECUTIVE_FLASH = 1     # 严禁连续 ≥2 镜 <0.5s 频闪
+
+
+def normalize_creative_mode(creative_mode: Optional[str]) -> str:
+    """规范化创作模式：支持 replica（精确复刻）与 editorial（软护栏模式），缺省回退 replica。"""
+    if creative_mode is None:
+        return DEFAULT_CREATIVE_MODE
+    mode = str(creative_mode).strip().lower()
+    if not mode:
+        return DEFAULT_CREATIVE_MODE
+    if mode not in CREATIVE_MODES:
+        raise ValueError(f"不支持的 creative_mode={creative_mode!r}，仅支持 {' | '.join(CREATIVE_MODES)}")
+    return mode
+
 
 # --------------------------------------------------------------------------- #
 # 装载
@@ -198,13 +217,20 @@ def load_grammar(style_id: str, *, grammar_path: Optional[Path] = None,
 # --------------------------------------------------------------------------- #
 # 预算
 # --------------------------------------------------------------------------- #
-def plan_shot_budget(total_dur_sec: float, grammar: dict) -> dict:
+def plan_shot_budget(
+    total_dur_sec: float,
+    grammar: dict,
+    *,
+    creative_mode: Optional[str] = None,
+) -> dict:
     """总时长 → 镜头预算：目标刀数 / 单镜时长带 / 快切配额 / B 带 / 开场刀数。
 
-    镜头数 = 总时长 / 中位镜长，再夹进真实分位带 [p10,p90]：
-      - 上界 floor(total/p10)：再密就全部短于 p10
-      - 下界 ceil(total/p90)：再疏就全部长于 p90
+    双模式分治：
+      - replica（默认）：镜头数 = 总时长 / 中位镜长，夹进真实分位带 [p10,p90]，100% 精确复刻；
+      - editorial：降级为软护栏，放宽单镜带至 [0.50s, 8.0s]，不再机械套用他片 durations_chrono。
     """
+    mode = normalize_creative_mode(creative_mode)
+    is_editorial = (mode == "editorial")
     total = float(total_dur_sec)
     shot = grammar.get("shot") or {}
     median = float(shot.get("p50") or 0.0)
@@ -216,7 +242,8 @@ def plan_shot_budget(total_dur_sec: float, grammar: dict) -> dict:
                 "median_sec": median, "p10": p10, "p90": p90, "fast_quota": 0,
                 "fast_ratio_target": 0.0, "opening_cuts": 0, "b_ratio_target": 0.0,
                 "b_band": [0.0, 1.0], "a_run_shots": 1, "b_run_shots": 1,
-                "clamped": False, "notes": ["总时长为 0，无法排镜头预算"]}
+                "clamped": False, "creative_mode": mode, "soft_guardrail": is_editorial,
+                "notes": ["总时长为 0，无法排镜头预算"]}
 
     if median <= 0:
         median = 1.6
@@ -255,11 +282,19 @@ def plan_shot_budget(total_dur_sec: float, grammar: dict) -> dict:
     if shot.get("bounds_synthetic"):
         notes.append("单镜时长带由中位数撑开（bounds_synthetic），不是从草稿量的分位")
 
+    shot_min_sec = EDITORIAL_MIN_SHOT_SEC if is_editorial else round(max(0.25, p10 * 0.8), 3)
+    shot_max_sec = EDITORIAL_MAX_SHOT_SEC if is_editorial else round(max(0.60, p90 * 1.3), 3)
+    if is_editorial:
+        notes.append(
+            f"editorial 模式：edit_grammar 降级为软护栏（单镜带 {shot_min_sec:.2f}–{shot_max_sec:.1f}s，"
+            "优先尊重语义完整句与动作峰值，不机械套用他片 durations_chrono）"
+        )
+
     return {
         "total_dur_sec": total,
         "target_shots": target,
-        "shot_min_sec": round(max(0.25, p10 * 0.8), 3),
-        "shot_max_sec": round(max(0.60, p90 * 1.3), 3),
+        "shot_min_sec": shot_min_sec,
+        "shot_max_sec": shot_max_sec,
         "median_sec": round(median, 3),
         "p10": round(p10, 3),
         "p90": round(p90, 3),
@@ -271,6 +306,8 @@ def plan_shot_budget(total_dur_sec: float, grammar: dict) -> dict:
         "a_run_shots": a_run,
         "b_run_shots": b_run,
         "clamped": clamped,
+        "creative_mode": mode,
+        "soft_guardrail": is_editorial,
         "notes": notes,
     }
 
@@ -335,21 +372,178 @@ def _pick_key(goal: float):
     return _key
 
 
-def select_cuts(candidates: List[dict], budget: dict, grammar: dict) -> dict:
-    """从事件候选里挑切点，让刀法靠近 budget 里的真值配额。
+def _max_consecutive_under(durations: List[float], threshold: float) -> int:
+    best = 0
+    cur = 0
+    for d in durations:
+        if d < threshold - 1e-6:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
 
-    candidates：`[{"time_sec": 1.37, "prio": 0, ...}, ...]`
-      - `prio` 越小越该优先（0=台词点到道具的句界，1=普通句界，2=气口，3=重音）；
-        只有在「离理想刀位同样近」时它才起作用（容差 0.03s/级），不会为了道具牺牲节奏。
-      - 其余键原样透传到返回的 `cuts[].candidate`，调用方可以据此取回自己的事件对象。
-    约束（全部来自 budget，budget 来自真值）：
-      1) 镜头数 == target_shots（候选不够则取能到的上限并记 note）
-      2) 每镜时长落在 [shot_min_sec, shot_max_sec]
-      3) 快切（<1s）配额 == fast_quota
-      4) 前 3s 切数 == opening_cuts
-      5) A/B 游程形态按 ab 的 A 游长 + B 占比推导
-    返回 {"cuts":[{time_sec, ab_role, fast}], "stats":{...}, "notes":[...]}
+
+def _select_cuts_editorial(
+    by_time: Dict[float, dict],
+    times: List[float],
+    total: float,
+    budget: dict,
+) -> dict:
+    """editorial 软护栏挑切点：尊重语义完整句（prio<=1）与动作峰值，不拿他片 durations_chrono 或 band=0.03s 强拆。
+
+    仅兜底防极端失衡：
+      1) 单镜不超过 EDITORIAL_MAX_SHOT_SEC (8.0s) 防死屏；
+      2) 防止连续 < EDITORIAL_MIN_SHOT_SEC (0.50s) 频闪。
     """
+    notes: List[str] = [
+        "editorial 软护栏模式：保留语义完整句与动作峰值，不循环套用他片 durations_chrono"
+    ]
+    shot_min = max(EDITORIAL_MIN_SHOT_SEC, float(budget.get("shot_min_sec") or EDITORIAL_MIN_SHOT_SEC))
+    shot_max = min(EDITORIAL_MAX_SHOT_SEC, max(2.0, float(budget.get("shot_max_sec") or EDITORIAL_MAX_SHOT_SEC)))
+    median_hint = float(budget.get("median_sec") or 2.4)
+
+    def _is_primary_boundary(cand: dict) -> bool:
+        prio = int(cand.get("prio", 9))
+        return prio <= 1 or bool(cand.get("action_peak") or cand.get("scene_change"))
+
+    has_semantic_tags = any(_is_primary_boundary(by_time[t]) for t in times)
+    picked: List[float] = []
+    if has_semantic_tags:
+        for t in times:
+            cand = by_time[t]
+            if not _is_primary_boundary(cand):
+                continue
+            prev = picked[-1] if picked else 0.0
+            if t - prev < shot_min - 1e-6:
+                continue
+            if total - t < shot_min - 1e-6:
+                continue
+            picked.append(t)
+    else:
+        # 候选未区分语义优先级时，按自然舒缓间距推进（不追求他片快切或 durations_chrono 循环）
+        natural_step = max(1.6, min(3.8, median_hint if median_hint >= 1.2 else 2.2))
+        cursor = 0.0
+        for t in times:
+            if t - cursor >= natural_step - 1e-6 and total - t >= shot_min - 1e-6:
+                picked.append(t)
+                cursor = t
+
+    picked = sorted(set(round(t, 3) for t in picked))
+
+    # 防 >8.0s 死屏软护栏：仅当某段超 shot_max 时在内部挑最佳语义/动作候选安全切开
+    for _ in range(5):
+        bnds = [0.0] + picked + [total]
+        added = False
+        for a, b in zip(bnds, bnds[1:]):
+            if b - a <= shot_max + 1e-6:
+                continue
+            inner_pad = max(shot_min, min(1.2, (b - a) * 0.20))
+            room = [
+                t for t in times
+                if a + inner_pad - 1e-6 <= t <= b - inner_pad + 1e-6 and t not in picked
+            ]
+            if not room:
+                room = [
+                    t for t in times
+                    if a + shot_min - 1e-6 <= t <= b - shot_min + 1e-6 and t not in picked
+                ]
+            if not room:
+                notes.append(f"{a:.2f}–{b:.2f}s 这一镜 {b - a:.2f}s 超软护栏上限 {shot_max:.1f}s，候选里没有可切的点")
+                continue
+            mid = a + (b - a) / 2.0
+
+            def _guard_key(t_val: float):
+                c = by_time[t_val]
+                is_act = 0 if (c.get("action_peak") or c.get("scene_change")) else 1
+                prio = int(c.get("prio", 9))
+                return (is_act, prio, abs(t_val - mid), t_val)
+
+            picked.append(min(room, key=_guard_key))
+            added = True
+        picked = sorted(set(round(t, 3) for t in picked))
+        if not added:
+            break
+
+    # 防连续 <0.50s 频闪软护栏：清理过短碎片切点（只要合并后不超 shot_max）
+    changed_flash = True
+    while changed_flash and picked:
+        changed_flash = False
+        bnds = [0.0] + picked + [total]
+        for idx in range(len(picked)):
+            left_dur = bnds[idx + 1] - bnds[idx]
+            right_dur = bnds[idx + 2] - bnds[idx + 1]
+            if left_dur < shot_min - 1e-6 or right_dur < shot_min - 1e-6:
+                if (bnds[idx + 2] - bnds[idx]) <= shot_max + 1e-6:
+                    dropped = picked.pop(idx)
+                    notes.append(f"软护栏防频闪：合并 {dropped:.2f}s 处 <{shot_min:.2f}s 碎片切点")
+                    changed_flash = True
+                    break
+
+    b_ratio = float(budget.get("b_ratio_target") or 0.0)
+    a_run = int(max(1, budget.get("a_run_shots") or 1))
+    b_run = int(max(0, budget.get("b_run_shots") or 0))
+    n_shots = len(picked) + 1
+    b_budget = int(round(b_ratio * n_shots))
+    roles = _ab_roles(n_shots, b_budget, a_run, b_run)
+
+    cuts = []
+    for k, t in enumerate(picked):
+        prev = picked[k - 1] if k > 0 else 0.0
+        cuts.append({
+            "time_sec": t,
+            "ab_role": roles[k] if k < len(roles) else "a_roll",
+            "gap_sec": round(t - prev, 3),
+            "fast": (t - prev) < 1.0,
+            "candidate": by_time.get(round(t, 3)),
+        })
+
+    durations = [round(b - a, 3) for a, b in zip([0.0] + picked, picked + [total])] if picked else [round(total, 3)]
+    if len(durations) != len(roles):
+        roles = (roles + ["a_roll"] * n_shots)[:n_shots]
+    fast_n = sum(1 for d in durations if d < 1.0)
+    flash_n = sum(1 for d in durations if d < EDITORIAL_MIN_SHOT_SEC - 1e-6)
+    dead_n = sum(1 for d in durations if d > EDITORIAL_MAX_SHOT_SEC + 1e-6)
+    seq: List[str] = []
+    for r in roles:
+        lab = "A" if r == "a_roll" else "B"
+        if seq and seq[-1].startswith(lab):
+            seq[-1] = f"{lab}{int(seq[-1][1:]) + 1}"
+        else:
+            seq.append(f"{lab}1")
+
+    stats = {
+        "creative_mode": "editorial",
+        "soft_guardrail": True,
+        "n_shots": len(durations),
+        "p10": _pct(durations, 0.10), "p50": _pct(durations, 0.50), "p90": _pct(durations, 0.90),
+        "max_sec": round(max(durations), 3) if durations else None,
+        "fast_ratio": round(fast_n / max(1, len(durations)), 3),
+        "fast_n": fast_n,
+        "opening_cuts": sum(1 for t in picked if t < 3.0),
+        "b_ratio": round(sum(d for d, r in zip(durations, roles) if r == "b_roll") / max(1e-6, total), 3),
+        "ab_sequence": seq,
+        "out_of_band_shots": sum(1 for d in durations if d < shot_min - 1e-6 or d > shot_max + 1e-6),
+        "flash_cuts_under_0_5s": flash_n,
+        "max_consecutive_flash_cuts": _max_consecutive_under(durations, EDITORIAL_MIN_SHOT_SEC),
+        "dead_screen_over_8s": dead_n,
+    }
+    return {"cuts": cuts, "stats": stats, "notes": notes}
+
+
+def select_cuts(
+    candidates: List[dict],
+    budget: dict,
+    grammar: dict,
+    *,
+    creative_mode: Optional[str] = None,
+) -> dict:
+    """从事件候选里挑切点：
+    - replica 模式（默认）：100% 按 budget 里的真值配额与 durations_chrono 精确复刻；
+    - editorial 模式：降级为软护栏，不强拆语义完整句或动作峰值，仅防 >8s 死屏与连续 <0.5s 频闪。
+    """
+    mode = normalize_creative_mode(creative_mode if creative_mode is not None else budget.get("creative_mode"))
     notes: List[str] = []
     total = float(budget.get("total_dur_sec") or 0.0)
     target = int(budget.get("target_shots") or 0)
@@ -374,6 +568,9 @@ def select_cuts(candidates: List[dict], budget: dict, grammar: dict) -> dict:
         if prev is None or int(cand.get("prio", 9)) < int(prev.get("prio", 9)):
             by_time[t] = cand
     times = sorted(by_time)
+
+    if mode == "editorial":
+        return _select_cuts_editorial(by_time, times, total, budget)
 
     # ── 1) 开场刀数：与 step4 的 pick_first_3s_events 同口径（0.50–2.90s，间隔 ≥0.55s）──
     picked: List[float] = []
@@ -497,6 +694,8 @@ def select_cuts(candidates: List[dict], budget: dict, grammar: dict) -> dict:
         else:
             seq.append(f"{lab}1")
     stats = {
+        "creative_mode": "replica",
+        "soft_guardrail": False,
         "n_shots": len(durations),
         "p10": _pct(durations, 0.10), "p50": _pct(durations, 0.50), "p90": _pct(durations, 0.90),
         "max_sec": round(max(durations), 3) if durations else None,
@@ -519,13 +718,32 @@ def _rel_diff(actual: Optional[float], target: Optional[float]) -> Optional[floa
     return round((float(actual) - float(target)) / float(target), 4)
 
 
-def check_edl(edl: dict, grammar: dict) -> dict:
-    """跑出来的 EDL → 逐项对刀法真值打分（指标 + pass/fail 明细）。"""
+def check_edl(
+    edl: dict,
+    grammar: dict,
+    *,
+    creative_mode: Optional[str] = None,
+) -> dict:
+    """跑出来的 EDL → 逐项打分：
+    - replica 模式：逐项对刀法真值打分（7 项硬检，不调阈值凑绿）；
+    - editorial 模式：降级为软护栏，仅拦截极端失衡（单镜 >8.0s 死屏或连续 <0.5s 频闪）。
+    """
+    raw_mode = (
+        creative_mode
+        if creative_mode is not None
+        else ((edl.get("edit_grammar") or {}).get("creative_mode") or edl.get("creative_mode"))
+    )
+    mode = normalize_creative_mode(raw_mode)
+    is_editorial = (mode == "editorial")
+
     clips = list(edl.get("clips") or [])
     total = float(edl.get("total_duration_sec") or 0.0)
     durations = [round(float(c.get("duration_sec") or 0.0), 3) for c in clips]
     n = len(durations)
     fast_n = sum(1 for d in durations if d < 1.0)
+    flash_n = sum(1 for d in durations if d < EDITORIAL_MIN_SHOT_SEC - 1e-6)
+    max_consec_flash = _max_consecutive_under(durations, EDITORIAL_MIN_SHOT_SEC)
+    dead_screen_n = sum(1 for d in durations if d > EDITORIAL_MAX_SHOT_SEC + 1e-6)
     # B 覆盖只算真实外来画面（全屏 b_roll 或分层剪辑的底图 B-roll）；自产图卡（code_broll）单列，不混进与源真值的比较
     b_sec = sum(
         float(c.get("duration_sec") or 0.0)
@@ -545,6 +763,9 @@ def check_edl(edl: dict, grammar: dict) -> dict:
         "b_ratio_with_cards": round((b_sec + b_sec_cards) / max(1e-6, total), 3),
         "opening_cuts": opening_changes,
         "longest_sec": round(max(durations), 3) if durations else None,
+        "flash_cuts_under_0_5s": flash_n,
+        "max_consecutive_flash_cuts": max_consec_flash,
+        "dead_screen_over_8s": dead_screen_n,
     }
     shot = grammar.get("shot") or {}
     ab = grammar.get("ab") or {}
@@ -561,50 +782,75 @@ def check_edl(edl: dict, grammar: dict) -> dict:
         checks.append({"name": name, "target": target, "actual": actual, "tol": tol,
                        "pass": bool(ok), "note": note})
 
-    # 1) 镜头数
-    if shot.get("source_n") is not None:
-        # 验收基准是「按时长折算的应到刀数」，不是原片段数（原片 68s 和 fixture 24s 不能直接比）
-        target_shots = int(round(total / tgt_p50)) if tgt_p50 and total else None
-        ok = (target_shots is not None and
-              (abs(n - target_shots) <= TOL_SHOTS_ABS or
-               abs(n - target_shots) / max(1, target_shots) <= TOL_SHOTS_REL))
-        _add("镜头数", target_shots, n, f"±{TOL_SHOTS_ABS} 或 ±{int(TOL_SHOTS_REL*100)}%", ok)
-    # 2) 中位镜长
-    ok = (_rel_diff(metrics["p50"], tgt_p50) is not None and
-          abs(_rel_diff(metrics["p50"], tgt_p50)) <= TOL_P50_REL)
-    _add("中位镜长 p50", tgt_p50, metrics["p50"], f"±{int(TOL_P50_REL*100)}%", ok)
-    # 3) 长短两端
-    for key, tol in (("p10", TOL_P10_REL), ("p90", TOL_P90_REL)):
-        rd = _rel_diff(metrics[key], shot.get(key))
-        _add(f"切镜时长 {key}", shot.get(key), metrics[key], f"±{int(tol*100)}%",
-             rd is not None and abs(rd) <= tol)
-    # 4) 快切占比
-    _add("快切占比(<1s)", tgt_fast, metrics["fast_ratio"], f"±{TOL_FAST_ABS}",
-         tgt_fast is not None and abs(metrics["fast_ratio"] - float(tgt_fast)) <= TOL_FAST_ABS)
-    # 5) B 覆盖占比：落在真值带内，带外放宽 8pp
-    lo, hi = float(band[0]) - TOL_B_ABS, float(band[1]) + TOL_B_ABS
-    _add("B 覆盖占比", f"{band[0]:.3f}–{band[1]:.3f}", metrics["b_ratio"], f"带内或 ±{TOL_B_ABS}",
-         lo <= metrics["b_ratio"] <= hi)
-    # 6) 开场 3s 切数：必须等于真值
-    _add("开场 3s 切数", tgt_open, metrics["opening_cuts"], f"±{TOL_OPENING_ABS}",
-         tgt_open is not None and abs(int(metrics["opening_cuts"]) - int(tgt_open)) <= TOL_OPENING_ABS)
-    # 7) 最长镜
-    if tgt_p90:
-        cap = round(float(tgt_p90) * TOL_LONGEST_REL, 3)
-        _add("最长镜 ≤ p90×1.3", cap, metrics["longest_sec"], f"≤{cap}",
-             metrics["longest_sec"] is not None and metrics["longest_sec"] <= cap)
+    if is_editorial:
+        _add("有效分镜非空", "≥1", n, "≥1", n >= 1)
+        _add(
+            "防单镜超 8s 死屏",
+            f"≤{EDITORIAL_MAX_SHOT_SEC:.1f}s",
+            metrics["longest_sec"],
+            f"≤{EDITORIAL_MAX_SHOT_SEC:.1f}s",
+            metrics["longest_sec"] is not None and float(metrics["longest_sec"]) <= EDITORIAL_MAX_SHOT_SEC + 1e-6,
+            "editorial 软护栏：不按他片 p90 强拆语义完整句，仅防 >8.0s 死屏",
+        )
+        _add(
+            "防连续 <0.5s 频闪",
+            f"≤{EDITORIAL_MAX_CONSECUTIVE_FLASH}",
+            max_consec_flash,
+            f"连续 <{EDITORIAL_MIN_SHOT_SEC:.2f}s 镜数 ≤{EDITORIAL_MAX_CONSECUTIVE_FLASH}",
+            max_consec_flash <= EDITORIAL_MAX_CONSECUTIVE_FLASH,
+            "editorial 软护栏：禁止连续多镜 <0.5s 频闪",
+        )
+    else:
+        # 1) 镜头数
+        if shot.get("source_n") is not None:
+            # 验收基准是「按时长折算的应到刀数」，不是原片段数（原片 68s 和 fixture 24s 不能直接比）
+            target_shots = int(round(total / tgt_p50)) if tgt_p50 and total else None
+            ok = (target_shots is not None and
+                  (abs(n - target_shots) <= TOL_SHOTS_ABS or
+                   abs(n - target_shots) / max(1, target_shots) <= TOL_SHOTS_REL))
+            _add("镜头数", target_shots, n, f"±{TOL_SHOTS_ABS} 或 ±{int(TOL_SHOTS_REL*100)}%", ok)
+        # 2) 中位镜长
+        ok = (_rel_diff(metrics["p50"], tgt_p50) is not None and
+              abs(_rel_diff(metrics["p50"], tgt_p50)) <= TOL_P50_REL)
+        _add("中位镜长 p50", tgt_p50, metrics["p50"], f"±{int(TOL_P50_REL*100)}%", ok)
+        # 3) 长短两端
+        for key, tol in (("p10", TOL_P10_REL), ("p90", TOL_P90_REL)):
+            rd = _rel_diff(metrics[key], shot.get(key))
+            _add(f"切镜时长 {key}", shot.get(key), metrics[key], f"±{int(tol*100)}%",
+                 rd is not None and abs(rd) <= tol)
+        # 4) 快切占比
+        _add("快切占比(<1s)", tgt_fast, metrics["fast_ratio"], f"±{TOL_FAST_ABS}",
+             tgt_fast is not None and abs(metrics["fast_ratio"] - float(tgt_fast)) <= TOL_FAST_ABS)
+        # 5) B 覆盖占比：落在真值带内，带外放宽 8pp
+        lo, hi = float(band[0]) - TOL_B_ABS, float(band[1]) + TOL_B_ABS
+        _add("B 覆盖占比", f"{band[0]:.3f}–{band[1]:.3f}", metrics["b_ratio"], f"带内或 ±{TOL_B_ABS}",
+             lo <= metrics["b_ratio"] <= hi)
+        # 6) 开场 3s 切数：必须等于真值
+        _add("开场 3s 切数", tgt_open, metrics["opening_cuts"], f"±{TOL_OPENING_ABS}",
+             tgt_open is not None and abs(int(metrics["opening_cuts"]) - int(tgt_open)) <= TOL_OPENING_ABS)
+        # 7) 最长镜
+        if tgt_p90:
+            cap = round(float(tgt_p90) * TOL_LONGEST_REL, 3)
+            _add("最长镜 ≤ p90×1.3", cap, metrics["longest_sec"], f"≤{cap}",
+                 metrics["longest_sec"] is not None and metrics["longest_sec"] <= cap)
 
     fails = [c for c in checks if not c["pass"]]
     return {
         "style_id": edl.get("style_id") or grammar.get("style_id"),
         "grammar_mode": (edl.get("edit_grammar") or {}).get("mode"),
+        "creative_mode": mode,
+        "soft_guardrail": is_editorial,
         "metrics": metrics,
         "targets": {
             "shots": int(round(total / tgt_p50)) if (tgt_p50 and total) else None,
             "p10": tgt_p10, "p50": tgt_p50, "p90": tgt_p90,
             "fast_ratio": tgt_fast, "b_band": band, "b_ratio": tgt_b,
             "opening_cuts": tgt_open,
-            "longest_cap": round(float(tgt_p90) * TOL_LONGEST_REL, 3) if tgt_p90 else None,
+            "longest_cap": (
+                EDITORIAL_MAX_SHOT_SEC
+                if is_editorial
+                else (round(float(tgt_p90) * TOL_LONGEST_REL, 3) if tgt_p90 else None)
+            ),
         },
         "checks": checks,
         "pass": not fails,

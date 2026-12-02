@@ -29,7 +29,69 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Sequence
+
+_ENDING_NUM_RE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)?\s*(?:万|亿|%|％|倍|度|平|平米|平方米|斤|克|公斤|元|块|年|个月|月|天|小时|分钟|秒|次|道|步|条|家|间|人|折|成|米|厘米|毫米|分贝|帧)"
+    r"|[一二两三四五六七八九十百千万亿]{1,4}(?:万|亿|倍|度|平|斤|元|块|年|个月|天|小时|分钟|次|道|步|条|家|间|折|成))"
+)
+_ENDING_PAIN_RE = re.compile(
+    r"(?:贵|亏|赔|假|坏|缩水|差价|返工|漏|慢|难|怕|踩坑|吃亏|浪费|超支|虚标|不是|而是|其实|省下|省了|少了|多了)"
+)
+_ENDING_WEAK_PREFIX_RE = re.compile(r"^(?:说实在的|老实说|说实话|其实吧|你看啊|你看|反正|总之|所以说|主要是)[，,、\s]*")
+
+
+def _trim_anchor_phrase(text: str, max_chars: int = 12) -> str:
+    s = _ENDING_WEAK_PREFIX_RE.sub("", _clean(text)).strip("，。！？,.!?、；;：: ")
+    if not s:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    parts = [p.strip() for p in re.split(r"[，,、；;：:。！？!?]+", s) if p.strip()]
+    for p in parts:
+        if 3 <= len(p) <= max_chars:
+            return p
+    cut = s[:max_chars]
+    for sep in ("，", "、", "；", "：", " "):
+        idx = cut.rfind(sep)
+        if idx >= 4:
+            return cut[:idx].strip()
+    return cut.rstrip("的得地了着过在把被和与跟从向给")
+
+
+def _extract_ending_anchors(live: Sequence[Dict[str, Any]], topic_hint: str = "") -> Dict[str, str]:
+    """从全片有效口播中提炼真实核心数字、具体痛点与事件锚点，供收尾自然回扣（绝不编造）。"""
+    number_token = ""
+    number_clause = ""
+    pain_clause = ""
+    core_fact = ""
+    for seg in live:
+        raw_t = _clean(str(seg.get("text") or ""))
+        if not raw_t or len(raw_t) < 3:
+            continue
+        clauses = [c.strip() for c in re.split(r"[，,。！？!?；;]+", raw_t) if c.strip()]
+        for cl in clauses:
+            trimmed = _trim_anchor_phrase(cl, max_chars=13)
+            if not trimmed or len(trimmed) < 3:
+                continue
+            if not number_token:
+                m_num = _ENDING_NUM_RE.search(cl)
+                if m_num:
+                    number_token = m_num.group(0).strip()
+                    number_clause = trimmed if len(trimmed) <= 13 else _trim_anchor_phrase(number_token, 13)
+            if not pain_clause and _ENDING_PAIN_RE.search(cl):
+                pain_clause = trimmed
+            if not core_fact and len(trimmed) >= 4:
+                core_fact = trimmed
+
+    hint_clean = _trim_anchor_phrase(topic_hint, max_chars=12)
+    return {
+        "number_token": number_token,
+        "number_clause": number_clause,
+        "pain_clause": pain_clause,
+        "core_fact": hint_clean or core_fact,
+    }
 
 # 转化指令的实际说法（用户自己在店里会怎么说）
 CTA_MARKERS = (
@@ -130,31 +192,63 @@ def analyze_ending(
 
     def _where() -> str:
         if address:
-            return f"{address}，报我名字就行"
-        return "地址写在主页，来之前先私信我一声"
+            return f"{address}，现场对照核实"
+        return "门店位置留在主页，过来前私信留个言"
+
+    anchors = _extract_ending_anchors(live, topic_hint=topic_hint)
+    num_tok = anchors["number_token"]
+    num_clause = anchors["number_clause"]
+    pain_clause = anchors["pain_clause"]
+    core_fact = anchors["core_fact"] or _trim_anchor_phrase(topic, max_chars=12)
 
     candidates: List[Dict[str, str]] = []
     if service or city or store:
+        if num_tok and service:
+            inter_txt = f"片里这笔{num_tok}的{service}实账——你那边实际碰到的是多少？"
+        elif pain_clause:
+            inter_txt = f"说到「{pain_clause}」——你这边实际遇到过哪一类情况？"
+        elif service:
+            inter_txt = f"选{service}最怕哪一环踩空——把你碰到的具体情况留一句。"
+        else:
+            inter_txt = f"关于「{core_fact or '这组实拍细节'}」——你那边碰到的数据对得上吗？"
         candidates.append({
             "type": "互动",
-            "text": f"关于{service or topic or '这件事'}你遇到过什么情况？评论区说一句，我一条条回。",
+            "text": inter_txt,
         })
         candidates.append({
             "type": "到店",
-            "text": f"{_who()}，直接来店里看看——{_where()}。",
+            "text": f"{_who()}，直接来店里对照看——{_where()}。",
         })
+
+    if num_clause:
+        persona_txt = f"{num_clause}——合不合适当面说清，不让你白跑。"
+    elif pain_clause:
+        persona_txt = f"{pain_clause}——账和料摊在明面上，自己看准再选。"
+    elif core_fact:
+        persona_txt = f"{core_fact}——把过程和细节拍明白，合不合适自己判。"
+    else:
+        persona_txt = "账和料都摊在明面上——合不合适当面说清，不让你白跑。"
     candidates.append({
         "type": "人设",
-        "text": "我这人做事实在，不合适会当场说，省得你白花钱。",
+        "text": persona_txt,
     })
+
+    if num_clause:
+        quote_txt = f"算清「{num_clause}」这笔实账——比听口头承诺管用。"
+    elif pain_clause:
+        quote_txt = f"盯紧「{pain_clause}」——看得到的实拍细节才算数。"
+    elif core_fact or service:
+        quote_txt = f"回到「{core_fact or service}」本身——数据与现场对得上才算数。"
+    else:
+        quote_txt = "数据与现场对得上——比任何口头保证都实在。"
     candidates.append({
         "type": "金句",
-        "text": f"{topic or service or '做这行'}这件事，说到底就是别糊弄人。",
+        "text": quote_txt,
     })
     if store:
         for c in candidates:
             if store not in c["text"] and c["type"] == "到店":
-                c["text"] = c["text"].replace("来店里看看", f"来{store}看看")
+                c["text"] = c["text"].replace("来店里对照看", f"来{store}对照看")
 
     return {
         "verdict": verdict,
@@ -165,7 +259,7 @@ def analyze_ending(
         "candidates": candidates[:3],
         "needs_operator_line": verdict != "closed",
         "frame_ref": "《建立可循环的内容系统》结尾四类：金句 / 感悟 / 互动 / 人设；水桶流公式末位=转化指令",
-        "note": "只补画面上的尾卡，不改原声、不编造事实；候选句按账号资料填实，资料缺就不硬编。",
+        "note": "只补画面上的尾卡，不改原声、不编造事实；候选句回扣全片真实数字/痛点与账号资料，资料缺就不硬编。",
     }
 
 
@@ -176,7 +270,7 @@ def best_card_text(plan: Dict[str, Any]) -> str:
         for c in cands:
             if c.get("type") == want and str(c.get("text") or "").strip():
                 return str(c["text"]).strip()
-    return "有问题评论区问，我一条条回" if not cands else str(cands[0].get("text") or "").strip()
+    return "真实细节现场可核对" if not cands else str(cands[0].get("text") or "").strip()
 
 
 def fit_card_text(text: str, max_chars: int = 24) -> str:
