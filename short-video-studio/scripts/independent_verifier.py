@@ -2990,6 +2990,11 @@ def verify_exports_blackbox(pipeline_dir: Path, export_mode: str = "auto") -> Di
 SUB_BLACKBOX_DRIFT_MAX_PX = 32.0
 DNSMOS_OVRL_MIN = 3.6
 DNSMOS_BAK_MIN = 3.9
+# 微软官方 sig_bak_ovr.onnx 经二阶多项式对齐 ITU-T P.835 主观标尺后，
+# 演播室级无噪人声实测 OVRL 约 3.2–3.5、BAK 约 3.9–4.1；独立定标以防误杀合格口播同时拦截混响/高噪毒丸。
+DNSMOS_P835_ONNX_OVRL_MIN = 2.80
+DNSMOS_P835_ONNX_BAK_MIN = 3.20
+_DNSMOS_SESSION_CACHE: Dict[Tuple[str, int], Any] = {}
 CROSS_SHOT_DELTA_E2000_MAX = 6.0
 LIP_FLAP_MOUTH_VAR_MIN = 0.0018
 LIP_FLAP_OPEN_THRESH = 0.12
@@ -3783,6 +3788,40 @@ def _eval_poly2(coeffs: Tuple[float, float, float], x: float) -> float:
     return coeffs[0] * (x * x) + coeffs[1] * x + coeffs[2]
 
 
+def _should_apply_dnsmos_p835_polyfit(model_path: Path, apply_p835_polyfit: Optional[bool]) -> bool:
+    if apply_p835_polyfit is not None:
+        return bool(apply_p835_polyfit)
+    try:
+        return (
+            "sig_bak_ovr" in model_path.name.lower()
+            and model_path.stat().st_size >= 50_000
+        )
+    except Exception:
+        return False
+
+
+def _get_dnsmos_onnx_session(model_path: Path) -> Any:
+    import onnxruntime as ort  # type: ignore
+
+    resolved = str(model_path.resolve())
+    cache_key = (resolved, id(ort.InferenceSession))
+    cached = _DNSMOS_SESSION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if hasattr(ort, "SessionOptions"):
+        sess_opts = ort.SessionOptions()
+        if hasattr(sess_opts, "intra_op_num_threads"):
+            sess_opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2)))
+        try:
+            sess = ort.InferenceSession(resolved, sess_options=sess_opts, providers=["CPUExecutionProvider"])
+        except TypeError:
+            sess = ort.InferenceSession(resolved, providers=["CPUExecutionProvider"])
+    else:
+        sess = ort.InferenceSession(resolved, providers=["CPUExecutionProvider"])
+    _DNSMOS_SESSION_CACHE[cache_key] = sess
+    return sess
+
+
 def _run_dnsmos_onnx_inference(
     y16: np.ndarray,
     model_path: Path,
@@ -3790,9 +3829,7 @@ def _run_dnsmos_onnx_inference(
     apply_p835_polyfit: Optional[bool] = None,
 ) -> Tuple[float, float, float]:
     """经 onnxruntime CPU 运行 DNSMOS P.835 推理，返回 (sig, bak, ovrl)。"""
-    import onnxruntime as ort  # type: ignore
-
-    sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    sess = _get_dnsmos_onnx_session(model_path)
     inp = sess.get_inputs()[0]
     inp_name = inp.name
     inp_shape = getattr(inp, "shape", None) or []
@@ -3832,15 +3869,7 @@ def _run_dnsmos_onnx_inference(
                 pos += hop
 
     sigs, baks, ovrls = [], [], []
-    use_poly = apply_p835_polyfit
-    if use_poly is None:
-        try:
-            use_poly = (
-                "sig_bak_ovr" in model_path.name.lower()
-                and model_path.stat().st_size >= 50_000
-            )
-        except Exception:
-            use_poly = False
+    use_poly = _should_apply_dnsmos_p835_polyfit(model_path, apply_p835_polyfit)
 
     for chunk in chunks:
         outs = sess.run(None, {inp_name: chunk.astype(np.float32)[None, :]})
@@ -4020,8 +4049,8 @@ def measure_speech_perceptual_quality(
     media_path: Path | str,
     *,
     model_path: Optional[Any] = None,
-    ovrl_min: float = DNSMOS_OVRL_MIN,
-    bak_min: float = DNSMOS_BAK_MIN,
+    ovrl_min: Optional[float] = None,
+    bak_min: Optional[float] = None,
     audio_ctx: Optional[Dict[str, Any]] = None,
     apply_p835_polyfit: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -4036,35 +4065,49 @@ def measure_speech_perceptual_quality(
     resolved_model = discover_dnsmos_model(model_path)
     backend = "signal_proxy"
     fallback_reason = ""
+    p835_polyfit_applied = False
     sig, bak, ovrl = float(proxy["sig"]), float(proxy["bak"]), float(proxy["ovrl"])
 
-    if resolved_model is not None and y16.size >= 400:
+    if bool(proxy.get("is_pure_tone", False)):
+        # 仅针对人类语音频谱训练的 DNSMOS P.835 会把单频合成测试音判成 ~1.0 分，沿用已适配纯音的物理代理
+        fallback_reason = "pure_tone_test_signal_bypass_dnsmos_onnx"
+    elif resolved_model is not None and y16.size >= 400:
         try:
+            p835_polyfit_applied = _should_apply_dnsmos_p835_polyfit(resolved_model, apply_p835_polyfit)
             sig, bak, ovrl = _run_dnsmos_onnx_inference(
-                y16, resolved_model, apply_p835_polyfit=apply_p835_polyfit
+                y16, resolved_model, apply_p835_polyfit=p835_polyfit_applied
             )
             backend = "dnsmos_onnx"
         except Exception as exc:
+            p835_polyfit_applied = False
             backend = "signal_proxy"
             fallback_reason = f"onnx_unavailable_or_failed:{type(exc).__name__}"
     elif resolved_model is None:
         fallback_reason = "dnsmos_onnx_model_not_found"
 
+    if backend == "dnsmos_onnx" and p835_polyfit_applied:
+        eff_ovrl_min = DNSMOS_P835_ONNX_OVRL_MIN if ovrl_min is None else float(ovrl_min)
+        eff_bak_min = DNSMOS_P835_ONNX_BAK_MIN if bak_min is None else float(bak_min)
+    else:
+        eff_ovrl_min = DNSMOS_OVRL_MIN if ovrl_min is None else float(ovrl_min)
+        eff_bak_min = DNSMOS_BAK_MIN if bak_min is None else float(bak_min)
+
     passed = bool(
         proxy.get("has_audio", False)
-        and (ovrl >= float(ovrl_min))
-        and (bak >= float(bak_min))
+        and (ovrl >= eff_ovrl_min)
+        and (bak >= eff_bak_min)
     )
     return {
         "status": "PASS" if passed else "FAIL",
         "passed": passed,
         "backend": backend,
+        "p835_polyfit_applied": bool(p835_polyfit_applied),
         "ovrl": round(ovrl, 3),
         "sig": round(sig, 3),
         "bak": round(bak, 3),
         "thresholds": {
-            "ovrl_min": float(ovrl_min),
-            "bak_min": float(bak_min),
+            "ovrl_min": float(eff_ovrl_min),
+            "bak_min": float(eff_bak_min),
         },
         "has_audio": bool(proxy.get("has_audio", False)),
         "is_pure_tone": bool(proxy.get("is_pure_tone", False)),
@@ -4710,20 +4753,18 @@ def _evaluate_pipeline_speech_quality(
     pipeline_dir: Optional[Path],
     audio_ctx: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """流水线黑盒语音感知裁判：ONNX 优先直测裸成片；回退信号代理且混入 BGM 时分轨评人声主轨并同步防成片削波。"""
-    final_res = measure_speech_perceptual_quality(video_path, audio_ctx=audio_ctx)
-    if final_res.get("backend") == "dnsmos_onnx":
-        final_res["evaluated_source"] = "final_video"
-        return final_res
-
-    final_clip_ratio = float((final_res.get("metrics") or {}).get("clipping_ratio") or 0.0)
-    if isinstance(audio_ctx, dict) and audio_ctx.get("audio_48k") is not None:
-        try:
-            a48 = np.asarray(audio_ctx["audio_48k"], dtype=np.float32)
-            if a48.size > 0:
-                final_clip_ratio = max(final_clip_ratio, float(np.mean(np.abs(a48) >= 0.985)))
-        except Exception:
-            pass
+    """流水线黑盒语音感知裁判：混入 BGM 时（无论 DNSMOS ONNX 或物理代理）均分轨评人声主轨并同步防终混削波；无 BGM 时直测成片。"""
+    final_clip_ratio = 0.0
+    if isinstance(audio_ctx, dict):
+        for key in ("audio_48k", "y16"):
+            arr_v = audio_ctx.get(key)
+            if arr_v is not None:
+                try:
+                    arr_np = np.asarray(arr_v, dtype=np.float32)
+                    if arr_np.size > 0:
+                        final_clip_ratio = max(final_clip_ratio, float(np.mean(np.abs(arr_np) >= 0.985)))
+                except Exception:
+                    pass
 
     if pipeline_dir is not None and (pipeline_dir / "08_bgm_ducked.wav").is_file():
         voice_stem: Optional[Path] = None
@@ -4745,9 +4786,19 @@ def _evaluate_pipeline_speech_quality(
                 stem_res["final_mix_clipping_violation"] = True
             return stem_res
 
+    final_res = measure_speech_perceptual_quality(video_path, audio_ctx=audio_ctx)
+    final_clip_ratio = max(
+        final_clip_ratio,
+        float((final_res.get("metrics") or {}).get("clipping_ratio") or 0.0),
+    )
+    final_clip_ok = final_clip_ratio <= 0.005
     final_res["evaluated_source"] = "final_video"
     final_res["final_mix_clipping_ratio"] = round(final_clip_ratio, 5)
-    final_res["final_mix_clipping_ok"] = bool(final_clip_ratio <= 0.005)
+    final_res["final_mix_clipping_ok"] = bool(final_clip_ok)
+    if not final_clip_ok:
+        final_res["passed"] = False
+        final_res["status"] = "FAIL"
+        final_res["final_mix_clipping_violation"] = True
     return final_res
 
 

@@ -11,9 +11,10 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
@@ -21,7 +22,13 @@ from common import (
     CANVAS_HEIGHT,
     CANVAS_WIDTH,
     DEFAULT_FPS,
+    find_commercial_font,
+    fit_text_line,
+    get_cached_font,
+    hex_to_rgba,
+    load_subtitle_templates,
     maybe_reexec_in_venv,
+    normalize_display_glyphs,
     read_json,
     resolve_lut_path,
     write_json,
@@ -119,6 +126,68 @@ STYLE_MENU_ROLES: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {
     ],
 }
 
+# 不露脸点单专属角色表：确保全程不用真人出镜也能拍出高匹配度成品
+STYLE_MENU_ROLES_NO_AROLL: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {
+    "store": [
+        ("工艺/特写快切", ("style_21",)),
+        ("慢调空镜故事", ("style_23",)),
+        ("对比带看", ("style_17",)),
+        ("宽幕留白画框", ("style_13",)),
+    ],
+    "creator": [
+        ("纯空镜踩点", ("style_24",)),
+        ("案例画面轮播", ("style_22",)),
+        ("书摘金句拆解", ("style_16",)),
+        ("相框手写金句", ("style_06",)),
+    ],
+}
+
+# 明确包含真人圆窗头像/聚光人像窗口的款式，严禁混入「无需真人出镜」点单
+_FACE_WINDOW_STYLE_IDS = frozenset({"style_09", "style_14"})
+
+# 创作沟通单 tone（2×2 审美象限）→ 各轨道最契合款优先序
+TONE_LABELS_CN: Dict[str, str] = {
+    "casual_chat": "接地气聊天",
+    "sharp_insight": "干货犀利拆解",
+    "warm_story": "温柔慢叙事",
+    "high_energy": "高能快节奏",
+}
+
+TONE_STYLE_PREFERENCES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "casual_chat": {
+        "store": ("style_01", "style_17", "style_21", "style_07", "style_13"),
+        "creator": ("style_11", "style_22", "style_06", "style_15", "style_16"),
+    },
+    "sharp_insight": {
+        "store": ("style_07", "style_17", "style_21", "style_01", "style_13"),
+        "creator": ("style_16", "style_09", "style_22", "style_05", "style_11", "style_24"),
+    },
+    "warm_story": {
+        "store": ("style_23", "style_20", "style_13", "style_04", "style_01"),
+        "creator": ("style_06", "style_16", "style_11", "style_22", "style_24"),
+    },
+    "high_energy": {
+        "store": ("style_21", "style_18", "style_17", "style_01"),
+        "creator": ("style_24", "style_02", "style_05", "style_22", "style_16"),
+    },
+}
+
+
+def _load_brief_obj(brief: Optional[Union[Dict[str, Any], Path, str]]) -> Optional[Dict[str, Any]]:
+    """容错读取 00_creative_brief.json（支持已解析字典或文件路径）。"""
+    if brief is None:
+        return None
+    if isinstance(brief, dict):
+        return brief
+    p = Path(str(brief))
+    if not p.is_file():
+        return None
+    try:
+        data = read_json(p)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
 
 def _menu_metric(entry: Dict[str, Any], key: str) -> float:
     value = (entry.get("shot_distribution") or {}).get(key)
@@ -141,15 +210,29 @@ def _menu_distance(candidate: Dict[str, Any], selected: List[Dict[str, Any]]) ->
     return min(score)
 
 
-def build_style_menu(lib: Dict[str, Any], track: str, has_aroll: bool = True, limit: int = 4) -> List[Dict[str, Any]]:
-    """按人群、出镜条件与「款式职责」从库里现算点单菜单，杜绝文档里手写编号后漂移。"""
+def _is_faceless_eligible(entry: Dict[str, Any]) -> bool:
+    sid = str(entry.get("style_id") or "")
+    if sid in _FACE_WINDOW_STYLE_IDS:
+        return False
+    return str(entry.get("requires_aroll") or "optional") != "required"
+
+
+def build_style_menu(
+    lib: Dict[str, Any],
+    track: str,
+    has_aroll: bool = True,
+    limit: int = 4,
+    brief: Optional[Union[Dict[str, Any], Path, str]] = None,
+) -> List[Dict[str, Any]]:
+    """按人群、出镜条件、款式职责与可选创作沟通单现算点单菜单，杜绝文档手写编号漂移。"""
     pool = [s for s in (lib.get("styles") or []) if str(s.get("recommended_track") or "") == track]
     if not has_aroll:
-        pool = [s for s in pool if str(s.get("requires_aroll") or "optional") != "required"]
+        pool = [s for s in pool if _is_faceless_eligible(s)]
     by_id = {s["style_id"]: s for s in pool}
     selected: List[Dict[str, Any]] = []
     selected_ids: set[str] = set()
-    for _, candidates in STYLE_MENU_ROLES.get(track, []):
+    role_table = STYLE_MENU_ROLES if has_aroll else STYLE_MENU_ROLES_NO_AROLL
+    for _, candidates in role_table.get(track, []):
         for sid in candidates:
             if len(selected) >= limit:
                 break
@@ -164,23 +247,568 @@ def build_style_menu(lib: Dict[str, Any], track: str, has_aroll: bool = True, li
         pick = max(rest, key=lambda s: (_menu_distance(s, selected), -int(s.get("index") or 99)))
         selected.append(pick)
         selected_ids.add(pick["style_id"])
+
+    # 按创作沟通单 tone 把最契合的一款智能置顶到选 A
+    brief_doc = _load_brief_obj(brief)
+    tone = str((brief_doc or {}).get("tone") or "").strip().lower()
+    if tone and tone in TONE_STYLE_PREFERENCES:
+        pref_ids = TONE_STYLE_PREFERENCES[tone].get(track, ())
+        best_sid = next((sid for sid in pref_ids if sid in by_id), None)
+        if best_sid is not None:
+            best_entry = by_id[best_sid]
+            selected = [best_entry] + [s for s in selected if s["style_id"] != best_sid]
+            selected = selected[:limit]
     return selected
 
 
-def print_style_menu(lib: Dict[str, Any], track: str, has_aroll: bool = True) -> None:
+def _plain_rhythm_summary(entry: Dict[str, Any]) -> str:
+    """把镜头节奏与画面配比翻译成零技术黑话的大白话说明。"""
+    sd = entry.get("shot_distribution") or {}
+    med_raw = sd.get("median_sec")
+    ratio_raw = sd.get("broll_coverage_ratio")
+    req_aroll = str(entry.get("requires_aroll") or "optional")
+
+    try:
+        med = float(med_raw) if med_raw is not None else 1.8
+    except (TypeError, ValueError):
+        med = 1.8
+    try:
+        ratio = float(ratio_raw) if ratio_raw is not None else 0.4
+    except (TypeError, ValueError):
+        ratio = 0.4
+
+    if med <= 1.30:
+        pace_cn = "画面切换明快紧凑，看着提神不拖沓"
+    elif med <= 2.30:
+        pace_cn = "画面节奏利落顺畅，听着舒服不晃眼"
+    else:
+        pace_cn = "镜头从容舒缓，画面留有呼吸感"
+
+    if req_aroll == "none" or ratio >= 0.72:
+        visual_cn = "主打实拍细节与过程画面，不用本人出镜"
+    elif ratio >= 0.45:
+        visual_cn = "说话画面与实拍特写自然交替，越看越耐看"
+    elif ratio >= 0.25:
+        visual_cn = "以本人自然讲述为主，关键处穿插实拍画面"
+    else:
+        visual_cn = "稳稳聚焦主讲人表达，画面清爽不杂乱"
+    return f"{pace_cn}；{visual_cn}"
+
+
+def _clean_plain_style_title(entry: Dict[str, Any]) -> str:
+    """去掉面向小白卡片上不需要的内部编号与括号标记，保持清爽大白话名称。"""
+    raw = str(entry.get("style_name_cn") or "精选画面样式").strip()
+    raw = re.sub(r"\[?style[_-]?\d+\]?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"[（(](?:默认|博主默认)[）)]", "", raw)
+    raw = re.sub(r"\d+%\s*", "", raw)
+    return raw.strip(" ·-") or "精选画面样式"
+
+
+def _plain_style_tags(entry: Dict[str, Any]) -> List[str]:
+    """为视觉对比卡提炼 2~3 个一眼看懂的大白话特点标签（零黑话）。"""
+    tags: List[str] = []
+    req = str(entry.get("requires_aroll") or "optional")
+    if req == "none":
+        tags.append("全程不用露脸")
+    elif req == "optional":
+        tags.append("可不露脸")
+    else:
+        tags.append("真人出镜")
+
+    sd = entry.get("shot_distribution") or {}
+    try:
+        med = float(sd.get("median_sec") or 1.8)
+    except (TypeError, ValueError):
+        med = 1.8
+    if med <= 1.30:
+        tags.append("节奏明快")
+    elif med >= 2.50:
+        tags.append("舒缓耐看")
+    else:
+        tags.append("节奏利落")
+
+    sub = entry.get("subtitle_spec") or {}
+    bg_hex = str(sub.get("bg_box_color") or "#00000000").strip()
+    bg_rgba = hex_to_rgba(bg_hex, (0, 0, 0, 0))
+    if bg_rgba[3] > 20:
+        tags.append("带底框字幕")
+    else:
+        tags.append("通透无底框字")
+    return tags[:3]
+
+
+def print_style_menu(
+    lib: Dict[str, Any],
+    track: str,
+    has_aroll: bool = True,
+    brief: Optional[Union[Dict[str, Any], Path, str]] = None,
+) -> List[Dict[str, Any]]:
     track_cn = "实体店" if track == "store" else "个人博主"
     aroll_cn = "有真人出镜素材" if has_aroll else "无需真人出镜"
-    menu = build_style_menu(lib, track, has_aroll=has_aroll)
-    print(f"[风格点单] {track_cn} · {aroll_cn} · 只给最对口的 {len(menu)} 款，别甩全表")
+    brief_doc = _load_brief_obj(brief)
+    tone = str((brief_doc or {}).get("tone") or "").strip().lower()
+    tone_cn = TONE_LABELS_CN.get(tone, "")
+    menu = build_style_menu(lib, track, has_aroll=has_aroll, brief=brief_doc)
+    head_extra = f" · 已按「{tone_cn}」把最搭的放在选 A" if tone_cn else ""
+    print(f"[风格点单] {track_cn} · {aroll_cn} · 只给最对口的 {len(menu)} 款，别甩全表{head_extra}")
     for i, entry in enumerate(menu):
         sid = entry["style_id"]
-        sd = entry.get("shot_distribution") or {}
-        med = sd.get("median_sec")
-        ratio = sd.get("broll_coverage_ratio")
-        print(f"\n**选 {chr(65 + i)} · {entry.get('style_name_cn', sid)}（{sid}）**")
+        opt_letter = chr(65 + i)
+        if i == 0 and tone_cn:
+            label = f"选 {opt_letter}（最搭你刚才说的感觉）"
+        else:
+            label = f"选 {opt_letter}"
+        print(f"\n**{label} · {entry.get('style_name_cn', sid)}（{sid}）**")
         print(f"  大白话：{entry.get('plain_cn_pitch') or entry.get('style_name_cn', sid)}")
-        if med is not None and ratio is not None:
-            print(f"  实测：中位镜长 {float(med):.2f}s · 特写/空镜占比 {float(ratio) * 100:.0f}%")
+        print(f"  节奏感：{_plain_rhythm_summary(entry)}")
+    return menu
+
+
+def _wrap_cn_text(draw: Any, text: str, font: Any, max_width: int, max_lines: int = 3) -> List[str]:
+    """按像素宽度精准换行中文大白话，超行时末行优雅加省略号，绝不溢出卡片边界。"""
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return []
+    lines: List[str] = []
+    cur = ""
+    for ch in clean:
+        cand = cur + ch
+        if draw.textlength(cand, font=font) <= max_width:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = ch
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    elif cur and len(lines) == max_lines:
+        last = lines[-1]
+        while len(last) > 2 and draw.textlength(last + "…", font=font) > max_width:
+            last = last[:-1]
+        lines[-1] = last.rstrip("，。；、 ") + "…"
+    return lines[:max_lines]
+
+
+def _draw_vertical_gradient(
+    img: Any,
+    box: Tuple[int, int, int, int],
+    top_rgb: Tuple[int, int, int],
+    bot_rgb: Tuple[int, int, int],
+) -> None:
+    """在指定矩形区域绘制平滑竖向双色渐变。"""
+    from PIL import ImageDraw
+
+    x0, y0, x1, y1 = box
+    h = max(1, y1 - y0)
+    d = ImageDraw.Draw(img)
+    for dy in range(h):
+        t = dy / float(max(1, h - 1))
+        r = int(round(top_rgb[0] * (1.0 - t) + bot_rgb[0] * t))
+        g = int(round(top_rgb[1] * (1.0 - t) + bot_rgb[1] * t))
+        b = int(round(top_rgb[2] * (1.0 - t) + bot_rgb[2] * t))
+        d.line([(x0, y0 + dy), (x1, y0 + dy)], fill=(r, g, b))
+
+
+def _mix_rgb(c1: Tuple[int, int, int], c2: Tuple[int, int, int], ratio: float) -> Tuple[int, int, int]:
+    t = max(0.0, min(1.0, float(ratio)))
+    return (
+        int(round(c1[0] * (1.0 - t) + c2[0] * t)),
+        int(round(c1[1] * (1.0 - t) + c2[1] * t)),
+        int(round(c1[2] * (1.0 - t) + c2[2] * t)),
+    )
+
+
+def _draw_phone_style_mockup(
+    canvas: Any,
+    box: Tuple[int, int, int, int],
+    entry: Dict[str, Any],
+    tpl: Dict[str, Any],
+    ui_font_path: Optional[str],
+) -> None:
+    """在 2×2 卡片内绘制单个风格的 9:16 模拟手机预览：真实色板 + 真实构图形态 + 真实字幕 Design Tokens。"""
+    from PIL import Image, ImageDraw
+
+    x0, y0, x1, y1 = box
+    pw, ph = max(60, x1 - x0), max(100, y1 - y0)
+    sid = str(entry.get("style_id") or "")
+    color = entry.get("color_and_lut") or {}
+    sub = entry.get("subtitle_spec") or {}
+    pack = entry.get("packaging_techniques") or {}
+    bp = entry.get("visual_blueprint") or {}
+    giant = entry.get("giant_text_spec") or {}
+    palette = [hex_to_rgba(c, (28, 34, 46, 255))[:3] for c in (color.get("top5_palette_hex") or [])]
+    c_bg = palette[0] if palette else (24, 30, 42)
+    c_mid = palette[1] if len(palette) > 1 else _mix_rgb(c_bg, (80, 96, 120), 0.35)
+    c_hi = palette[2] if len(palette) > 2 else _mix_rgb(c_bg, (220, 210, 190), 0.35)
+
+    # 识别真实构图类型
+    is_dark_stage = sid in ("style_06", "style_09", "style_13", "style_14", "style_16")
+    is_split_feather = sid == "style_16"
+    is_polaroid = sid in ("style_06", "style_13") or bool(pack.get("black_polaroid_frame"))
+    is_circle_spotlight = sid == "style_14"
+    is_doc_panel = sid == "style_09"
+    is_dual_compare = sid == "style_17"
+    is_top_banner = (sid == "style_22" or bool(pack.get("persistent_top_bar") or bp.get("persistent_top_bar"))) and not is_polaroid
+    is_cutout_hero = sid in ("style_05", "style_07", "style_19") or bool(pack.get("white_paper_outline"))
+
+    phone = Image.new("RGBA", (pw, ph), (16, 19, 26, 255))
+    if is_dark_stage:
+        _draw_vertical_gradient(phone, (0, 0, pw, ph), (12, 14, 18), (6, 7, 10))
+    else:
+        top_c = _mix_rgb(c_bg, (255, 255, 255), 0.16)
+        bot_c = _mix_rgb(c_mid, (12, 14, 20), 0.38)
+        _draw_vertical_gradient(phone, (0, 0, pw, ph), top_c, bot_c)
+
+    draw = ImageDraw.Draw(phone, "RGBA")
+
+    # 依据该风格的真实构图形态绘制画面骨架
+    if is_circle_spotlight:
+        cx, cy, r = pw // 2, int(ph * 0.33), int(pw * 0.27)
+        draw.ellipse((cx - r - 6, cy - r - 6, cx + r + 6, cy + r + 6), fill=(255, 215, 110, 55))
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*c_hi, 255), outline=(255, 220, 120, 230), width=3)
+        # 人物剪影
+        draw.ellipse((cx - r // 3, cy - r // 2, cx + r // 3, cy + r // 6), fill=(36, 40, 52, 235))
+        draw.pieslice((cx - int(r * 0.72), cy + r // 8, cx + int(r * 0.72), cy + int(r * 1.2)), 180, 360, fill=(36, 40, 52, 235))
+    elif is_doc_panel:
+        # 顶部双格金线证据窗 + 左下圆头像
+        pad = 12
+        box_w = (pw - pad * 3) // 2
+        box_h = int(ph * 0.24)
+        for bx in (pad, pad * 2 + box_w):
+            draw.rounded_rectangle((bx, 24, bx + box_w, 24 + box_h), radius=6, fill=(32, 38, 48, 255), outline=(212, 175, 55, 220), width=2)
+            draw.line([(bx + 10, 24 + box_h - 22), (bx + box_w - 14, 24 + box_h - 22)], fill=(195, 205, 220, 180), width=3)
+        av_r = int(pw * 0.14)
+        ax, ay = 16 + av_r, int(ph * 0.50)
+        draw.ellipse((ax - av_r, ay - av_r, ax + av_r, ay + av_r), fill=(*c_hi, 255), outline=(245, 224, 150, 240), width=3)
+        draw.line([(ax + av_r + 10, ay - 10), (pw - 14, ay - 10)], fill=(245, 245, 244, 230), width=5)
+        draw.line([(ax + av_r + 10, ay + 6), (pw - 32, ay + 6)], fill=(212, 175, 55, 220), width=4)
+    elif is_split_feather:
+        # 上实景画面 + 柔和羽化过渡入下纯黑书摘区
+        split_y = int(ph * 0.42)
+        _draw_vertical_gradient(phone, (0, 0, pw, split_y), _mix_rgb(c_hi, (255, 245, 225), 0.2), c_bg)
+        for fy in range(max(0, split_y - 34), split_y + 12):
+            alpha = int(255 * ((fy - (split_y - 34)) / 46.0))
+            draw.line([(0, fy), (pw, fy)], fill=(8, 9, 12, max(0, min(255, alpha))))
+        draw.rectangle((0, split_y + 12, pw, ph), fill=(8, 9, 12, 255))
+        # 居中书摘金句装饰条
+        q_font = get_cached_font(ui_font_path, 22)
+        draw.text((pw // 2, int(ph * 0.52)), "核心金句", font=q_font, fill=(255, 220, 120, 245), anchor="mm")
+        draw.line([(pw // 2 - 36, int(ph * 0.58)), (pw // 2 + 36, int(ph * 0.58))], fill=(255, 210, 95, 200), width=2)
+    elif is_polaroid:
+        # 黑底留白 + 居中相框/上画框
+        fx0, fy0, fx1, fy1 = 16, int(ph * 0.17), pw - 16, int(ph * 0.55)
+        _draw_vertical_gradient(phone, (fx0, fy0, fx1, fy1), _mix_rgb(c_hi, (240, 235, 225), 0.25), c_mid)
+        draw.rounded_rectangle((fx0, fy0, fx1, fy1), radius=10, outline=(245, 245, 245, 220), width=3)
+        if sid == "style_06":
+            top_f = get_cached_font(find_commercial_font(["MaShanZheng-Regular.ttf"], verified_only=True), 19)
+            draw.text((pw // 2, int(ph * 0.09)), "慢下来看细节", font=top_f, fill=(250, 250, 250, 240), anchor="mm")
+    elif is_dual_compare:
+        # 上下双格暖金对比框
+        pad = 12
+        mid_y = int(ph * 0.48)
+        _draw_vertical_gradient(phone, (pad, 18, pw - pad, mid_y - 5), _mix_rgb(c_hi, (255, 220, 150), 0.3), c_bg)
+        _draw_vertical_gradient(phone, (pad, mid_y + 5, pw - pad, int(ph * 0.88)), c_mid, _mix_rgb(c_bg, (10, 10, 12), 0.3))
+        draw.rectangle((pad, 18, pw - pad, mid_y - 5), outline=(235, 190, 90, 230), width=2)
+        draw.rectangle((pad, mid_y + 5, pw - pad, int(ph * 0.88)), outline=(235, 190, 90, 230), width=2)
+    else:
+        # 全屏实拍/展厅/特写景深层次构图
+        draw.rounded_rectangle((14, int(ph * 0.16), pw - 14, int(ph * 0.56)), radius=12, fill=(*c_hi, 72), outline=(255, 255, 255, 55), width=1)
+        draw.ellipse((int(pw * 0.58), int(ph * 0.18), int(pw * 0.90), int(ph * 0.35)), fill=(255, 245, 220, 42))
+        if is_cutout_hero:
+            # 人物抠像压背景大字（style_05 / style_07 / style_19）
+            bg_big_f = get_cached_font(ui_font_path, 34)
+            draw.text((pw // 2, int(ph * 0.28)), "干货", font=bg_big_f, fill=(255, 224, 96, 225), anchor="mm")
+            hx, hy = pw // 2, int(ph * 0.40)
+            out_c = (255, 255, 255, 245) if sid == "style_07" else (255, 225, 130, 190)
+            draw.ellipse((hx - 22, hy - 50, hx + 22, hy - 6), fill=(44, 52, 68, 255), outline=out_c, width=3)
+            draw.rounded_rectangle((hx - 42, hy - 4, hx + 42, hy + 54), radius=22, fill=(44, 52, 68, 255), outline=out_c, width=3)
+        elif str(entry.get("requires_aroll") or "optional") == "required":
+            # 主讲人柔和主体轮廓
+            hx, hy = pw // 2, int(ph * 0.44)
+            draw.ellipse((hx - 20, hy - 48, hx + 20, hy - 8), fill=(255, 255, 255, 58))
+            draw.rounded_rectangle((hx - 40, hy - 4, hx + 40, hy + 56), radius=20, fill=(255, 255, 255, 48))
+        else:
+            # 纯实拍特写/空镜取景框角标
+            b_col = (255, 255, 255, 165)
+            for cx_b, cy_b, sx, sy in (
+                (26, int(ph * 0.22), 1, 1),
+                (pw - 26, int(ph * 0.22), -1, 1),
+                (26, int(ph * 0.50), 1, -1),
+                (pw - 26, int(ph * 0.50), -1, -1),
+            ):
+                draw.line([(cx_b, cy_b), (cx_b + sx * 14, cy_b)], fill=b_col, width=2)
+                draw.line([(cx_b, cy_b), (cx_b, cy_b + sy * 14)], fill=b_col, width=2)
+
+    # 顶部常驻主题横幅（如 style_22）
+    if is_top_banner:
+        draw.rectangle((0, 0, pw, 36), fill=(18, 24, 38, 235))
+        draw.line([(0, 36), (pw, 36)], fill=(250, 204, 21, 230), width=2)
+        bar_f = get_cached_font(ui_font_path, 14)
+        draw.text((pw // 2, 18), "真实案例一步看清", font=bar_f, fill=(255, 255, 255, 245), anchor="mm")
+    elif (int(pack.get("giant_impact_count") or 0) > 0 or sid in ("style_01", "style_24")) and not is_dual_compare and not is_polaroid:
+        # 开场醒目大字示范（如 style_01 综艺斜标 / style_24 炸裂金句）
+        g_fg = hex_to_rgba(str(giant.get("fg_hex") or "#FFE066"), (255, 224, 102, 255))
+        g_acc = hex_to_rgba(str(giant.get("accent_hex") or "#FF3B30"), (255, 59, 48, 255))
+        g_f = get_cached_font(ui_font_path, 22)
+        draw.rounded_rectangle((18, 26, pw - 18, 60), radius=8, fill=(g_acc[0], g_acc[1], g_acc[2], 215))
+        draw.text((pw // 2, 43), "一眼抓住重点", font=g_f, fill=g_fg, anchor="mm")
+
+    # ── 真实字幕 Design Tokens 预览层（严格读取 templates.json 真实字色/高亮色/底框/描边/阴影）──
+    font_cands = list(tpl.get("font_candidates") or sub.get("font_candidates") or [])
+    if entry.get("commercial_safe_font"):
+        font_cands.insert(0, str(entry["commercial_safe_font"]))
+    sub_font_path = find_commercial_font(font_cands, verified_only=True) or ui_font_path
+
+    raw_fs = float(tpl.get("font_size") or sub.get("font_size_1080p_px") or 60)
+    sub_px = max(14, min(24, int(round(raw_fs * (pw / float(CANVAS_WIDTH)) * 1.45))))
+    kw_scale = max(1.0, min(1.22, float(tpl.get("keyword_scale") or sub.get("keyword_scale") or 1.12)))
+    kw_px = max(sub_px, min(26, int(round(sub_px * kw_scale))))
+
+    pri_rgba = hex_to_rgba(str(tpl.get("primary_color") or sub.get("primary_color") or "#FFFFFF"), (255, 255, 255, 255))
+    kw_rgba = hex_to_rgba(str(tpl.get("keyword_color") or sub.get("keyword_color") or "#FFE28A"), (255, 226, 138, 255))
+    stroke_w = int(tpl.get("stroke_width") if tpl.get("stroke_width") is not None else (sub.get("stroke_width") or 0))
+    stroke_rgba = hex_to_rgba(str(tpl.get("stroke_color") or sub.get("stroke_color") or "#000000"), (0, 0, 0, 255))
+    bg_rgba = hex_to_rgba(str(tpl.get("bg_box_color") or sub.get("bg_box_color") or "#00000000"), (0, 0, 0, 0))
+    bg_radius = int(max(0, min(14, round(float(tpl.get("bg_radius") or sub.get("bg_radius") or 0) * 0.45))))
+    has_shadow = bool(tpl.get("shadow") if tpl.get("shadow") is not None else sub.get("shadow", True))
+    shadow_rgba = hex_to_rgba(str(tpl.get("shadow_color") or sub.get("shadow_color") or "#000000C8"), (0, 0, 0, 200))
+
+    safe_y = float(tpl.get("safe_y_center") or sub.get("safe_y_px_1080x1920") or 1340)
+    sub_y = int(round(ph * max(0.64, min(0.84, safe_y / float(CANVAS_HEIGHT)))))
+
+    part_a = normalize_display_glyphs("真实画面")
+    part_b = normalize_display_glyphs("一眼看懂")
+    f_pri = get_cached_font(sub_font_path, sub_px)
+    f_kw = get_cached_font(sub_font_path, kw_px)
+    w_a = draw.textlength(part_a, font=f_pri)
+    w_b = draw.textlength(part_b, font=f_kw)
+    total_w = w_a + w_b + 3
+    if total_w > pw - 20:
+        shrink = (pw - 20) / max(1.0, total_w)
+        f_pri = get_cached_font(sub_font_path, max(12, int(sub_px * shrink)))
+        f_kw = get_cached_font(sub_font_path, max(12, int(kw_px * shrink)))
+        w_a = draw.textlength(part_a, font=f_pri)
+        w_b = draw.textlength(part_b, font=f_kw)
+        total_w = w_a + w_b + 3
+
+    sx = (pw - total_w) / 2.0
+    if bg_rgba[3] > 16:
+        pad_x, pad_y = 10, 6
+        box_h = max(sub_px, kw_px) + pad_y * 2
+        draw.rounded_rectangle(
+            (sx - pad_x, sub_y - box_h / 2.0, sx + total_w + pad_x, sub_y + box_h / 2.0),
+            radius=bg_radius,
+            fill=bg_rgba,
+        )
+
+    eff_sw = max(0, min(2, int(round(stroke_w * 0.45)))) if stroke_w > 0 else 0
+    if has_shadow:
+        draw.text((sx + 2, sub_y + 2), part_a, font=f_pri, fill=shadow_rgba, anchor="lm")
+        draw.text((sx + w_a + 5, sub_y + 2), part_b, font=f_kw, fill=shadow_rgba, anchor="lm")
+    draw.text(
+        (sx, sub_y),
+        part_a,
+        font=f_pri,
+        fill=pri_rgba,
+        anchor="lm",
+        stroke_width=eff_sw,
+        stroke_fill=stroke_rgba if eff_sw > 0 else None,
+    )
+    draw.text(
+        (sx + w_a + 3, sub_y),
+        part_b,
+        font=f_kw,
+        fill=kw_rgba,
+        anchor="lm",
+        stroke_width=eff_sw,
+        stroke_fill=stroke_rgba if eff_sw > 0 else None,
+    )
+
+    # 模拟手机外框圆角裁切贴回主画布
+    mask = Image.new("L", (pw, ph), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=18, fill=255)
+    canvas.paste(phone.convert("RGB"), (x0, y0), mask)
+    cdraw = ImageDraw.Draw(canvas)
+    cdraw.rounded_rectangle((x0, y0, x1 - 1, y1 - 1), radius=18, outline=(95, 108, 132), width=2)
+
+
+def render_style_menu_card(
+    lib: Dict[str, Any],
+    track: str,
+    out_path: Path,
+    has_aroll: bool = True,
+    brief: Optional[Union[Dict[str, Any], Path, str]] = None,
+    limit: int = 4,
+) -> Dict[str, Any]:
+    """用纯 Pillow 绘制 1080×1440 的 2×2「看图选风格」高清对比卡（零外部依赖、零豆腐块、100% 大白话）。"""
+    from PIL import Image, ImageDraw
+
+    brief_doc = _load_brief_obj(brief)
+    tone = str((brief_doc or {}).get("tone") or "").strip().lower()
+    tone_cn = TONE_LABELS_CN.get(tone, "")
+    menu = build_style_menu(lib, track, has_aroll=has_aroll, limit=max(1, min(4, int(limit))), brief=brief_doc)
+    templates = load_subtitle_templates()
+
+    ui_font_path = find_commercial_font(
+        ["AlimamaShuHeiTi-Bold.otf", "SourceHanSansCN-Bold.otf", "SourceHanSerifCN-Bold.otf"],
+        verified_only=True,
+    )
+    W, H = 1080, 1440
+    img = Image.new("RGB", (W, H), (15, 18, 26))
+    draw = ImageDraw.Draw(img)
+
+    track_cn = "实体店" if track == "store" else "个人博主"
+    aroll_cn = "有真人出镜" if has_aroll else "全程不用露脸"
+    title_text = f"看图选一个顺眼的画面样式 · {track_cn}（{aroll_cn}）"
+    if tone_cn:
+        sub_text = f"已把最搭「{tone_cn}」感觉的样式置顶在 A 位 · 直接回复 A / B / C / D 即可定下"
+    else:
+        sub_text = "看图挑最顺眼的一款 · 直接回复 A / B / C / D 即可，后面随时还能免费换"
+
+    rendered_texts: List[str] = [title_text, sub_text]
+
+    # 顶部标题区
+    draw.rectangle((0, 0, W, 136), fill=(21, 26, 38))
+    draw.line([(0, 136), (W, 136)], fill=(48, 58, 80), width=2)
+    f_title, title_fit = fit_text_line(draw, title_text, ui_font_path, max_width=W - 64, max_size=38, min_size=24)
+    f_sub, sub_fit = fit_text_line(draw, sub_text, ui_font_path, max_width=W - 64, max_size=22, min_size=15)
+    draw.text((32, 34), title_fit, font=f_title, fill=(248, 250, 252))
+    draw.text((32, 88), sub_fit, font=f_sub, fill=(176, 190, 212))
+
+    # 2×2 网格布局
+    margin_x, margin_y = 28, 160
+    gap_x, gap_y = 24, 24
+    cell_w = (W - margin_x * 2 - gap_x) // 2
+    cell_h = (H - margin_y - 36 - gap_y) // 2
+
+    badge_colors = [
+        (245, 197, 66),   # A：暖金
+        (96, 165, 250),   # B：清蓝
+        (52, 211, 153),   # C：青绿
+        (244, 114, 182),  # D：柔粉
+    ]
+
+    styles_meta: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(menu[:4]):
+        row, col = divmod(idx, 2)
+        cx0 = margin_x + col * (cell_w + gap_x)
+        cy0 = margin_y + row * (cell_h + gap_y)
+        cx1 = cx0 + cell_w
+        cy1 = cy0 + cell_h
+        opt_letter = chr(65 + idx)
+        sid = str(entry.get("style_id") or "")
+        is_brief_top = bool(idx == 0 and tone_cn)
+
+        border_col = (245, 197, 66) if is_brief_top else (52, 62, 84)
+        border_w = 3 if is_brief_top else 2
+        draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=22, fill=(25, 31, 44), outline=border_col, width=border_w)
+
+        # 顶部 A/B/C/D 角标 + 推荐胶囊
+        b_col = badge_colors[idx % len(badge_colors)]
+        bx0, by0 = cx0 + 18, cy0 + 16
+        draw.rounded_rectangle((bx0, by0, bx0 + 54, by0 + 42), radius=12, fill=b_col)
+        f_badge = get_cached_font(ui_font_path, 28)
+        draw.text((bx0 + 27, by0 + 21), opt_letter, font=f_badge, fill=(18, 22, 30), anchor="mm")
+
+        if is_brief_top:
+            rec_txt = "最搭你刚才说的感觉"
+            rendered_texts.append(rec_txt)
+            f_rec = get_cached_font(ui_font_path, 17)
+            rw = int(draw.textlength(rec_txt, font=f_rec)) + 24
+            draw.rounded_rectangle((bx0 + 66, by0 + 5, bx0 + 66 + rw, by0 + 37), radius=16, fill=(245, 197, 66))
+            draw.text((bx0 + 66 + rw // 2, by0 + 21), rec_txt, font=f_rec, fill=(22, 24, 30), anchor="mm")
+        else:
+            sub_opt = f"方案 {opt_letter}"
+            rendered_texts.append(sub_opt)
+            f_rec = get_cached_font(ui_font_path, 18)
+            draw.text((bx0 + 68, by0 + 21), sub_opt, font=f_rec, fill=(160, 175, 198), anchor="lm")
+
+        # 左侧 9:16 模拟手机预览框（204×360）+ 右侧特点标签与色板胶囊
+        phone_w, phone_h = 204, 360
+        px0 = cx0 + 18
+        py0 = cy0 + 70
+        tpl = templates.get(sid) or {}
+        _draw_phone_style_mockup(img, (px0, py0, px0 + phone_w, py0 + phone_h), entry, tpl, ui_font_path)
+
+        # 右侧信息栏（风格特点标签 + 主色调小圆点 + 简明节奏）
+        rx0 = px0 + phone_w + 18
+        rx1 = cx1 - 18
+        rw_avail = max(80, rx1 - rx0)
+        ry = py0 + 6
+
+        tags = _plain_style_tags(entry)
+        f_tag = get_cached_font(ui_font_path, 17)
+        for tg in tags:
+            rendered_texts.append(tg)
+            tw = min(rw_avail, int(draw.textlength(tg, font=f_tag)) + 22)
+            draw.rounded_rectangle((rx0, ry, rx0 + tw, ry + 32), radius=10, fill=(38, 48, 68), outline=(72, 88, 118), width=1)
+            draw.text((rx0 + 11, ry + 16), tg, font=f_tag, fill=(226, 234, 246), anchor="lm")
+            ry += 42
+
+        # 展示风格核心色板 + 重点词颜色圆点
+        ry += 6
+        pal_label = "画面与字幕配色"
+        rendered_texts.append(pal_label)
+        f_small = get_cached_font(ui_font_path, 16)
+        draw.text((rx0, ry), pal_label, font=f_small, fill=(148, 163, 184))
+        ry += 26
+        swatch_hexes = list((entry.get("color_and_lut") or {}).get("top5_palette_hex") or [])[:3]
+        kw_hex = str(tpl.get("keyword_color") or (entry.get("subtitle_spec") or {}).get("keyword_color") or "#FFE28A")
+        swatch_hexes.append(kw_hex)
+        for si, sh in enumerate(swatch_hexes[:4]):
+            rgb = hex_to_rgba(sh, (180, 180, 180, 255))[:3]
+            sx_c = rx0 + si * 34
+            draw.ellipse((sx_c, ry, sx_c + 24, ry + 24), fill=rgb, outline=(220, 226, 236), width=1)
+        ry += 40
+
+        # 右侧大白话节奏提示（2~3行）
+        rhythm_text = _plain_rhythm_summary(entry)
+        rendered_texts.append(rhythm_text)
+        f_rhy = get_cached_font(ui_font_path, 16)
+        for ln in _wrap_cn_text(draw, rhythm_text, f_rhy, rw_avail, max_lines=4):
+            draw.text((rx0, ry), ln, font=f_rhy, fill=(188, 200, 218))
+            ry += 24
+
+        # 卡片底部：大白话风格名称 + 适用场景简介
+        clean_name = _clean_plain_style_title(entry)
+        pitch = str(entry.get("plain_cn_pitch") or clean_name).strip()
+        rendered_texts.extend([clean_name, pitch])
+
+        ny = py0 + phone_h + 18
+        f_name, name_fit = fit_text_line(draw, clean_name, ui_font_path, max_width=cell_w - 36, max_size=23, min_size=16)
+        draw.text((cx0 + 18, ny), name_fit, font=f_name, fill=(248, 250, 252))
+        ny += 34
+        f_pitch = get_cached_font(ui_font_path, 17)
+        for ln in _wrap_cn_text(draw, pitch, f_pitch, cell_w - 36, max_lines=3):
+            draw.text((cx0 + 18, ny), ln, font=f_pitch, fill=(178, 192, 212))
+            ny += 24
+
+        styles_meta.append({
+            "option": opt_letter,
+            "style_id": sid,
+            "name_cn": clean_name,
+            "recommended_by_brief": is_brief_top,
+            "tags": tags,
+        })
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="JPEG", quality=92, optimize=True)
+    print(f"[apply-style] 2×2 看图选风格对比卡已生成 ({W}x{H}, {len(styles_meta)} 款) -> {out_path}")
+    return {
+        "ok": True,
+        "output_jpg": str(out_path),
+        "width": W,
+        "height": H,
+        "track": track,
+        "has_aroll": has_aroll,
+        "brief_tone": tone or None,
+        "styles": styles_meta,
+        "rendered_texts": rendered_texts,
+    }
 
 
 def bg_slab_hex(bp: Dict[str, Any]) -> str:
@@ -445,7 +1073,7 @@ def filter_styles_by_aroll(lib: Dict[str, Any], has_aroll: bool) -> List[Dict[st
     styles = list(lib.get("styles") or [])
     if has_aroll:
         return styles
-    return [s for s in styles if str(s.get("requires_aroll") or "optional") != "required"]
+    return [s for s in styles if _is_faceless_eligible(s)]
 
 
 def apply_full_visual_refresh(
@@ -501,6 +1129,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="应用「风格谱」至流水线或导出 HyperFrames 样板")
     parser.add_argument("--list", action="store_true", help="列出全部风格谱")
     parser.add_argument("--menu", choices=["store", "creator"], help="按人群与出镜条件现算 4 款大白话点单菜单")
+    parser.add_argument("--menu-card", help="输出纯 Pillow 2×2「看图选风格」高清对比卡 JPEG 路径")
+    parser.add_argument("--brief", help="可选：00_creative_brief.json 路径，按语气把最契合款置顶为选 A")
     parser.add_argument("--has-aroll", choices=["auto", "yes", "no"], default="auto", help="按有无出镜素材过滤推荐模板")
     parser.add_argument("--style-id", help="风格 ID（如 style_01）")
     parser.add_argument("--apply-pipeline", help="目标流水线目录")
@@ -514,11 +1144,31 @@ def main() -> None:
     args = parser.parse_args()
 
     lib = load_library()
-    if args.menu:
-        print_style_menu(lib, args.menu, has_aroll=args.has_aroll != "no")
+    brief_doc = _load_brief_obj(args.brief)
+    brief_face_mode = str(((brief_doc or {}).get("duration_and_face") or {}).get("face_mode") or "").strip().lower()
+    if args.has_aroll == "no":
+        eff_has_aroll = False
+    elif args.has_aroll == "yes":
+        eff_has_aroll = True
+    else:
+        eff_has_aroll = brief_face_mode != "faceless"
+
+    if args.menu or args.menu_card:
+        eff_track = args.menu
+        if not eff_track:
+            brief_track = str((brief_doc or {}).get("track") or "").strip().lower()
+            if brief_track in ("store", "creator"):
+                eff_track = brief_track
+            else:
+                goal = str((brief_doc or {}).get("goal") or "").strip().lower()
+                eff_track = "creator" if goal in ("creator_growth", "trust_edu") else "store"
+        if args.menu:
+            print_style_menu(lib, eff_track, has_aroll=eff_has_aroll, brief=brief_doc)
+        if args.menu_card:
+            render_style_menu_card(lib, eff_track, Path(args.menu_card), has_aroll=eff_has_aroll, brief=brief_doc)
         return
     if args.list:
-        if args.has_aroll == "no":
+        if not eff_has_aroll:
             filtered = {**lib, "styles": filter_styles_by_aroll(lib, has_aroll=False)}
             print(f"[apply-style] 无出镜素材模式：为你筛出 {len(filtered['styles'])} 套纯空镜/画框适配风格")
             list_styles(filtered)

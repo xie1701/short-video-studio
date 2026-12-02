@@ -384,6 +384,92 @@ class TestW3BlackboxOracle(unittest.TestCase):
                 self.assertEqual(res_fallback["backend"], "signal_proxy")
                 self.assertIn("onnx_unavailable_or_failed", res_fallback["fallback_reason"])
 
+    def test_dnsmos_p835_bgm_separation_calibration_and_pure_tone_bypass(self) -> None:
+        """验证 DNSMOS P.835 真实标尺门槛、混入 BGM 分轨评人声+终混防削波拦截、以及纯正弦测试音豁免。"""
+        clean_y = _synth_clean_speech_16k(duration_sec=3.0)
+        pdir = self.root / "bgm_sep_pipe"
+        pdir.mkdir(parents=True, exist_ok=True)
+        voice_wav = _write_wav_16k(pdir / "08_voice_master.wav", clean_y)
+        _write_wav_16k(pdir / "08_bgm_ducked.wav", np.zeros_like(clean_y))
+        final_wav = _write_wav_16k(pdir / "final_mix.wav", clean_y)
+
+        # 构造模拟标准 sig_bak_ovr.onnx（>=50KB 触发官方 P.835 二阶多项式与 P.835 标尺门槛 2.8/3.2）
+        fake_p835 = self.root / "sig_bak_ovr.onnx"
+        fake_p835.write_bytes(b"0" * 60_000)
+
+        class _FakeInput:
+            name = "input_1"
+            shape = [1, 144160]
+
+        def _make_fake_p835_ort(raw_triplet: list[float]) -> types.ModuleType:
+            mod = types.ModuleType("onnxruntime")
+
+            class _FakeSession:
+                def __init__(self, path: str, providers: list[str] | None = None) -> None:
+                    self.path = path
+
+                def get_inputs(self):
+                    return [_FakeInput()]
+
+                def run(self, _out_names, feed_dict):
+                    return [np.array([raw_triplet], dtype=np.float32)]
+
+            mod.InferenceSession = _FakeSession  # type: ignore[attr-defined]
+            return mod
+
+        # 1) 模拟微软 sig_bak_ovr.onnx 输出典型广播级干净中文人声原始值（二阶校准后 SIG≈3.64, BAK≈4.04, OVRL≈3.34）
+        with mock.patch.dict(os.environ, {"SVS_DNSMOS_ONNX": str(fake_p835)}), \
+             mock.patch.dict(sys.modules, {"onnxruntime": _make_fake_p835_ort([4.15, 4.10, 3.85])}):
+            audio_ctx_ok = {"y16": clean_y, "audio_48k": np.column_stack([clean_y, clean_y])}
+            res_ok = IV._evaluate_pipeline_speech_quality(final_wav, pdir, audio_ctx_ok)
+            self.assertEqual(res_ok["backend"], "dnsmos_onnx")
+            self.assertTrue(res_ok["p835_polyfit_applied"])
+            self.assertEqual(res_ok["evaluated_source"], "voice_master_bgm_separated")
+            self.assertEqual(res_ok["thresholds"]["ovrl_min"], IV.DNSMOS_P835_ONNX_OVRL_MIN)
+            self.assertEqual(res_ok["thresholds"]["bak_min"], IV.DNSMOS_P835_ONNX_BAK_MIN)
+            self.assertTrue(res_ok["passed"], f"合格广播人声经 P.835 校准后意外失败: {res_ok}")
+
+            # 终混发生严重硬削波时，即使人声分轨高分也必须硬判 FAIL
+            clipped_ctx = {"y16": clean_y, "audio_48k": np.ones((len(clean_y), 2), dtype=np.float32)}
+            res_clip = IV._evaluate_pipeline_speech_quality(final_wav, pdir, clipped_ctx)
+            self.assertFalse(res_clip["passed"])
+            self.assertTrue(res_clip.get("final_mix_clipping_violation"))
+
+        # 2) 模拟高噪/混响毒丸（二阶校准后 OVRL≈1.85, BAK≈2.10）仍被 P.835 校准门槛 100% 拦下
+        with mock.patch.dict(os.environ, {"SVS_DNSMOS_ONNX": str(fake_p835)}), \
+             mock.patch.dict(sys.modules, {"onnxruntime": _make_fake_p835_ort([2.2, 2.0, 1.8])}):
+            res_bad = IV.measure_speech_perceptual_quality(voice_wav)
+            self.assertEqual(res_bad["backend"], "dnsmos_onnx")
+            self.assertFalse(res_bad["passed"])
+
+        # 3) 纯正弦测试音跳过仅针对人声训练的 DNSMOS ONNX
+        t_sine = np.arange(16000 * 3, dtype=np.float32) / 16000.0
+        pure_sine = (0.35 * np.sin(2.0 * np.pi * 400.0 * t_sine)).astype(np.float32)
+        sine_wav = _write_wav_16k(self.root / "pure_sine.wav", pure_sine)
+        with mock.patch.dict(os.environ, {"SVS_DNSMOS_ONNX": str(fake_p835)}), \
+             mock.patch.dict(sys.modules, {"onnxruntime": _make_fake_p835_ort([1.0, 1.0, 1.0])}):
+            res_sine = IV.measure_speech_perceptual_quality(sine_wav)
+            self.assertTrue(res_sine["is_pure_tone"])
+            self.assertEqual(res_sine["backend"], "signal_proxy")
+            self.assertIn("pure_tone", res_sine["fallback_reason"])
+
+    def test_real_local_dnsmos_onnx_if_installed(self) -> None:
+        """若本机已安装官方 sig_bak_ovr.onnx，实测缓存复用与混响高噪毒丸精确拦截。"""
+        model_p = IV.SVS_HOME_DIR / "models" / "dnsmos" / "sig_bak_ovr.onnx"
+        if not model_p.is_file():
+            self.skipTest("本机未安装外置 dnsmos/sig_bak_ovr.onnx")
+        clean_y = _synth_clean_speech_16k(duration_sec=3.0)
+        degraded_y = _synth_reverb_noisy_speech_16k(clean_y)
+        bad_wav = _write_wav_16k(self.root / "real_bad.wav", degraded_y)
+        IV._DNSMOS_SESSION_CACHE.clear()
+        res1 = IV.measure_speech_perceptual_quality(bad_wav, model_path=model_p)
+        res2 = IV.measure_speech_perceptual_quality(bad_wav, model_path=model_p)
+        self.assertEqual(res1["backend"], "dnsmos_onnx")
+        self.assertTrue(res1["p835_polyfit_applied"])
+        self.assertFalse(res1["passed"])
+        self.assertEqual(res1["ovrl"], res2["ovrl"])
+        self.assertEqual(len(IV._DNSMOS_SESSION_CACHE), 1)
+
     # ── 3. 跨镜 CIE ΔE2000 色差跳变与肤色合规 ──
 
     def test_cross_shot_color_continuity_delta_e2000_and_skin_sector(self) -> None:

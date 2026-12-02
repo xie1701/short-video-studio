@@ -247,6 +247,187 @@ class TestNeuralSpeechEnhance(unittest.TestCase):
         self.assertFalse(degrad["has_high_noise"])
         self.assertFalse(degrad["needs_enhance"])
 
+    def test_streaming_4d_gtcrn_onnx_state_feedback_pure_ort(self) -> None:
+        """验证纯 onnxruntime 逐帧流式 4D STFT (T=1 + recurrent caches + metadata hop) 推理路径。"""
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = Path(td) / "speech_enhance"
+            model_dir.mkdir(parents=True)
+            fake_gtcrn = model_dir / "gtcrn_simple.onnx"
+            fake_gtcrn.write_bytes(b"FAKE_GTCRN")
+
+            noisy, _ = _make_speech_with_high_noise(dur_sec=0.6, noise_std=0.05)
+            fake_ort = types.ModuleType("onnxruntime")
+            seen_states: list[float] = []
+
+            class _FakeInput:
+                def __init__(self, name: str, shape: list) -> None:
+                    self.name = name
+                    self.shape = shape
+
+            class _FakeMeta:
+                custom_metadata_map = {
+                    "model_type": "gtcrn",
+                    "sample_rate": "16000",
+                    "n_fft": "512",
+                    "hop_length": "256",
+                }
+
+            class _FakeSessionOptions:
+                intra_op_num_threads = 1
+
+            class _StreamingGtcrnSession:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def get_modelmeta(self):
+                    return _FakeMeta()
+
+                def get_inputs(self):
+                    return [
+                        _FakeInput("mix", [1, 257, 1, 2]),
+                        _FakeInput("conv_cache", [2, 1, 4]),
+                        _FakeInput("tra_cache", [2, 3]),
+                    ]
+
+                def run(self, _out, feed):
+                    mix = feed["mix"]
+                    assert mix.shape == (1, 257, 1, 2), f"unexpected mix shape: {mix.shape}"
+                    c_in = feed["conv_cache"]
+                    t_in = feed["tra_cache"]
+                    seen_states.append(float(c_in.flat[0]))
+                    return [
+                        (mix * 0.5).astype(np.float32),
+                        (c_in + 1.0).astype(np.float32),
+                        (t_in + 0.5).astype(np.float32),
+                    ]
+
+            fake_ort.SessionOptions = _FakeSessionOptions
+            fake_ort.InferenceSession = _StreamingGtcrnSession
+
+            neural_speech_enhance._ONNX_SESSION_CACHE.clear()
+            with mock.patch.dict(os.environ, {
+                neural_speech_enhance.ENV_MODEL_KEY: str(model_dir),
+                "SVS_SPEECH_ENHANCE_FORCE_ORT": "1",
+            }), mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}), \
+                 mock.patch.object(neural_speech_enhance.importlib.util, "find_spec", side_effect=lambda name: object() if name == "onnxruntime" else None):
+                out_s, diag_s = neural_speech_enhance.enhance_speech_array(noisy, SR, wet_dry=0.80, mode="auto")
+
+            self.assertEqual(diag_s["backend"], "onnx_gtcrn")
+            self.assertEqual(diag_s["model_family"], "gtcrn")
+            self.assertEqual(diag_s["model_sr"], 16000)
+            self.assertEqual(diag_s["inference_engine"], "onnxruntime_streaming")
+            self.assertIsNone(diag_s["fallback_reason"])
+            self.assertEqual(out_s.shape, noisy.shape)
+            self.assertTrue(np.all(np.isfinite(out_s)))
+            # 验证逐帧递推状态确实从 0, 1, 2... 连续回传而非每帧清零
+            self.assertGreater(len(seen_states), 10)
+            self.assertEqual(seen_states[:4], [0.0, 1.0, 2.0, 3.0])
+
+    def test_real_local_speech_enhance_onnx_models_if_installed(self) -> None:
+        """若本机已安装外置 ONNX 语音增强模型，实测端到端推理零回退且真实提升 SNR。"""
+        models_dir = common.SVS_HOME_DIR / "models" / "speech_enhance"
+        gtcrn_p = models_dir / "gtcrn_simple.onnx"
+        dpdf_p = models_dir / "dpdfnet2_48khz_hr.onnx"
+        if not gtcrn_p.is_file() and not dpdf_p.is_file():
+            self.skipTest("本机未安装外置 speech_enhance ONNX 模型")
+
+        noisy, _ = _make_speech_with_high_noise(dur_sec=2.0, noise_std=0.06)
+        neural_speech_enhance._ONNX_SESSION_CACHE.clear()
+        neural_speech_enhance._SHERPA_DENOISER_CACHE.clear()
+
+        if gtcrn_p.is_file():
+            # 1) 验证纯 onnxruntime 流式模式跑通真实 gtcrn_simple.onnx
+            with mock.patch.dict(os.environ, {"SVS_SPEECH_ENHANCE_FORCE_ORT": "1"}):
+                out_ort, diag_ort = neural_speech_enhance.enhance_speech_array(
+                    noisy, SR, wet_dry=0.80, mode="onnx", model_path=gtcrn_p
+                )
+            self.assertEqual(diag_ort["backend"], "onnx_gtcrn")
+            self.assertEqual(diag_ort["inference_engine"], "onnxruntime_streaming")
+            self.assertIsNone(diag_ort["fallback_reason"])
+            self.assertTrue(np.all(np.isfinite(out_ort)))
+            self.assertGreater(diag_ort["snr_after_db"], diag_ort["snr_before_db"] + 1.5)
+
+        if dpdf_p.is_file() and neural_speech_enhance._sherpa_denoiser_available("dpdfnet"):
+            # 2) 验证原生 48kHz dpdfnet2_48khz_hr.onnx 端到端跑通且零双份 ORT 加载
+            neural_speech_enhance._ONNX_SESSION_CACHE.clear()
+            neural_speech_enhance._SHERPA_DENOISER_CACHE.clear()
+            out_dp, diag_dp = neural_speech_enhance.enhance_speech_array(
+                noisy, SR, wet_dry=0.80, mode="onnx", model_path=dpdf_p
+            )
+            self.assertEqual(diag_dp["backend"], "onnx_dpdfnet")
+            self.assertEqual(diag_dp["model_sr"], 48000)
+            self.assertEqual(diag_dp["inference_engine"], "sherpa_onnx_dpdfnet")
+            self.assertIsNone(diag_dp["fallback_reason"])
+            self.assertEqual(len(neural_speech_enhance._ONNX_SESSION_CACHE), 0)
+            self.assertEqual(len(neural_speech_enhance._SHERPA_DENOISER_CACHE), 1)
+            self.assertTrue(np.all(np.isfinite(out_dp)))
+            self.assertGreater(diag_dp["snr_after_db"], diag_dp["snr_before_db"] + 1.5)
+
+    def test_dpdfnet_vs_gtcrn_selection_without_sherpa_onnx(self) -> None:
+        """无 sherpa_onnx 或启用 SVS_SPEECH_ENHANCE_FORCE_ORT=1 时自动跳过 dpdfnet 并选中纯 ORT 可跑的 gtcrn。"""
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "speech_enhance"
+            mdir.mkdir()
+            (mdir / "dpdfnet2_48khz_hr.onnx").write_bytes(b"FAKE_DPDF")
+            (mdir / "gtcrn_simple.onnx").write_bytes(b"FAKE_GTCRN")
+            with mock.patch.dict(os.environ, {neural_speech_enhance.ENV_MODEL_KEY: str(mdir)}):
+                with mock.patch.object(neural_speech_enhance, "_sherpa_denoiser_available", return_value=True):
+                    info_sh = neural_speech_enhance.discover_speech_enhance_model()
+                    self.assertIsNotNone(info_sh)
+                    assert info_sh is not None
+                    self.assertEqual(info_sh["family"], "dpdfnet")
+                    self.assertEqual(info_sh["path"].name, "dpdfnet2_48khz_hr.onnx")
+                    with mock.patch.dict(os.environ, {"SVS_SPEECH_ENHANCE_FORCE_ORT": "1"}):
+                        info_ort = neural_speech_enhance.discover_speech_enhance_model()
+                        self.assertIsNotNone(info_ort)
+                        assert info_ort is not None
+                        self.assertEqual(info_ort["family"], "gtcrn")
+                        self.assertEqual(info_ort["path"].name, "gtcrn_simple.onnx")
+                with mock.patch.object(neural_speech_enhance, "_sherpa_denoiser_available", return_value=False):
+                    info_no = neural_speech_enhance.discover_speech_enhance_model()
+                    self.assertIsNotNone(info_no)
+                    assert info_no is not None
+                    self.assertEqual(info_no["family"], "gtcrn")
+                    self.assertEqual(info_no["path"].name, "gtcrn_simple.onnx")
+
+    def test_sherpa_onnx_runs_without_onnxruntime_and_dpdfnet_rejects_pure_ort(self) -> None:
+        """仅装 sherpa_onnx 而无 onnxruntime 时仍可走原生通道；显式强制纯 ORT 跑 dpdfnet 应清晰报错/回退而非维度崩坏。"""
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "speech_enhance"
+            mdir.mkdir()
+            fake_dpdf = mdir / "dpdfnet2_48khz_hr.onnx"
+            fake_dpdf.write_bytes(b"FAKE_DPDF")
+            noisy, _ = _make_speech_with_high_noise(dur_sec=0.5, noise_std=0.05)
+
+            class _FakeRes:
+                def __init__(self, arr: np.ndarray, sr: int) -> None:
+                    self.samples = arr
+                    self.sample_rate = sr
+
+            class _FakeDenoiser:
+                sample_rate = 48000
+
+                def __call__(self, x: np.ndarray, sr: int) -> _FakeRes:
+                    return _FakeRes((x * 0.9).astype(np.float32), sr)
+
+            with mock.patch.dict(os.environ, {neural_speech_enhance.ENV_MODEL_KEY: str(mdir)}), \
+                 mock.patch.object(neural_speech_enhance.importlib.util, "find_spec", side_effect=lambda name: object() if name == "sherpa_onnx" else None), \
+                 mock.patch.object(neural_speech_enhance, "_sherpa_denoiser_available", return_value=True), \
+                 mock.patch.object(neural_speech_enhance, "_get_sherpa_denoiser", return_value=_FakeDenoiser()):
+                out, diag = neural_speech_enhance.enhance_speech_array(noisy, SR, wet_dry=0.80, mode="auto")
+            self.assertEqual(diag["backend"], "onnx_dpdfnet")
+            self.assertEqual(diag["inference_engine"], "sherpa_onnx_dpdfnet")
+            self.assertIsNone(diag["fallback_reason"])
+            self.assertEqual(out.shape, noisy.shape)
+
+            # 强制纯 ORT 指定 dpdfnet 时清晰报错，mode="auto" 干净回退 STFT
+            with mock.patch.dict(os.environ, {"SVS_SPEECH_ENHANCE_FORCE_ORT": "1"}):
+                with self.assertRaises(RuntimeError):
+                    neural_speech_enhance.enhance_speech_array(noisy, SR, wet_dry=0.80, mode="onnx", model_path=fake_dpdf)
+                _, diag_fb = neural_speech_enhance.enhance_speech_array(noisy, SR, wet_dry=0.80, mode="auto", model_path=fake_dpdf)
+                self.assertEqual(diag_fb["backend"], "stft_wiener_dereverb")
+                self.assertIn("sherpa_onnx", str(diag_fb.get("fallback_reason") or ""))
+
 
 class TestStep3InternalPauseAndBeatHold(unittest.TestCase):
     def test_compress_internal_long_pauses_preserves_breath_and_shifts_words(self) -> None:

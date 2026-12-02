@@ -1,37 +1,37 @@
 # short-video-studio 短视频制片工作室
 
-面向实体门店获客和个人账号增长的短视频制片 Agent Skill。支持从一手真实材料策划选题、按锁定音轨「先音后画」剪辑、代码生成图解补镜、高清 MP4 与剪映/HyperFrames 可编辑工程导出、独立黑盒质检与盲审取证，以及发布数据对照实验复盘。
+面向实体门店获客和个人账号增长的短视频制片 Agent Skill。支持从零门槛 6 锚点沟通单与单集聚焦策划、后台静默识镜顺稿、**看图选风格（2×2 对比卡）→ 图文分镜故事板 → 开头 6 秒 100% 真效果微试样**所见即所得共创、按锁定音轨「先音后画」剪辑与 15+ 场景一句话最小重算改片、代码图解补镜、高清 MP4 与剪映/HyperFrames 可编辑工程导出、独立黑盒质检与 5 红线多模态看片把关，以及发布数据对照实验复盘。
 
 ---
 
 ## 一、 核心设计原则
 
-1. **首次对话「5 类用户分流 + 四要素掌控感进度卡」**
-   - **门店轨（`store`）**：服务实体店老板 / 本地生活商家，以**评论区咨询、私信、到店核销**为核心目标（默认全局风格 `style_01`）。
-   - **博主轨（`creator`）**：服务个人创作者 / 知识或泛娱乐账号，以**开头 3 秒留人、看完全片、新增关注**为核心目标（默认风格 `style_11`）。
-   - 对话按 **5 类真实用户**先猜后确认，每轮附带大白话四要素进度卡（`00_progress_card.json`）与**任务耗时预估**；正式剪辑前强制提供**大白话文案与方案确认单（`--mode plan-only` / `00_confirm_plan.md`）**。
+1. **三档协作节奏 + 5 类用户分流 + 6 锚点沟通单 + 四要素进度卡**
+   - **三档协作模式（`--interaction-mode`）**：对话默认 **`guided`（共创向导）**，告别死板的“最多打扰 3 次”，允许同阶段自由多轮打磨零惩罚，每次只抛 1~2 个带 A/B/C 默认项的大白话选择题并自动守住确认单门禁；同时保留 **`balanced`（经典 3 节点，CLI 老默认）** 与 **`autopilot`（极速直出）**。
+   - **6 锚点沟通单与账号长期记忆（`creative_brief.py`）**：开剪前 1~3 轮对齐目的、受众、语气、时长与出镜、平台与绝对雷区（落盘 `00_creative_brief.json` 与大白话 `00_创作沟通单.md`），支持沉淀至 `account_creative_prefs.json` 跨项目自动回填。
+   - **门店轨（`store`）**服务实体店老板 / 本地生活商家（默认风格 `style_01`）；**博主轨（`creator`）**服务个人创作者（默认风格 `style_11`）。对话按 **5 类真实用户**先猜后确认，每轮附带大白话四要素进度卡（`00_progress_card.json`）与**任务耗时预估**；正式剪辑前强制提供**大白话确认单（`--mode plan-only` / `00_confirm_plan.md`）**。
    - **内置 `gbro-cover-design` 封面技能 + Cola 自动联动**：识别 `PI_PROVIDER=cola` / `COLA_ACCOUNT_DIR` / `COLA_*` 时自动从口播挑选五官最清晰帧（`09_host_face_ref.png`）作为垫图生成 3:4 真人封面交接单。
-   - **国内高速镜像 + 双系统离线全依赖包 + Windows 非 C 盘 + 跨项目零冗余**：安装一键接入清华/阿里/淘宝/HF 国内镜像，支持构建 macOS / Windows 离线全依赖包（含 Whisper 模型）；同一账号跨项目自动硬链接复用已归一素材。
+   - **一键音频 ONNX 拉取 + 国内高速镜像 + 双系统离线包 + 跨项目零冗余**：安装一键接入国内镜像并支持 `check_and_setup.py --download-audio-models` 一键拉取 DPDFNet2/GTCRN 人声增强与 DNSMOS P.835 质检模型，默认采用 SenseVoice 主转写引擎（Whisper 兜底）；Windows 首次避开 C 盘，同账号跨项目自动硬链接复用已归一素材。
 2. **唯一选题与文案方法论（内部严格溯源，对外全程大白话）**
    - 以 [methodology-cheatsheet.md](short-video-studio/references/methodology-cheatsheet.md) 为日常速查手册、[建立可循环的内容系统.md](<short-video-studio/references/建立可循环的内容系统.md>) 为完整总库；搭配 [script-craft-and-platforms.md](short-video-studio/references/script-craft-and-platforms.md) 执行四轮审稿体检与双文件解耦导出。
-   - **全程零黑话铁律**：内部按完整编导体系选型并过「事件一句话」自检；面向用户对话、4 周发片计划、口播稿、拍摄卡、剪辑表、《我替你做的决定》与周复盘全部转化为老百姓听得懂的大白话。
-3. **三入口与「最多打断 3 次」交互契约**
-   - **入口 1（从零策划实拍）**：主页定位 → 4 周发片计划 → 口播稿与带构图示意的手机拍摄卡。
-   - **入口 2（带素材进来）**：一键盘点零散素材（高动态/Log 探测、锐度/防抖最佳入点、景别运镜、人脸显著性与缩略接触表），自动反推选题与剪辑方案；口播支持语音岛粗剪、动态讲解窗口 + 平滑圆环人像画中画与词边界 DP 短句字幕（`terms.txt` 保护词）。
+   - **全程零黑话铁律**：内部按完整编导体系选型并过「事件一句话」自检；面向用户对话、沟通单、日历、口播稿、拍摄卡、故事板、《我替你做的决定》与周复盘全部转化为老百姓听得懂的大白话。
+3. **三入口 + Agent 后台静默备料 + 视觉前置所见即所得阶梯**
+   - **入口 1（从零策划实拍）**：默认走**单集聚焦（`--single-episode`）**——先出 3 个具体事件方向（A/B/C）挑 1 个，再只生成该集口播稿与带构图示意的手机拍摄卡（告别开局砸 40 文件）；需要月度排期时再按需生成 4 周日历。
+   - **入口 2（带素材进来）**：Agent 在后台一次性静默完成素材盘点 → 多模态看图识镜落库 `00_visual_index.json` → SenseVoice 转写与顺稿去口误落库 `02c_script_final.json`，备妥清爽确认单后再交付用户拍板；口播支持语音岛粗剪、动态讲解窗口 + 平滑圆环人像画中画与词边界 DP 短句字幕（`terms.txt` 保护词）。
    - **入口 3（纯代码制片 `--mode code-video` / 零实拍知识讲解动画 `--mode knowledge-animation`）**：零实拍直出，支持发光线描动画（16:9 / 9:16 / 1:1 / 3:4）+ 商业字体子集注入 + 15 种动效拟音与配乐混音 + 双比例 4K 代码封面 + 分平台发布文案包。
-   - **仅 3 次交互打断**：① 确认选题 → ② 确认拍摄卡或盲听音轨 → ③ 确认锁定音轨与低清粗剪预览（支持只改画面不动音轨或改词重锁音轨）。
+   - **视觉前置阶梯与 15+ 一句话增量改片**：**2×2 看图选风格对比卡（`--menu-card`）** → **6~9 格图文分镜故事板（`--mode storyboard`）** → **开头 6 秒 100% 真效果微试样（`--mode hook-sample`）** → 全片交付后附带对照沟通单的《我替你做的决定》，支持按 [interactive-coach-protocol.md](short-video-studio/references/interactive-coach-protocol.md) 执行 15+ 场景一句话最小重算改片（改一处绝不洗全片）。
 4. **「先音后画」+ 真居中字幕 + 真实物理音景**
    - Step 3 锁定纯语音 + CC0 真实录制配乐节拍（支持开场/正文双段配乐切换、真实波形起拍校准、语音岛静音中段切点微调），后续切镜、顺滑转场、特写动作声轻混与音效花字严格绑定音频事件帧。
    - 字幕四端（MP4 / 剪映 / HyperFrames / 质检）强锁 `X = 540px` 正中对称带 `[220, 860]`（宽 `640px`）与 `Y = 1310px` 基准，7 点自动避脸不撞点赞按钮。
-5. **独立黑盒裁判与一页式盲审取证包**
-   - 每次出片自动跑全套白盒契约 + 单遍解码黑盒校验（`-14.0 ±1.5 LUFS`、True Peak `≤ -0.5 dBTP`、单帧黑屏、含尾段的长静音检测、残留重说扫描、540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听、`jianying_native` 原生草稿与商用授权清查，以及最多 3 次打断上限审计 `interrupt_budget`），同时生成《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg` + `09_cover_360px_feed.jpg` 手机信息流小图预览）。
+5. **独立黑盒裁判、5 红线多模态看片与盲审取证包**
+   - 每次出片自动跑全套白盒契约 + 单遍解码黑盒校验（`-14.0 ±1.5 LUFS`、True Peak `≤ -0.5 dBTP`、单帧黑屏、含尾段的长静音检测、残留重说扫描、540px OCR 居中实测、单框 WCAG、BT.709 肤色、切点像素跳变、SFX 5ms 起音校准、本地 Whisper 盲听、`jianying_native` 原生草稿、商用授权清查与模式感知 `interrupt_budget` 审计），交付前必须完整观看 `10_audit_preview.mp4` 核过 5 红线落盘 `10_multimodal_audit.json`，同步生成《独立盲审取证包》（`10_blind_review_pack.md` + `10_action_strips.jpg` + `09_cover_360px_feed.jpg` 手机信息流小图预览）。
 
 ---
 
 ## 二、 仓库目录结构
 
-- `short-video-studio/SKILL.md`：Agent Skill 入口与工作流规范。
-- `short-video-studio/references/`：10 篇精简方法论、交互协议、中间文件契约、安全区规范、代码制片/知识动画工艺与商用授权清单。
+- `short-video-studio/SKILL.md`：精简高信噪比 Agent Skill 总控手册（聚焦三档协作、6 锚点沟通单、后台静默备料 SOP 与视觉前置阶梯）。
+- `short-video-studio/references/`：16 篇文档，涵盖精简方法论、小白交互协议与 15+ 改片路由（[interactive-coach-protocol.md](short-video-studio/references/interactive-coach-protocol.md)）、底层 CLI 开关与历史工程排障笔记（[cli-and-engineering-notes.md](short-video-studio/references/cli-and-engineering-notes.md)）、中间文件契约、安全区规范、代码制片/知识动画工艺与商用授权清单。
 - `short-video-studio/scripts/`：全套端到端制片、知识动画、口播增强、导出、质检与复盘脚本。
 - `short-video-studio/assets/`：5 款随仓开源可商用字体（含毛笔手写体 `MaShanZheng-Regular.ttf`）、CC0 真实录制 BGM & 物理 SFX（`sound_vibe/`）、知识动画 Canvas 运行时（`canvas_runtime/`）、28 套字幕模板与 24/24 全白盒剪映风格模板蓝图与 `17³` LUT（支持逐帧 AI 人像前景抠像、6 大 A/B-roll 切换样式范式与实测频率/关键帧推拉、30fps 动态文字动效与 `xfade` 镜头转场）。
 - `dev_tools/`：离线样本分析与通用 LUT 重建工具（开发维护用，不随 Skill 分发包打包）。
@@ -81,15 +81,23 @@ cd short-video-studio
      --comments-file ./comments.txt --proof-dir ./proofs --script-json ./script.json \
      --track store --output ./my_video/pipeline/00_raw_intel.json
    ```
-2. **从零起号定位、4 周日历与手机拍摄任务卡（入口 1）**
+2. **6 锚点沟通单、单集聚焦策划与手机拍摄任务卡（入口 1）**
    ```bash
-   # 一键生成主页四件套定位 + 4周大白话日历 + 首条口播稿 + 手机拍摄卡 + 开拍前确认单
-   python3 short-video-studio/scripts/run_pipeline.py \
-     --account demo --entry new --track store --industry catering --stage 1 --offer "现炒牛油火锅"
+   # 保存 6 锚点创作目标沟通单（可选 --save-account-prefs 沉淀账号偏好，新项目用 prefill 回填）
+   python3 short-video-studio/scripts/creative_brief.py save \
+     --pipeline-dir ./my_video/pipeline --goal store_leads --tone casual_chat \
+     --duration-band 35-60s --face-mode mixed_broll --platform douyin --taboo "不要花字"
 
-   # 或单独调用账号定位与 4 周日历策划脚本
+   # 单集聚焦从零起号（默认推荐：先出 3 个差异化选题 A/B/C，选 1 条后只出该集脚本与拍摄卡）
+   python3 short-video-studio/scripts/run_pipeline.py \
+     --account demo --entry new --track store --industry catering --offer "现炒牛油火锅" \
+     --interaction-mode guided --creative-brief ./my_video/pipeline/00_creative_brief.json --single-episode
+
+   # 或单独调用单集选题 / 4 周日历策划脚本
    python3 short-video-studio/scripts/plan_account_calendar.py \
-     --pipeline-dir ./my_video/pipeline --track store --industry catering --stage 1
+     --pipeline-dir ./my_video/pipeline --track store --industry catering --single-episode --brief ./my_video/pipeline/00_creative_brief.json
+   python3 short-video-studio/scripts/plan_account_calendar.py \
+     --pipeline-dir ./my_video/pipeline --track store --single-episode --pick A --brief ./my_video/pipeline/00_creative_brief.json
 
    # 单独生成带 SVG 构图示意的手机拍摄任务卡
    python3 short-video-studio/scripts/generate_shot_card.py \
@@ -106,9 +114,21 @@ cd short-video-studio
      --output ./my_video/broll_data.mp4 --mode data_chart --title "200平纯手工明档厨房" \
      --items-json '[{"label":"纯手工现点现做","value":34,"unit":"%"},{"label":"拒绝预制菜占比","value":100,"unit":"%"}]'
    ```
-5. **运行端到端流水线（多种执行模式）**
+5. **运行端到端流水线（视觉前置阶梯与多种执行模式，完整开关见 [cli-and-engineering-notes.md](short-video-studio/references/cli-and-engineering-notes.md)）**
    ```bash
-   # 粗剪预览（打断 #3）
+   # 阶梯 0：一键拉取 3 套轻量音频 ONNX 模型（DPDFNet2/GTCRN 人声增强 + DNSMOS P.835 质检）
+   python3 short-video-studio/scripts/check_and_setup.py --download-audio-models
+
+   # 阶梯 1：先出文案与镜头确认单 + 2×2 风格对比卡（不直接开剪，含缺镜排查与耗时预估）
+   python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --interaction-mode guided --mode plan-only
+
+   # 阶梯 2：2 秒速出 6~9 格图文分镜故事板（04_storyboard_sheet.jpg + 04_storyboard.md）
+   python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode storyboard
+
+   # 阶梯 3：快速渲染开头 6 秒 100% 真效果微试样（09_hook_sample.mp4，含真调色/投影字幕/花字/混音）
+   python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode hook-sample --hook-sample-sec 6.0
+
+   # 极速节奏预览（仅听声音与看切镜节奏，不含最终调色与小窗）
    python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode lock-preview
 
    # 只改画面（锁定音轨一比特不变）
@@ -120,10 +140,7 @@ cd short-video-studio
    # 零实拍知识讲解动画（含 BGM + 15 种动效拟音 + 4K 双比例封面 + 分平台发布文案包）
    python3 short-video-studio/scripts/run_pipeline.py --account demo --track creator --mode knowledge-animation --anim-title "注意力的价格" --anim-idea "每天解锁96次手机却只记得3次" --anim-ratio 16x9 --anim-font-mode serif
 
-   # 先出文案与剪辑方案确认单（不直接开剪，含缺镜排查与耗时预估）
-   python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode plan-only
-
-   # 一键正式出片（全仓默认 style_01 门店爆款原生风，支持 --pro-director / --non-interactive / --keep-edl / --no-flower-text / --agent cola）
+   # 一键正式出片（全仓默认 style_01 门店爆款原生风，支持 --creative-brief / --pro-director / --non-interactive / --keep-edl / --no-flower-text / --agent cola）
    python3 short-video-studio/scripts/run_pipeline.py --account demo --raw-dir ./raw_media --track store --mode full --style-id style_01 --benchmark ./benchmark.mp4
 
    # 构建 macOS / Windows 离线全依赖分发 ZIP 包（含 Python 轮子 + Whisper 模型）
@@ -187,26 +204,20 @@ cd short-video-studio
 python3 dev_tools/audit_broll_semantics.py --pipeline-dir ./output/<项目目录>/pipeline
 ```
 
-## 五之三、 样式不许偷偷改（v4.0.2 新增）
+## 五之三、 双模式样式边界：`editorial` 共创默认 vs `replica` 复刻严锁
 
-选定一套样式之后，**它的每个数字都是真草稿量出来的，未经你同意一项都不许动**——字号、重点词颜色、
-描边、底条、字幕高低、每行字数、插画面占比、小窗构图、转场（永远是硬切）、大字条数、花字密度、整体调色。
-
-AI 常见的手滑：嫌字小就放大、嫌颜色闷就换色、嫌节奏慢就加转场、素材不够就悄悄降占比。
-这些现在都会被抓住：
+- **默认共创模式（`--creative-mode editorial`，日常制作默认）**：选定的样式充当**视觉品牌基线**——字体家族、主色与重点词配色、柔和阴影规范与画面安全区严格守住不跑偏；而**镜长、特写占比、花字数量**完全随真实素材与 `00_creative_brief.json` 雷区（如“不要花字”“别快切”）弹性配合。
+- **1:1 像素复刻模式（`--creative-mode replica`，显式启用）**：全维度逐项严锁源草稿实测值——字号、重点词颜色、描边/阴影、底框、字幕高低、每行字数、插画面占比、小窗构图、转场（永远是硬切）、大字条数、花字密度与整体调色，未经你同意一项不许偷偷改：
 
 ```bash
-python3 scripts/style_lock.py --pipeline-dir ./output/<项目目录>/pipeline
-# PASS：完全按这套执行
-# FAIL：逐项列出「库里是 X、实际是 Y」
-python3 scripts/style_lock.py --pipeline-dir ./output/<项目目录>/pipeline \
+python3 short-video-studio/scripts/style_lock.py --pipeline-dir ./output/<项目目录>/pipeline
+# PASS：完全按这套执行；FAIL：逐项列出「库里是 X、实际是 Y」
+python3 short-video-studio/scripts/style_lock.py --pipeline-dir ./output/<项目目录>/pipeline \
     --waive subtitles.font_size --reason "用户说字太小，同意放大"
 ```
 
-- 只有你点过头的字段才算豁免，其余照拦；豁免记错样式整份作废。
-- `run_pipeline.py` 在出片前会跑一次：有偏离就停下（退出码 3），要带着偏离出片必须显式加
-  `--allow-style-deviation`，并在交付说明里写清改了哪几项。
-- 成片质检多了 `style_lock_intact`，每轮的进度卡上有一行「🎨 画面样式」，红了你就能看见。
+- 在 `replica` 模式下，只有你点过头的字段才算豁免，其余照拦；`run_pipeline.py` 在出片前会跑一次，有偏离即停下（退出码 3），需带偏离出片必须显式加 `--allow-style-deviation` 并在交付说明里写清改了哪几项。
+- 成片质检内置 `style_lock_intact`，每轮进度卡上有一行「🎨 画面样式」，偏离标红一眼可见。
 
 ## 五之四、 字幕是阴影，不是描边（v4.1 纠正）
 
@@ -307,9 +318,9 @@ python3 short-video-studio/scripts/platform_probe.py
 - **风格谱资产库**：内置 **5 大包装流派母版**与 **24 套量化「风格谱 (`style_01` ~ `style_24`)」**（含 `style_21` ~ `style_24` 四套 85%–100% 高空镜纯画面/少出镜风格，配套 24 套 `17³` CC0 `.cube` 3D LUT 与 28 套可商用字幕模板），详见 [STYLE_SPECTRUM_REPORT.md](short-video-studio/assets/style_spectrum/STYLE_SPECTRUM_REPORT.md)。
 
 ```bash
-# 给用户点单：按人群与出镜条件现算 3~4 款（不甩全表）
-python3 short-video-studio/scripts/apply_style_spectrum.py --menu store
-python3 short-video-studio/scripts/apply_style_spectrum.py --menu creator --has-aroll no
+# 给用户看图点单：按人群、出镜条件与沟通单语气现算 3~4 款并输出 2×2 高清对比卡（不甩全表）
+python3 short-video-studio/scripts/apply_style_spectrum.py --menu store --menu-card ./00_style_menu_card.jpg
+python3 short-video-studio/scripts/apply_style_spectrum.py --menu creator --has-aroll no --menu-card ./00_style_menu_card.jpg
 
 # 查看全库 24 套风格谱摘要（维护/排查用）
 python3 short-video-studio/scripts/apply_style_spectrum.py --list

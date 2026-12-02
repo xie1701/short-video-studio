@@ -4568,7 +4568,7 @@
         },
         "max_chars": 4
       },
-      "requires_aroll": "optional",
+      "requires_aroll": "required",
       "allow_explainer_pip": false,
       "visual_blueprint": {
         "opening_mode": "dark_doc_panel_header",
@@ -5200,7 +5200,7 @@
         "咨询顾问",
         "方法论拆解"
       ],
-      "plain_cn_pitch": "自然通透的知性口播画面配柔和半透明圆角底框字幕，讲到数据流程时可轻量切入讲解图解，个人博主默认首选。",
+      "plain_cn_pitch": "自然通透的知性口播画面配干净无底框通透大字（靠柔和投影保清晰，重点词亮色点睛），讲到数据流程时可轻量切入讲解图解，个人博主默认首选。",
       "source_filename": "style_11_preset",
       "commercial_safe_font": "SmileySans-Oblique.ttf",
       "source_jianying_font": "得意黑 / Aa研宋",
@@ -7110,7 +7110,7 @@
         "stroke_width": 9,
         "tag_label": "核心拆解"
       },
-      "requires_aroll": "optional",
+      "requires_aroll": "required",
       "allow_explainer_pip": false,
       "visual_blueprint": {
         "template_family": "black_spotlight_focus",
