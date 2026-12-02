@@ -26,11 +26,47 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILL_SRC = REPO_ROOT / "short-video-studio"
 DIST_DIR = REPO_ROOT / "dist"
+
+# 随 release zip 打包的合规与美学核心模块清单（assets/opuscar_runtime 与 scripts/opuscar_audio 存在即自动随包打入）
+OPUSCAR_PACKAGED_SUBPATHS: Tuple[str, ...] = (
+    "LICENSES",
+    "THIRD_PARTY_NOTICES.md",
+    "assets/opuscar_vendor",
+    "assets/opuscar_catalog",
+    "assets/opuscar_runtime",
+    "scripts/opuscar_audio",
+)
+OPUSCAR_REQUIRED_FILES: Tuple[str, ...] = (
+    "LICENSES/MIT-LemoLab.txt",
+    "THIRD_PARTY_NOTICES.md",
+    "assets/opuscar_vendor/lib.js",
+    "assets/opuscar_vendor/crt.js",
+    "assets/opuscar_vendor/readcheck.mjs",
+    "assets/opuscar_vendor/three_post.js",
+    "assets/opuscar_catalog/styles_index.json",
+    "scripts/opuscar_bridge.py",
+)
+# 严禁随 release zip 分发的上游非 MIT 文档与开发期内部目录
+EXCLUDED_UPSTREAM_DOCS: Tuple[str, ...] = (
+    "STYLE.md",
+    "DIRECTOR.md",
+    "DEMO.md",
+    "TECHNIQUE.md",
+    "MY-STYLES.md",
+)
+RELEASE_IGNORE_PATTERNS: Tuple[str, ...] = (
+    "__pycache__",
+    ".DS_Store",
+    "*.pyc",
+    "vendor",
+    "forensic",
+    *EXCLUDED_UPSTREAM_DOCS,
+)
 
 sys.path.insert(0, str(SKILL_SRC / "scripts"))
 from common import HF_CHINA_MIRROR, NODE_TOOLS_DIR, PYPI_CHINA_MIRRORS, find_bin, get_huggingface_hub_dir
@@ -230,6 +266,43 @@ def _is_dynamic_homebrew_bin(path: Path) -> bool:
     return any(("/opt/homebrew/" in ln) or ("/usr/local/Cellar/" in ln) for ln in out.splitlines())
 
 
+def verify_staged_release_tree(stage_root: Path, staged_skill: Path) -> Dict[str, Any]:
+    """校验打包暂存目录：确保合规声明与 MIT 资产完整随包打包，且绝无上游非 MIT .md 或 forensic/ 混入。"""
+    forbidden_names = {n.upper() for n in EXCLUDED_UPSTREAM_DOCS}
+    forbidden_hits: List[str] = []
+    for p in stage_root.rglob("*"):
+        rel = p.relative_to(stage_root)
+        parts_lower = {part.lower() for part in rel.parts}
+        if "forensic" in parts_lower:
+            forbidden_hits.append(str(rel))
+            continue
+        if p.is_file() and p.name.upper() in forbidden_names:
+            forbidden_hits.append(str(rel))
+
+    if forbidden_hits:
+        raise RuntimeError(
+            f"[build-zip] 打包合规拦截：禁止随发版 ZIP 打包的文件/目录 -> {forbidden_hits}"
+        )
+
+    missing_required = [
+        rel for rel in OPUSCAR_REQUIRED_FILES if not (staged_skill / rel).is_file()
+    ]
+    if missing_required:
+        raise RuntimeError(
+            f"[build-zip] 打包完整性拦截：缺少必需的合规/美学文件 -> {missing_required}"
+        )
+
+    present_subpaths = [
+        rel for rel in OPUSCAR_PACKAGED_SUBPATHS if (staged_skill / rel).exists()
+    ]
+    return {
+        "ok": True,
+        "present_subpaths": present_subpaths,
+        "missing_required": [],
+        "forbidden_hits": [],
+    }
+
+
 def build_target_zip(
     target_key: str,
     out_dir: Path,
@@ -238,23 +311,31 @@ def build_target_zip(
     whisper_model: str = "small",
     ffmpeg_bin_dir: Optional[Path] = None,
     include_node_tools: bool = True,
+    include_sensevoice: bool = True,
+    skill_src: Optional[Path] = None,
 ) -> Path:
     spec = PLATFORM_SPECS[target_key]
     out_dir.mkdir(parents=True, exist_ok=True)
     out_zip = out_dir / spec["zip_name"]
+    src_root = Path(skill_src) if skill_src is not None else SKILL_SRC
 
     with tempfile.TemporaryDirectory(prefix=f"svs-pkg-{target_key}-") as td:
         stage_root = Path(td)
         staged_skill = stage_root / "short-video-studio"
         shutil.copytree(
-            SKILL_SRC,
+            src_root,
             staged_skill,
-            ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc", "vendor"),
+            ignore=shutil.ignore_patterns(*RELEASE_IGNORE_PATTERNS),
         )
         for root_file in ("install_skill.py", "install.sh", "install.ps1", "README.md"):
             rf = REPO_ROOT / root_file
             if rf.is_file():
                 shutil.copy2(rf, stage_root / root_file)
+
+        verify_info = verify_staged_release_tree(stage_root, staged_skill)
+        print(
+            f"[build-zip:{target_key}] 合规与美学模块校验通过: {', '.join(verify_info['present_subpaths'])}"
+        )
 
         vendor_dir = staged_skill / "vendor"
         vendor_dir.mkdir(parents=True, exist_ok=True)
@@ -263,7 +344,8 @@ def build_target_zip(
             _download_wheels(target_key, vendor_dir / "wheelhouse", include_ml=include_ml)
         if whisper_model:
             _stage_whisper_model(vendor_dir / "whisper_models", model_size=whisper_model, allow_download=True)
-        _stage_sensevoice_model(vendor_dir / "models")
+        if include_sensevoice:
+            _stage_sensevoice_model(vendor_dir / "models")
         _stage_ffmpeg_bins(target_key, vendor_dir / "bin", custom_bin_dir=ffmpeg_bin_dir)
         if include_node_tools and (NODE_TOOLS_DIR / "node_modules" / "playwright-core").is_dir():
             shutil.copytree(
