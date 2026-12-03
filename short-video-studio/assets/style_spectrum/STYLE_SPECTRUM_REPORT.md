@@ -101,6 +101,4 @@
 
 ## 一致性与验证
 
-- 校验脚本：`dev_tools/verify_style_parity.py`，逐字段比对库 ↔ 源 manifest，任何一项不符即非零退出。
-- 机器可读矩阵：`reports/style_parity_matrix.csv`（由同一脚本生成）。
-- 验收 KPI 与 fixture 方法：`reports/style_parity_review_2026-11-22.md` §7。
+- 校验脚本：`dev_tools/verify_style_parity.py`，逐字段比对库 ↔ 源 manifest，任何一项不符即非零退出；运行后会在本机生成机器可读矩阵 `reports/style_parity_matrix.csv`（`reports/` 默认仅留本机，不入公开仓库）。

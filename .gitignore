@@ -76,3 +76,13 @@ short-video-studio/assets/sound_vibe/sfx/style_*/
 # Mixkit 独立原始音效条款仅允许随成片使用、禁止公开二次分发，留本机复用不入库
 short-video-studio/assets/audio_editorial/sfx/craft_blueprint/soft_shutter.wav
 short-video-studio/assets/audio_editorial/sfx/editorial_swiss/card_slide.wav
+
+# 历史迭代过程文档、本地评测报告与多 Agent 派单记录（本机保留备查，不入公开仓库）
+/AUDIT_*.md
+/HANDOVER_*.md
+/PLAN_*.md
+/PRO_V5_PLAN.md
+/REVIEW_*.md
+/STATUS_*.md
+/reports/
+/TEAM/
