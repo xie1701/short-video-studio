@@ -71,6 +71,8 @@ short-video-studio/assets/fonts/jianying/
 short-video-studio/assets/sound_vibe/user/
 short-video-studio/assets/sound_vibe/bgm/*.mp3
 short-video-studio/assets/sound_vibe/bgm/*.m4a
+# 放行随仓 24 套 CC0 1.0 官方/原创程序化风格 BGM（零私有版权曲目，见 references/assets-attribution.md）
+!short-video-studio/assets/sound_vibe/bgm/style_[0-9][0-9]_bgm.m4a
 short-video-studio/assets/sound_vibe/sfx/style_*/
 
 # Mixkit 独立原始音效条款仅允许随成片使用、禁止公开二次分发，留本机复用不入库
@@ -84,5 +86,6 @@ short-video-studio/assets/audio_editorial/sfx/editorial_swiss/card_slide.wav
 /PRO_V5_PLAN.md
 /REVIEW_*.md
 /STATUS_*.md
-/reports/
+/reports/*
+!/reports/style_parity_matrix.csv
 /TEAM/

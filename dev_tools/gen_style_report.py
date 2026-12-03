@@ -96,7 +96,7 @@ def main() -> None:
     add("")
     add("## 一致性与验证")
     add("")
-    add("- 校验脚本：`dev_tools/verify_style_parity.py`，逐字段比对库 ↔ 源 manifest，任何一项不符即非零退出；运行后会在本机生成机器可读矩阵 `reports/style_parity_matrix.csv`（`reports/` 默认仅留本机，不入公开仓库）。")
+    add("- 校验脚本：`dev_tools/verify_style_parity.py`，逐字段比对库 ↔ 源 manifest，任何一项不符即非零退出；脱敏机器可读矩阵见 `reports/style_parity_matrix.csv`。")
     add("")
     OUT.write_text("\n".join(lines), encoding="utf-8")
     print(f"wrote {OUT.relative_to(ROOT)} ({len(lines)} lines)")
