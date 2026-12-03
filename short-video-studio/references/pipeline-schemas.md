@@ -8,24 +8,24 @@
 
 | 步骤 | 产出的标准文件 | 核心职责 |
 | :--- | :--- | :--- |
-| 进度与教练 | `00_progress_card.json` + `00_progress_card.md` | 5 类小白掌控感实时进度状态、下一步操作选项与跨天续接存档 |
-| 入口1策划（可选） | `00_account_positioning.md` + `00_account_positioning.json` + `00_content_calendar_4w.md` + `00_content_calendar_4w.json` + `shot_card.md` + `shot_card.json` | 账号主页四件套定位、4 周大白话内容日历（「事件一句话」+ 黑话清零校验）与带 SVG 构图示意的手机拍摄卡 |
-| 一手原材（可选） | `00_raw_intel.json` + `00_script_lint.md` + `00_口播纯享稿.txt` + `00_拍摄执行方案.md` | 同行评论/客服原话痛点萃取、真实物证索引、剧本四轮口语审稿与双文件解耦导出 |
-| 风格谱（可选） | `style_spectrum_applied.json` | 24 套风格谱完整运行时配置（含画中画模式、巨字规格、BGM/SFX 路由与镜头分布） |
-| 入口2（可选） | `00_inventory.json` + `00_shot_log.json` | HDR/VFR诊断、物理锐度/抖动锁精华入点 `best_in_sec`、人脸双眼/显著性/OCR日志与选题反推 |
-| 入口3（可选） | `00_code_spec.json` + `SPEC.md` + `STRUCTURE.md` / `10_animation_audit.json` + `review_pack/` | 纯代码制片规约（One Idea、Exact Copy 白名单、Fact Ledger）或零实拍知识动画审计与运动静态化双盲审片包 |
+| 沟通单与进度 | `00_creative_brief.json` + `00_创作沟通单.md` + `00_progress_card.{json,md}` (+ 账号级 `account_creative_prefs.json`) | 6 锚点创作目标、绝对雷区、老账号偏好回填、5 类小白实时四要素进度卡与跨天续接存档 |
+| 入口1策划（可选） | `00_account_positioning.{md,json}` + `00_content_calendar_4w.{md,json}` + `shot_card.{md,json}` | 默认单集聚焦 3 选 1（按需扩展 4 周内容日历）与带 SVG 构图示意的手机拍摄卡 |
+| 一手原材（可选） | `00_raw_intel.json` + `00_script_lint.md` + `00_口播纯享稿.txt` + `00_拍摄执行方案.md` | 同行评论/客服原话萃取、真实物证索引、剧本四轮口语审稿与双文件解耦导出 |
+| 视觉前置与风格 | `00_style_menu_card.jpg` / `00_opuscar_menu_card.jpg` + `style_spectrum_applied.json` + `04_storyboard_sheet.jpg` + `09_hook_sample.mp4` | 2×2 风格/物理材质看图点单、24 套风格运行时配置、6~9 格图文故事板与开头 6 秒 100% 真效果微试样 |
+| 后台识镜与盘点 | `00_inventory.json` + `00_shot_log.json` + `00_visual_index.json` + `00_confirm_plan.md` | HDR/VFR 诊断、物理锐度/抖动锁精华入点、多模态看图识镜语义索引与开剪前清爽确认单 |
+| 入口3（可选） | `00_code_spec.json` + `00_treatment.json` + `00_导演构想单.md` + `00_style_frames_3up.png` + `10_animation_audit.json` + `review_pack/` | 纯代码制片规约、8 要素物理材质导演构想单、三帧实码预审、反 PPT 硬检与双盲审片包 |
 | Step 1 | `01_manifest.json` + `01_normalized/*.mp4/*.wav` | HDR→Rec.709 Hable 色调映射、统一转 CFR 30fps (`1080x1920`) 并提取 48kHz 16-bit WAV |
-| Step 2 | `02_transcript.json` | ASR/VAD 能量包络强制对齐、语音能量岛 `speech_islands`、F0/RMS 真实韵律重音、物理剥离画外声与多条 NG Take 择优 |
+| Step 2 | `02_transcript.json` + `02c_script_final.json` | SenseVoice（Whisper 兜底）对齐 + 术语表纠错 `asr_corrections` + 后台去口误重拍顺稿成稿 |
 | Step 3 | `03_locked_voice.wav` + `03_locked_bgm.wav` + `03_audio_events.json` | 真实 Room Tone 抽样填缝 + 语音岛静音中段切点对齐 + 过零点真重叠等功率精剪 + 12ms 防爆音微淡 + 语义动态呼吸停顿 + 双段 BGM 锁定骨架 |
-| Step 4 | `04_edl.json` + `04_edl_table.md` | 53% 特写动态配比、景别/运镜防撞墙、一手痛点加权、真 J/L-cut、动态讲解窗口 `explainer_broll_windows`（自动插图解 + `smooth_orbit_pip` 双源画中画）、特写原声 `ambient_audio_path` 挂载 |
-| Step 5 | `05_subtitles.json` + `05_subtitles.ass` + `05_subtitles.srt` + `05_subtitle_check.txt` (+ `terms.txt`) | 词边界 DP 断句（读取 `terms.txt` 保护词）、双层柔和阴影 ASS + 纯净单行 SRT + 逐行语速自检、540px 正中对称带 `[220, 860]` 7 点避脸与已验证可商用字体样式 |
-| Step 6 | `06_packaging.json` + `06_sfx_track.wav` | 流派 CC0 真实物理音效先行（峰值对齐切点 `onset_time_sec`/`peak_time_sec`）+ 多区无重叠花字/巨字/引语卡/贴纸 + 预算控制 |
+| Step 4 | `04_edl.json` + `04_edl_table.md` | 语义对位 B-roll 选镜（带 `sem_match` 依据）、人脸中心构图锚点 `face_framing`、景别/运镜防撞墙、真 J/L-cut、动态讲解窗口与特写原声挂载 |
+| Step 5 | `05_subtitles.json` + `05_subtitles.ass` + `05_subtitles.srt` + `05_subtitle_check.txt` (+ `terms.txt`) | 词边界 DP 断句（读取 `terms.txt` 保护词）、真实阴影规范 ASS + 纯净单行 SRT + 逐行语速自检、540px 正中对称带 `[220, 860]` 7 点避脸与已验证可商用字体样式 |
+| Step 6 | `06_packaging.json` + `06_sfx_track.wav` | 流派 CC0 真实物理音效先行（峰值对齐切点 `onset_time_sec`/`peak_time_sec`）+ 多区无重叠花字/巨字/引语卡/贴纸 + 片尾防断尾收口卡 |
 | Step 7 | `07_color_plan.json` (+ `07_blended_lut.cube`) | Hero 基准锚定 + 多人脸镜头 BT.709 皮肤矢量保护 + 中点测光矫正 + 单向不升强度 `17³` LUT 闭环 |
-| Step 8 | `08_mixed_master.wav` + `08_stem_nosfx.wav` + `08_voice_master.wav` + `08_bgm_ducked.wav` + `08_sfx_master.wav` + `08_sfx_audit_window.json` + `08_mix_metrics.json` | 广播人声链 + 双频段闪避 + 特写现场动作声轻混 + 总线防削波三轨解耦 + `-14.0 ±1.5 LUFS` 混音 |
+| Step 8 | `08_mixed_master.wav` + `08_stem_nosfx.wav` + `08_voice_master.wav` + `08_bgm_ducked.wav` + `08_sfx_master.wav` + `08_sfx_audit_window.json` + `08_mix_metrics.json` | 广播人声链 + 双频段闪避 + 特写现场动作声轻混 + 总线防削波三轨解耦（物理音景另含四分轨 `08_*_stem.wav`）+ `-14.0 ±1.5 LUFS` / `≤ -0.5 dBTP` 混音 |
 | Step 9 | `09_title_cover.md` + `09_title_cover.json` + `09_cover.jpg` + `09_cover_3x4.jpg` + `09_cover_360px_feed.jpg` + `09_ui_safe_preview.jpg` + `09_publish_copy_pack.{md,json}` (+ `09_cover_land_4k.png` / `09_cover_port_4k.png`) | 全片情绪+眼部锐度优选封面、3:4 防裁切封面、360px 手机信息流模拟小图、UI 遮罩预览、分平台发布文案包及可选双比例 4K 代码封面 |
-| 出片 | `output_preview.mp4` / `output_final.mp4` / `jianying_draft/` / `hyperframes_draft/` | 本地 MP4 渲染（支持双源 `-i` 真画中画与并发分镜编码）+ 相对 URL FCPXML + 原生 HyperFrames Studio |
-| 质检与盲审 | `10_qa_report.json` + `10_qa_report.md` + `10_blind_review_pack.md` | **全套白盒 + 单遍解码黑盒门禁**（三态 `PASS \| FAIL \| SKIPPED_UNAVAILABLE`，含 `interrupt_budget` 3 次打断审计、残留重说扫描、540px OCR 居中实测、True Peak `≤ -0.5 dBTP`、`jianying_native` 原生草稿离线校验）与一页式《独立盲审取证包》 |
-| 交付与清理 | `out/*` + `11_delivery_summary.md` + `review_player.html` + `10_action_strips.jpg` (+ `VERIFY.md`) + `tidy_report.json` | 交付物同步入 `out/` + 离线打点审片 + 单次 `select` 动作连拍条 + 默认清理大体积过程文件并保留锁轨 ASSETS 以支撑 `reedit-visuals` |
+| 出片 | `output_preview.mp4` / `output_final.mp4` / `jianying_native_draft/` / `jianying_draft/` / `hyperframes_draft/` | 本地 MP4 渲染 + 原生可改字剪映草稿 + 相对 URL FCPXML + 原生 HyperFrames Studio 工程 |
+| 质检与看片 | `10_qa_report.{json,md}` + `10_blind_review_pack.md` + `10_audit_preview.mp4` + `10_multimodal_audit.{json,md}` | **全套白盒 + 单遍解码黑盒门禁**（三态 `PASS \| FAIL \| SKIPPED_UNAVAILABLE`，含模式感知 `interrupt_budget`、残留重说、540px OCR 居中、True Peak `≤ -0.5 dBTP`、`ending_complete`、原生草稿离线校验）+ 5 红线完整看片回执 |
+| 交付与清理 | `out/*` + `decisions_made.md` + `11_delivery_summary.md` + `review_player.html` + `10_action_strips.jpg` (+ `VERIFY.md`) + `tidy_report.json` | 交付物同步入 `out/` + 对照沟通单的《我替你做的决定》+ 离线打点审片 + 动作连拍条 + 默认清理大体积过程文件并保留锁轨资产支撑 `reedit-visuals` |
 | 进化闭环 | `content-log/weekly_review_<track>.md` + `content-log/account_profile_<track>.json` | 按 `--account` 与 `--track` 双重隔离复盘，同条件分子/分母对账、对照实验评估与掉点反查 EDL 镜头 |
 
 ---
@@ -63,7 +63,7 @@
   "locked_duration_sec": 21.6,
   "locked_duration_frames": 648,
   "bgm": {
-    "file": "assets/sound_vibe/bgm/style_14_bgm.m4a",
+    "file": "assets/sound_vibe/bgm/style_01_bgm.m4a",
     "bpm": 120.0,
     "beat_times_sec": [0.0, 0.5, 1.0, 1.5],
     "downbeat_times_sec": [0.0, 2.0, 4.0],
@@ -151,7 +151,7 @@
     "used_sfx_cues": 5
   },
   "sfx_cues": [
-    {"id": "sfx_001", "file": "assets/sound_vibe/sfx/style_14_whoosh.wav", "time_sec": 0.90, "frame": 27, "gain_db": -6.0, "event_id": "evt_002"}
+    {"id": "sfx_001", "file": "assets/sound_vibe/sfx/style_01_transition.wav", "time_sec": 0.90, "frame": 27, "gain_db": -6.0, "event_id": "evt_002"}
   ],
   "visual_elements": [
     {
@@ -173,9 +173,11 @@
 
 ---
 
-## 2. 剪映可编辑工程独立封装说明 (`export_jianying.py`)
-- 鉴于剪映专业版 6.0+ 对 `draft_info.json` 启用加密，直接写明文 JSON 无法导入；`export_jianying.py` 默认导出**全相对路径可编辑多轨 FCPXML 工程包**：
-  - `jianying_draft/timeline.fcpxml`（Apple FCPXML 1.10：`frameDuration="100/3000s"` 严格帧对齐，主 `<spine>` 含经按需调色/Ken Burns 的独立分镜 `seg_XXX.mp4`；上层不重叠 `lane 1..N` 按所属宿主 `<asset-clip>` 局部 offset 精准挂载静态透明 PNG 及可编辑备用 `<title>` 字幕和 `<marker>`；`lane -1/-2/-3` 通过 `common.resolve_audio_stems` 挂载同源 `voice_master.wav`、`bgm_ducked.wav`、`sfx_master.wav`；全部 `<media-rep src="..."/>` 严格采用 `urllib.parse.quote` URL 编码的相对 `jianying_draft/` 路径）
+## 2. 剪映可编辑工程双路线封装说明 (`export_jianying_native.py` / `export_jianying.py`)
+- **路线 A · 原生可改字草稿（推荐，`scripts/export_jianying_native.py`）**：
+  - 直接生成 `draft_content.json` + `draft_meta_info.json` + 相对路径媒体资源；字幕与花字均以真文字素材写入（`text_editable: true`），保留源 `source_font_family` 与实测阴影/版式真值，可通过 `dev_tools/verify_native_draft.py` 离线逐键校验。
+- **路线 B · FCPXML 烘焙多轨交换包（`scripts/export_jianying.py`）**：
+  - `jianying_draft/timeline.fcpxml`（Apple FCPXML 1.10：`frameDuration="100/3000s"` 严格帧对齐，`export_kind: baked_interchange`、`text_editable: false`；主 `<spine>` 含经按需调色/Ken Burns 的独立分镜 `seg_XXX.mp4`；上层不重叠 `lane 1..N` 按所属宿主 `<asset-clip>` 局部 offset 精准挂载静态透明 PNG 及可编辑备用 `<title>` 字幕和 `<marker>`；`lane -1/-2/-3` 通过 `common.resolve_audio_stems` 挂载同源 `voice_master.wav`、`bgm_ducked.wav`、`sfx_master.wav`；全部 `<media-rep src="..."/>` 严格采用 `urllib.parse.quote` URL 编码的相对 `jianying_draft/` 路径）
   - `jianying_draft/overlays/`（1080×1920 静态透明全画幅 PNG 图层）、`jianying_draft/media/{segments,audio}/`、`subtitles.srt` / `subtitles.ass`、`*.cube` 3D LUT、`manifest.json` 及 `README_剪映导入使用指南.txt`
 - **容错降级原则**：任何异常时捕获并将 `status` 设为 `"degraded_to_mp4_only"`，明确提示用户。
 

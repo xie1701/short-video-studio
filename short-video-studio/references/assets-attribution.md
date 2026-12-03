@@ -62,6 +62,9 @@
 | `assets/style_spectrum/style_spectrum_library.json`、`assets/style_spectrum/template_blueprints.json`、`assets/subtitle_templates/templates.json` | 24 套 v3.0 量化风格谱、1:1 模板蓝图与 28 套字幕模板 | 本项目原创结构化配置（100% 绑定随仓开源商用字体，零私有字体） | **MIT / CC0 可商用** |
 | `assets/style_spectrum/animation_sfx_pairs.json`、`sfx_intent_taxonomy.json`、`typography_cover_rules.json` | 83 组动画×音效配对、29 类语义音效表、四色排版与 3:4 封面四构图规则 | 公共领域剪辑排版数学与 CC0 音效角色映射 | **MIT / CC0 可商用** |
 | `assets/canvas_runtime/stage_clock.js`、`visual_kit.js`、`anim_starter.html`、`cover_4k.html` | 内容驱动知识讲解动画舞台引擎与双比例 4K 代码封面模板 | 本项目原创 Canvas 2D / HTML 代码 | **MIT / CC0 可商用** |
+| `assets/opuscar_runtime/`、`assets/opuscar_catalog/styles_index.json` | 6 套内置物理材质合成器（纯离线 WebGL2 运行时）与 99 款美学契约离线元数据索引 | 洁净室实现 + 经筛选的 MIT 元数据子集（详载 [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)） | **MIT License** |
+| `assets/opuscar_vendor/`、`scripts/opuscar_audio/` | 确定性缓动、CRT 后处理着色器、阅读时长校验及离线物理建模乐器/拟音内核 | 上游 MIT 授权组件白名单（零上游非 MIT 文档拷贝，详载 [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)） | **MIT License** |
 | `subskills/gbro-cover-design/` | 内置 3:4 真人出镜公众号/小红书封面设计技能（Cola 智能体自动联动） | `pyang5166/gbro-cover-design` | **MIT License** |
+| `subskills/audio-tools/` | 随主技能分发的声音工程子技能套件（多轨混音、免版权 SFX 检索与程序化声音） | 本项目随仓声音工具套件 | **MIT / CC0 可商用** |
 
 - 7 种修辞动态补镜（`kinetic_text / data_chart / flow_diagram / proportion / day_night / chips / versus`）均由 `scripts/generate_code_broll.py`（无头 Chrome HTML + Pillow 兜底）现场原创绘制，无第三方 UI 素材版权负担。

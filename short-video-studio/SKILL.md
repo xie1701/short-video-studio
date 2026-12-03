@@ -10,7 +10,7 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
 
 > **按需读取导航（路径均相对本 Skill 根目录）**：
 > - **对话互动与改片必读**：[references/interactive-coach-protocol.md](references/interactive-coach-protocol.md)（零门槛破冰、6 锚点问法、四要素进度卡、双模式边界、15+ 场景一句话最小重算改片路由）
-> - **底层 CLI、代码制片与工程排障**：[references/cli-and-engineering-notes.md](references/cli-and-engineering-notes.md)（完整 50+ 参数开关、历史阴影/路径纠偏、按源接线、Cola/gbro 联动、双层质检与复盘命令）
+> - **底层 CLI、代码制片与工程排障**：[references/cli-and-engineering-notes.md](references/cli-and-engineering-notes.md)（完整 50+ 参数开关、术语表纠错、片尾收口、跨平台能力矩阵、历史阴影/路径纠偏、按源接线、Cola/gbro 与声音子技能联动、双层质检与复盘命令）
 > - **物理材质导演工艺与三帧预审**：[references/opuscar-director-craft.md](references/opuscar-director-craft.md)（8 要素导演构想单、三帧实码预审、6 套内置物理材质合成器与 99 款美学契约路由、无框透明卡片与离线物理音景）
 > - **选题文案速查**：[references/methodology-cheatsheet.md](references/methodology-cheatsheet.md)（做 4 周账号体系再按需翻 [references/建立可循环的内容系统.md](references/建立可循环的内容系统.md)）；数据契约、安全区与商用授权见 [references/pipeline-schemas.md](references/pipeline-schemas.md)、[references/platform-safe-zones.md](references/platform-safe-zones.md)、[references/assets-attribution.md](references/assets-attribution.md)。
 
@@ -65,7 +65,7 @@ description: 策划、剪辑和交付面向实体门店获客或个人账号增�
    # Agent 立刻用多模态查看 vision/grids/grid_*.jpg，写完 00_vision_labels.json 后立刻落库：
    python3 scripts/tag_frames.py --apply --out <pipeline>/vision
    ```
-3. **SenseVoice 主引擎转写 + 后台顺稿并立即落库 `02c_script_final.json`**：转写默认走 SenseVoice（Whisper 仅兜底），随后立刻静默去口癖、去重拍、合半句、补标点（听不准处写入 `note` 单列核对，**绝不乱猜**）：
+3. **SenseVoice 主引擎转写 + 术语纠偏 + 后台顺稿落库 `02c_script_final.json`**：转写默认走 SenseVoice（Whisper 仅兜底）；若用户提及店名/人名/品牌词/行话，先顺手写入 `<pipeline>/术语表.txt` 或 `背景资料.md` 交由 `scripts/asr_glossary.py` 自动纠偏，随后立刻静默去口癖、去重拍、合半句、补标点（听不准处写入 `note` 单列核对，**绝不乱猜**）：
    ```bash
    python3 scripts/script_polish.py --pipeline-dir <pipeline> --tasks
    # Agent 写完 02b_polish_labels.json 后立刻落库：
@@ -113,12 +113,13 @@ python3 scripts/run_pipeline.py \
 
 - **多宿主预览双兜底**：Antigravity 等支持图片/视频直显的宿主直接把 `00_style_menu_card.jpg`、`04_storyboard_sheet.jpg`、`09_hook_sample.mp4` 展现在对话框中；纯终端宿主自动给出可一键打开的路径（macOS `open <路径>` / Windows `start <路径>`）并附大白话文字摘要，确保不点开图也能直接决策。
 - **零门槛新手破冰**：小白不会发路径时，教他直接把手机导出的文件夹**拖进对话框**或报桌面文件夹名（明确告知口播与特写混放一起也没关系，后台自动分拣、原文件不动）；完全没想法时用 3 个生活具体事件例子聊出第一条拍什么（详见 [interactive-coach-protocol.md](references/interactive-coach-protocol.md)）。
-- **合规与质量底线**：广告法 `must` 级违禁词前置拦截（真人口播违规整句弃用，绝不靠改字幕遮掩原声）；字幕四端锁 `X = 540px` 正中对称带 + 柔和阴影（不私加黑边）；未导入真实顾客记录时诚实声明「未经真实顾客提问验证」。
+- **合规、片尾收口与内置子技能**：广告法 `must` 级违禁词前置拦截（真人口播违规整句弃用，绝不靠改字幕遮掩原声）；字幕四端锁 `X = 540px` 正中对称带 + 柔和阴影（不私加黑边）；`scripts/ending_plan.py` 自动诊断片尾防断尾并按账号实情补尾卡（过 `ending_complete` 门禁）；未导入真实顾客记录时诚实声明「未经真实顾客提问验证」。随仓内置 `subskills/gbro-cover-design/`（3:4 真人封面）与 `subskills/audio-tools/`（多轨混音与声音工具）。
 - **发片复盘闭环**：发片 48 小时后录入分子/分母快照与掉点秒数，自动归因镜头并沉淀账号改进配方（`python3 scripts/content_log_review.py --account <账号> --track <store|creator> --add-json '<快照JSON>'`）。
 - **单源风格库与商用资产基线**：内置 **24 套风格**（`style_01` ~ `style_24`，**28 套字幕模板**、**5 大包装流派**、**4 大共享剪辑规则字典**、**5 款随仓内置开源商用字体**，指南见 [assets/style_spectrum/STYLE_SPECTRUM_REPORT.md](assets/style_spectrum/STYLE_SPECTRUM_REPORT.md)）：
   - **门店获客组（`store`，9 套，全局/门店默认 `style_01`）**：`style_01/04/07/13/17/18/20/21/23`。
   - **个人账号组（`creator`，15 套，默认 `style_11`）**：`style_02/03/05/06/08/09/10/11/12/14/15/16/19/22/24`（`style_05` 属个人账号组）。
-- **环境初始化与音频增强 ONNX 一键拉取**：
+- **环境初始化、音频 ONNX 拉取与跨平台体检**：
   ```bash
   python3 scripts/check_and_setup.py --init-fonts --init-assets --install-deps --init-browser --download-audio-models
+  python3 scripts/platform_probe.py   # 检查本机能力边界与非 macOS 优雅降级项
   ```

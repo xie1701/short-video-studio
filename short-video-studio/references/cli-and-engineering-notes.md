@@ -151,6 +151,17 @@ python3 scripts/script_polish.py --pipeline-dir <pipeline> --apply   # 产出 02
 ```
 整理后的 `02c_script_final.json` 是确认单、字幕与剪辑共同读取的唯一成稿；`--no-polish` 可关（不建议）。
 
+### 4. 按背景资料与术语表自动纠偏转写（`scripts/asr_glossary.py`）
+针对店名、人名、品牌词与行业黑话容易被同音误听的问题，系统按优先级自动读取 `<pipeline>/` → `<project_dir>/` → `<原始素材目录>/` 下的以下文件（纯本地、零联网）：
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `背景资料.md` / `背景资料.txt` | 自由文本，取前 400 字拼入语音识别提示词，提前告知上下文专有名词 |
+| `术语表.txt` / `terms.txt` | 一行一个专有名词；支持 `错词 => 正词` 硬映射；`#` 开头为注释 |
+| `glossary.json` | 结构化写法：`{"terms": ["羊排"], "replacements": {"碳火": "炭火"}}` |
+
+转写后严格执行可证明替换：**3 字及以上**仅差一字且共有字 ≥ 2/3 时替换；**2 字词**必须整词同音（依托 `pypinyin`）或显式 `=>` 映射才改，绝不盲改普通词语。每次替换均写入 `02_transcript.json` 的 `asr_corrections` 字段备查。
+
 ---
 
 ## 四、 三入口专项命令（含一手原材、单集聚焦与代码制片）
@@ -268,7 +279,10 @@ python3 scripts/inventory_media.py --input-dir <原素材目录> --output <项�
 - **真实物理音景与双源总导演闭环**：实拍采用 `assets/sound_vibe/` CC0 真实录制乐段（波形校准真实起拍）与物理音效，支持开场→正文双段配乐切换、特写镜现场动作声轻混（`-10dB`）及三轨防削波总线控制（`-14.0 ±1.5 LUFS`、真峰值 `≤ -0.5 dBTP`）；可按需启用大模型总导演闭环：先读 `assets/style_spectrum/playbooks/<style_id>.md` 与 `assets/style_spectrum/common_editing_grammar.md`，按以下步骤运行：
   - 任务包生成与核查：`python3 scripts/director_plan.py build-tasks --pipeline-dir <pipeline目录> --style-id <style_id>`（输出声学表与 `03b_director_prompt.md`），编排 `03b_director_plan.json` 后跑 `python3 scripts/director_plan.py apply-plan` 核查；
   - 带总谱出片：`python3 scripts/run_pipeline.py --director-plan <03b_director_plan.json>`。`style_02` 采用统一现代粗黑体单层一体化舞台（L1/L2/L3 标尺、0 复读、8 大复合排版原语与 `jump_closeup` 锁眼硬切特写）。
-- **内置 `gbro-cover-design` 封面技能 + Cola 智能体自动联动**：完整内置 `subskills/gbro-cover-design/SKILL.md`。检测到 `PI_PROVIDER=cola`、`COLA_ACCOUNT_DIR` 或任一 `COLA_*` 环境变量（或显式传 `--agent cola`）时，`scripts/step9_title_cover.py` 自动从 A-roll 筛选五官最清晰自然帧保存为 `09_host_face_ref.png` 作为图 1 垫图，并产出 `09_gbro_cover_prompt.md` 与 `09_gbro_cover_handoff.json`，直接衔接生成 3:4 爆款真人封面。
+- **内置 `gbro-cover-design` 封面技能 + `audio-tools` 声音子技能套件**：
+  - 完整内置 `subskills/gbro-cover-design/SKILL.md`。检测到 `PI_PROVIDER=cola`、`COLA_ACCOUNT_DIR` 或任一 `COLA_*` 环境变量（或显式传 `--agent cola`）时，`scripts/step9_title_cover.py` 自动从 A-roll 筛选五官最清晰自然帧保存为 `09_host_face_ref.png` 作为图 1 垫图，并产出 `09_gbro_cover_prompt.md` 与 `09_gbro_cover_handoff.json`，直接衔接生成 3:4 爆款真人封面。
+  - 随主技能分发 `subskills/audio-tools/README.md`（包含 `audio-mixing` 多轨混音、`sfx-sources` 免版权音效检索、`procedural-audio` 离线程序化声音），全仓短视频成片统一对齐 `-14.0 ±1.5 LUFS`、真峰值 `≤ -0.5 dBTP` 硬门禁（母带 WAV 预留 `≤ -1.7 dBTP` 防 AAC 真峰回抬）。
+- **片尾防断尾收口与台词五格体检（`scripts/ending_plan.py`）**：现成素材末句常停在半截事实上。`step6` 自动执行三件事：① 评估末三句落 `closed` / `soft` / `none` 三档并原样引出未说完的末句；② 确实未收住且未传 `--no-flower-text` 时，在片尾挂 1.4–2.2 秒克制转化尾卡（用账号店名、城市、主打服务填实，不写“点赞关注”空话，标记 `deviation_from_style_source: true` 可删）；③ 对照五格结构（开篇钩子 / 细节展示 / 人格化表达 / 价值说明 / 转化指令）点名缺格，并将三句候选收尾词写入 `09_publish_copy_pack.md` 供下次拍摄参考。`qa_inspector.py` 同步校验 `ending_complete`（`PASS / WARN / FAIL`）。
 - **合规门禁与诚实基线**：`scripts/compliance_guard.py` 拦截广告法 `must` 级违禁词（排除「最近/最后/最怕/第一口」零误杀），配音模式温和改写，**真人口播模式整句弃用并留痕**（禁止仅改字幕遮掩原声）；`warn` 级支持账号 `compliance_whitelist.json` 凭证核销。未导入真实客户记录时诚实声明「未经真实顾客提问验证」；复盘样本不足前绝不盲调参数。
 
 ---
@@ -325,3 +339,21 @@ python3 scripts/check_and_setup.py --init-fonts --init-assets --install-deps --i
 # 可选 Tier 2 扩展（不装也能 100% 离线使用 6 套内置物理材质合成器与物理建模乐器）
 python3 scripts/check_and_setup.py --install-3d --install-sampler
 ```
+
+---
+
+## 九、 跨平台能力边界与一键体检（`scripts/platform_probe.py`）
+
+核心渲染、字幕、调色、混音与多端导出全平台可跑；依赖 Apple Vision 的三项感知能力（本地 OCR / 人脸锚点构图 / 人像前景抠像）在非 macOS 平台上自动**优雅降级**（成片照出不崩溃，构图退回居中，封面不自动选脸，对应三项黑盒质检转人工确认）：
+
+```bash
+python3 scripts/platform_probe.py
+```
+
+| 能力 | macOS arm64 | macOS Intel | Windows x64 | Windows arm64 | Linux x64 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 渲染 / 字幕 / 调色 / 混音 | 满血 | 支持（较慢） | 满血 | 支持（需轮子） | 支持（FFmpeg ≥ 5.1） |
+| 语音转写（SenseVoice / Whisper） | 满血 | 视轮子 | 满血 | 视轮子（Whisper 多半受限） | 支持（联网装） |
+| OCR / 人脸构图 / 人像抠像 | 满血 | 支持 | 优雅降级（居中构图 + 人工核验） | 优雅降级 | 优雅降级 |
+| 纯配音 TTS | 支持 | 支持 | 仅 edge-tts（需联网） | 同 | 同 |
+| 离线分发包 | 有 | 无 | 有（不含 FFmpeg） | 无 | 无 |
