@@ -4401,6 +4401,12 @@ _ORDINAL_SHORT_SENT_RE = re.compile(r"^第[一二三四五六七八九十两\d]+
 _PRON_TAIL_KEEP_PREV = (
     "包括", "私信", "告诉", "觉得", "帮", "替", "给", "俾", "对", "向",
     "把", "被", "拿", "问", "找", "爱", "信", "懂", "看", "睇", "拍", "跟", "陪",
+    "适配", "服务", "满足", "配合", "解决", "选择", "推荐", "联系", "回复", "提醒",
+    "交给", "留给", "送给", "说服",
+)
+_CLAUSE_CONJ_STARTERS = (
+    "假如", "如果", "因为", "但是", "可是", "不过", "所以", "哪怕", "就算",
+    "只要", "除非", "既然", "而且", "并且", "于是", "其实", "否则", "不然",
 )
 _CROSS_MERGE_STRICT_TAIL = (
     "喺", "在", "好多", "有啲", "呢啲", "𠮶啲", "嗰啲", "呢个", "嗰个", "𠮶个",
@@ -4450,18 +4456,29 @@ def rebalance_asr_sentences(
                 and not any(p_txt[:-1].endswith(k) for k in _PRON_TAIL_KEEP_PREV)
                 and c_txt
                 and not c_txt.startswith(("的", "嘅", "哋", "们", "自己", "也", "都"))
+                and not c_txt.startswith(_CLAUSE_CONJ_STARTERS)
             ):
                 tail_ch = p_txt[-1]
-                prev_s["text"] = p_txt[:-1]
-                s_copy["text"] = tail_ch + c_txt
                 p_ws = list(prev_s.get("words") or [])
+                # 时间锚点护栏：若字尾到下句开口存在明显停顿(>0.20s)或会令下句起点左移超过 0.40s，
+                # 拒绝跨停顿硬拽导致 subtitle_sync 越窗（正常连读单字约 0.15~0.28s + 微隙 <0.12s 仍正常归还）。
+                can_shift_pron = True
                 if p_ws and str(p_ws[-1].get("word") or "").strip() == tail_ch:
-                    moved_w = p_ws.pop()
-                    prev_s["words"] = p_ws
-                    if p_ws:
-                        prev_s["end_sec"] = float(p_ws[-1].get("end_sec", prev_s["end_sec"]))
-                    s_copy["words"] = [moved_w] + list(s_copy.get("words") or [])
-                    s_copy["start_sec"] = min(float(s_copy.get("start_sec", 0.0)), float(moved_w.get("start_sec", s_copy["start_sec"])))
+                    moved_start = float(p_ws[-1].get("start_sec", s_copy.get("start_sec", 0.0)))
+                    moved_end = float(p_ws[-1].get("end_sec", prev_s.get("end_sec", moved_start)))
+                    next_start = float(s_copy.get("start_sec", 0.0))
+                    if (next_start - moved_end > 0.20) or (next_start - moved_start > 0.40):
+                        can_shift_pron = False
+                if can_shift_pron:
+                    prev_s["text"] = p_txt[:-1]
+                    s_copy["text"] = tail_ch + c_txt
+                    if p_ws and str(p_ws[-1].get("word") or "").strip() == tail_ch:
+                        moved_w = p_ws.pop()
+                        prev_s["words"] = p_ws
+                        if p_ws:
+                            prev_s["end_sec"] = float(p_ws[-1].get("end_sec", prev_s["end_sec"]))
+                        s_copy["words"] = [moved_w] + list(s_copy.get("words") or [])
+                        s_copy["start_sec"] = min(float(s_copy.get("start_sec", 0.0)), float(moved_w.get("start_sec", s_copy["start_sec"])))
         rebalanced_sents.append(s_copy)
 
     _SPLIT_COMMA_RE = re.compile(r"(?<!\d)[，、；,;]|(?<=\d)[，、；;]|(?<=\d),(?!\d{3}(?!\d))")

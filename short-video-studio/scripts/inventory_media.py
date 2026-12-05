@@ -43,6 +43,7 @@ from common import (
     get_cached_font,
     is_voiceover_audio_file,
     maybe_reexec_in_venv,
+    pick_preferred_audio_stream,
     media_duration_sec,
     parse_video_stream_geometry,
     read_json,
@@ -416,7 +417,13 @@ def compute_motion_profile(
     }
 
 
-def _analyze_audio_raw(ffmpeg: str, path: Path, has_audio: bool, duration: float) -> Dict[str, Any]:
+def _analyze_audio_raw(
+    ffmpeg: str,
+    path: Path,
+    has_audio: bool,
+    duration: float,
+    audio_map: Optional[str] = None,
+) -> Dict[str, Any]:
     """直接解析原始双声道 16k PCM：检测静音占比、动态范围、0dBFS 削波率与无线麦单边失效。"""
     if not has_audio or duration <= 0.1:
         return {"silence_ratio": 1.0, "dyn_range_db": 0.0, "clipping_ratio": 0.0, "stereo_diag": "silent"}
@@ -425,6 +432,7 @@ def _analyze_audio_raw(ffmpeg: str, path: Path, has_audio: bool, duration: float
             [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-t", f"{min(duration, 45.0):.2f}", "-i", str(path),
+                *(["-map", audio_map] if audio_map else []),
                 "-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "2", "pipe:1",
             ],
             stdout=subprocess.PIPE,
@@ -474,6 +482,7 @@ def analyze_video_quality(
     display_w: int,
     display_h: int,
     has_audio: bool = True,
+    audio_map: Optional[str] = None,
 ) -> Dict[str, Any]:
     """单遍视频流 + 双声道 PCM 质检（BT.709 曝光分位、等面积锐度、FFT 稳度、最佳入点与双声道诊断）。"""
     ffmpeg = find_bin("ffmpeg")
@@ -496,7 +505,7 @@ def analyze_video_quality(
         }
 
     issues: List[str] = []
-    aud = _analyze_audio_raw(ffmpeg, path, has_audio, duration)
+    aud = _analyze_audio_raw(ffmpeg, path, has_audio, duration, audio_map=audio_map)
     sil_ratio = aud["silence_ratio"]
     if aud["stereo_diag"] not in ("ok", "silent", "error"):
         issues.append("检测到无线麦有一侧没录上声音，后期会自动用正常那一侧修复")
@@ -1352,7 +1361,7 @@ def inventory_directory(
             meta = ffprobe_media(f)
             streams = meta.get("streams", [])
             v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-            a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+            a_stream, a_map = pick_preferred_audio_stream(meta)
             if not v_stream:
                 continue
 
@@ -1369,15 +1378,16 @@ def inventory_directory(
             is_10bit = any(k in pix_fmt for k in ("10le", "10be", "p010"))
 
             v_idx_entry = v_index.get(f.name) or v_index.get(f.stem)
-            fp_key = fast_media_fingerprint(f, salt="inv_v3") if inv_cache_dir else None
+            inv_salt = "inv_v3" if (not a_map or a_map == "0:a:0") else f"inv_v3|{a_map}"
+            fp_key = fast_media_fingerprint(f, salt=inv_salt) if inv_cache_dir else None
             cache_file = (inv_cache_dir / f"{fp_key}.json") if (inv_cache_dir and fp_key) else None
             if cache_file and cache_file.is_file():
                 try:
                     quality = read_json(cache_file)
                 except Exception:
-                    quality = analyze_video_quality(f, dur, dw, dh, has_audio=(a_stream is not None))
+                    quality = analyze_video_quality(f, dur, dw, dh, has_audio=(a_stream is not None), audio_map=a_map)
             else:
-                quality = analyze_video_quality(f, dur, dw, dh, has_audio=(a_stream is not None))
+                quality = analyze_video_quality(f, dur, dw, dh, has_audio=(a_stream is not None), audio_map=a_map)
                 if cache_file:
                     try:
                         write_json(cache_file, quality)
@@ -1592,8 +1602,7 @@ def inventory_directory(
             meta_a = ffprobe_media(af)
         except Exception:
             continue
-        streams_a = meta_a.get("streams", [])
-        a_stream = next((s for s in streams_a if s.get("codec_type") == "audio"), None)
+        a_stream, _ = pick_preferred_audio_stream(meta_a)
         if not a_stream:
             continue
         dur_a = float(meta_a.get("format", {}).get("duration") or a_stream.get("duration") or 0.0)

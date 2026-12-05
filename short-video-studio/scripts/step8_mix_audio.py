@@ -505,7 +505,8 @@ def _derive_editorial_twist_music_cues(
 def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
     """
     B-roll 现场动作声质量过滤：
-    剔除纯直流/准直流偏移、严重削波失真、以及 <120Hz 极低频轰鸣占主导的脏环境声。
+    剔除纯直流/准直流偏移、严重削波失真、<120Hz 极低频轰鸣占主导脏环境声，
+    以及携带明显人声说话/闲聊音节调制特征的现场声（防止 B-roll 对话压住主讲人声）。
     """
     a = np.asarray(arr, dtype=np.float32)
     if a.size == 0 or len(a) < 64:
@@ -515,6 +516,8 @@ def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
             "dc_offset": 0.0,
             "clip_ratio": 0.0,
             "low_rumble_ratio": 0.0,
+            "speech_band_ratio": 0.0,
+            "speech_mod_ratio": 0.0,
             "ac_rms": 0.0,
         }
     mono = a.mean(axis=1).astype(np.float64) if a.ndim == 2 else a.reshape(-1).astype(np.float64)
@@ -530,6 +533,9 @@ def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
     # 仅取最多前 4 秒进行加窗 FFT 频谱占比评估，兼顾精度与速度
     seg = ac[: min(len(ac), int(4 * sr))]
     n_fft = len(seg)
+    speech_band_ratio = 0.0
+    speech_mod_ratio = 0.0
+    env_dyn_db = 0.0
     if n_fft >= 128 and ac_rms >= 1e-5:
         win = np.hanning(n_fft)
         spec = np.fft.rfft(seg * win)
@@ -539,6 +545,25 @@ def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
         total_spec_pow = float(np.sum(mag2[valid_mask])) + 1e-12
         low_mask = (freqs >= 5.0) & (freqs < 120.0)
         low_rumble_ratio = float(np.sum(mag2[low_mask])) / total_spec_pow
+        speech_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+        speech_band_ratio = float(np.sum(mag2[speech_mask])) / total_spec_pow
+
+        # 20ms 短时包络的 2–8Hz 音节调制检测：区分真实人声说话（高低起伏音节）与恒定/平滑物理动作声
+        hop = max(1, int(round(0.02 * sr)))
+        n_frames = len(seg) // hop
+        if n_frames >= 20:
+            frames = seg[: n_frames * hop].reshape(n_frames, hop)
+            f_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+            f_db = 20.0 * np.log10(np.maximum(f_rms, 1e-6))
+            env_dyn_db = float(np.percentile(f_db, 95) - np.percentile(f_db, 20))
+            env_ac = f_rms - float(np.mean(f_rms))
+            env_pow = float(np.sum(env_ac * env_ac))
+            if env_pow > 1e-12:
+                m_spec = np.abs(np.fft.rfft(env_ac * np.hanning(n_frames))) ** 2
+                m_freqs = np.fft.rfftfreq(n_frames, d=float(hop) / float(sr))
+                m_tot = float(np.sum(m_spec[m_freqs >= 0.5])) + 1e-12
+                m_syll = float(np.sum(m_spec[(m_freqs >= 2.0) & (m_freqs <= 8.0)]))
+                speech_mod_ratio = m_syll / m_tot
     else:
         low_rumble_ratio = 0.0
 
@@ -549,6 +574,9 @@ def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
         reasons.append("clipping_distortion")
     if low_rumble_ratio > 0.82:
         reasons.append("low_freq_rumble_dominant")
+    # 语音频带高度集中 + 明显 2–8Hz 音节包络起伏 + 动态起伏 >= 10dB -> 典型人声闲聊/背景对话
+    if speech_band_ratio >= 0.65 and speech_mod_ratio >= 0.30 and env_dyn_db >= 10.0:
+        reasons.append("speech_chatter_detected")
 
     return {
         "usable": len(reasons) == 0,
@@ -556,6 +584,8 @@ def assess_nat_sound_quality(arr: np.ndarray, sr: int = SR) -> Dict[str, Any]:
         "dc_offset": round(dc_offset, 4),
         "clip_ratio": round(clip_ratio, 4),
         "low_rumble_ratio": round(low_rumble_ratio, 4),
+        "speech_band_ratio": round(speech_band_ratio, 4),
+        "speech_mod_ratio": round(speech_mod_ratio, 4),
         "ac_rms": round(ac_rms, 5),
     }
 
@@ -937,6 +967,7 @@ def run_step8(
     man_p2 = pipeline_dir / "01_manifest.json"
     wav_by_mp4: Dict[str, str] = {}
     dur_by_mp4: Dict[str, float] = {}
+    orig_name_by_mp4: Dict[str, str] = {}
     if man_p2.is_file():
         for mit in read_json(man_p2).get("items") or []:
             mp_k = str(mit.get("normalized_mp4") or "")
@@ -945,6 +976,30 @@ def run_step8(
                 wav_by_mp4[mp_k] = str(w_cand)
             if mp_k and mit.get("duration_sec"):
                 dur_by_mp4[mp_k] = float(mit["duration_sec"])
+            if mp_k and mit.get("source_path"):
+                orig_name_by_mp4[mp_k] = Path(str(mit["source_path"])).name
+    vis_nat_forbidden: Dict[str, str] = {}
+    for vp_cand in (pipeline_dir / "00_visual_index.json", pipeline_dir / "vision" / "00_visual_index.json"):
+        if vp_cand.is_file():
+            try:
+                vdoc = read_json(vp_cand)
+                entries = vdoc.get("clips") if isinstance(vdoc, dict) else (vdoc if isinstance(vdoc, list) else [])
+                if isinstance(entries, dict):
+                    entries = list(entries.values())
+                for ve in entries or []:
+                    if not isinstance(ve, dict):
+                        continue
+                    raw_fn = str(ve.get("filename") or ve.get("name") or ve.get("source_path") or ve.get("path") or "").strip()
+                    fname = Path(raw_fn).name if raw_fn else ""
+                    if not fname:
+                        continue
+                    if ve.get("talking_face_detected") is True:
+                        vis_nat_forbidden[fname] = "talking_face_detected"
+                    elif ve.get("has_usable_nat_sound") is False:
+                        vis_nat_forbidden[fname] = "has_usable_nat_sound_false"
+            except Exception:
+                pass
+            break
     if edl_p.is_file():
         try:
             import tempfile
@@ -954,6 +1009,23 @@ def run_step8(
                 with tempfile.TemporaryDirectory(prefix="svs_amb_") as amb_td:
                     for ai, ac in enumerate(amb_clips):
                         mp_path_str = str(ac.get("media_path") or "")
+                        cand_names = [
+                            Path(str(ac.get("source_filename") or "")).name if ac.get("source_filename") else "",
+                            orig_name_by_mp4.get(mp_path_str, ""),
+                            Path(mp_path_str).name if mp_path_str else "",
+                        ]
+                        vis_reason = next((vis_nat_forbidden[n] for n in cand_names if n and n in vis_nat_forbidden), None)
+                        forbid_reason = (
+                            "talking_face_detected" if ac.get("talking_face_detected") is True
+                            else ("has_usable_nat_sound_false" if ac.get("has_usable_nat_sound") is False
+                                  else vis_reason)
+                        )
+                        if forbid_reason:
+                            broll_ambient_rejected.append({
+                                "clip_id": str(ac.get("clip_id") or f"amb_{ai:02d}"),
+                                "reasons": [forbid_reason],
+                            })
+                            continue
                         aud_src = str(ac.get("ambient_audio_path") or wav_by_mp4.get(mp_path_str) or "")
                         if not aud_src or not Path(aud_src).is_file():
                             continue

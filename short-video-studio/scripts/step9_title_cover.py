@@ -1093,8 +1093,22 @@ def build_publish_copy_pack(
         dy_parts.append(_trim_sentence_boundary(core_line, 36))
     if lead_evidence and lead_evidence not in "。".join(dy_parts) and len("。".join(dy_parts)) < 68:
         dy_parts.append(_trim_sentence_boundary(lead_evidence, 30))
-    dy_anchor = lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw)
-    dy_tail = f"关于「{dy_anchor}」，你实际碰到的数据或情况是多少？" if len("。".join(dy_parts)) <= 72 else ""
+    _VAGUE_ANCHOR_RE = re.compile(
+        r"^(?:[\d一二两三四五六七八九十百千万]+[个只次天周月年秒分小时]+|服务|东西|问题|情况|内容|过程|方法|经验|感觉|效果|产品|客户|老板|自己|大家|这个|那个)$"
+    )
+
+    def _clean_question_anchor(raw_anchor: str) -> str:
+        anc = str(raw_anchor or "").strip()
+        if len(anc) < 2 or _VAGUE_ANCHOR_RE.fullmatch(anc):
+            return ""
+        return anc
+
+    dy_anchor = _clean_question_anchor(lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw))
+    dy_tail = (
+        f"关于「{dy_anchor}」，你实际碰到过类似情况吗？"
+        if dy_anchor and len("。".join(dy_parts)) <= 72
+        else ("你平时选这类方案最在意哪一点？" if len("。".join(dy_parts)) <= 76 else "")
+    )
     dy_body = _trim_sentence_boundary(
         "。".join([p.rstrip("。！？!?") for p in dy_parts if p]) + ("。" + dy_tail if dy_tail else "。"),
         100,
@@ -1116,8 +1130,11 @@ def build_publish_copy_pack(
         xhs_paragraphs.append(f"实际反差落在这一处：{lead_contrast.rstrip('。')}。")
     elif third_fact and all(third_fact not in p for p in xhs_paragraphs):
         xhs_paragraphs.append(f"{third_fact.rstrip('。')}。")
-    xhs_anchor = lead_num_tok or sec_kw or top_kw
-    xhs_paragraphs.append(f"把这组「{xhs_anchor}」实拍细节记下来，有不一样的一线情况可以直接在底下补充。")
+    xhs_anchor = _clean_question_anchor(lead_num_tok or sec_kw or top_kw)
+    if xhs_anchor:
+        xhs_paragraphs.append(f"把这组「{xhs_anchor}」实拍细节记下来，有不一样的一线情况可以直接在底下补充。")
+    else:
+        xhs_paragraphs.append("把这组实拍细节记下来，有不一样的一线情况可以直接在底下补充。")
 
     # B 站简介与置顶评论：信息密度优先，零套话
     bili_bits = [clean_hook.rstrip("。")]
@@ -1128,17 +1145,47 @@ def build_publish_copy_pack(
     elif third_fact and third_fact not in "。".join(bili_bits):
         bili_bits.append(third_fact.rstrip("。"))
     bili_desc = "。".join(bili_bits) + "。"
-    bili_anchor = lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw)
-    bili_pinned = f"片里拍到的「{bili_anchor}」，你们平时碰到的是什么版本？评论里直接报数字对比。"
+    bili_anchor = _clean_question_anchor(lead_num_tok or (signals["pain_keywords"][0] if signals["pain_keywords"] else top_kw))
+    bili_pinned = (
+        f"片里拍到的「{bili_anchor}」，你们平时碰到的是什么版本？评论里直接报经历对比。"
+        if bili_anchor
+        else "片里提到的这些一线细节，你们平时碰到的是什么版本？欢迎在评论区交流。"
+    )
 
     tags_dy = f"#{top_kw} #真实记录 #一线实拍" + (f" #{sec_kw}" if sec_kw else "") if track == "creator" else f"#{top_kw} #同城探店 #实体店日常 #真实记录"
     tags_xhs = f"#{top_kw} #真实体验 #实测记录" + (f" #{sec_kw}" if sec_kw else "") if track == "creator" else f"#{top_kw} #本地好店 #实体店实拍 #真实体验"
     tags_bili = f"#{top_kw}" + (f" #{sec_kw}" if sec_kw else "") + " #真实记录 #实测数据 #一线实拍"
 
+    # 合规兜底净化：确保自动生成的发布文案包 0 广告法 MUST 级违禁词
+    sanitized_count = 0
+    try:
+        from compliance_guard import audit_text_line as _audit_copy_line
+    except Exception:
+        _audit_copy_line = None
+
+    def _sanitize_copy_must(text: str) -> str:
+        nonlocal sanitized_count
+        if not text or _audit_copy_line is None:
+            return text
+        res = _audit_copy_line(text)
+        if res.get("has_must"):
+            sanitized_count += 1
+            return str(res.get("suggested_text") or text)
+        return text
+
+    dy_titles = [_sanitize_copy_must(t) for t in dy_titles]
+    xhs_titles = [_sanitize_copy_must(t) for t in xhs_titles]
+    bili_titles = [_sanitize_copy_must(t) for t in bili_titles]
+    dy_body = _sanitize_copy_must(dy_body)
+    xhs_paragraphs = [_sanitize_copy_must(p) for p in xhs_paragraphs]
+    bili_desc = _sanitize_copy_must(bili_desc)
+    bili_pinned = _sanitize_copy_must(bili_pinned)
+
     pack = {
         "attribution_code": attribution_code,
         "preferred_title": dy_titles[0],
-        "preferred_reason": "第一句直接抛出反常识或具体问题，不绕弯子，信息密度最高且正文可直接兑现。",
+        "preferred_reason": "第一句直接抛出反常识或具体问题，不绕弯子，信息集中且正文可直接兑现。",
+        "compliance_must_sanitized": sanitized_count,
         "platforms": {
             "douyin_shipinhao": {"titles": dy_titles, "copy": dy_body, "hashtags": tags_dy, "limit_note": "标题 <=28字，正文 <=100字"},
             "xiaohongshu": {"titles": xhs_titles, "paragraphs": xhs_paragraphs, "hashtags": tags_xhs, "limit_note": "标题 <=20字，分段易收藏"},

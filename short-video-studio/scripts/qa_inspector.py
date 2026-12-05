@@ -388,6 +388,11 @@ def inspect_video(
             _gram_open = (_qa_gram.get("opening") or {}).get("cuts_in_first_3s")
             if _gram_open is not None:
                 pacing["opening_cuts"] = max(0, int(_gram_open))
+    # 与 step4_build_edl.py calm_pacing 保持单一真相口径：非 replica 模式下舒缓节奏允许前 3 秒 ≤1 刀
+    _qa_brief = edl.get("creative_brief_applied") if isinstance(edl.get("creative_brief_applied"), dict) else {}
+    _qa_cmode = str(edl.get("creative_mode") or "editorial").strip().lower()
+    if bool(_qa_brief.get("calm_pacing")) and _qa_cmode != "replica":
+        pacing["opening_cuts"] = min(int(pacing["opening_cuts"]), 1)
     frame_dur = 1.0 / fps
     checks: List[Dict[str, Any]] = []
 
@@ -1160,6 +1165,7 @@ def inspect_video(
             _ALNUM_MIXED_TOKEN_RE,
             _BAD_SUB_HEAD_AUX,
             _CLAUSE_BOUND_SPLIT_RE,
+            _CLAUSE_CONJ_STARTERS,
             _DP_NO_TAIL_CHARS,
             _HYPHEN_ASCII_TOKEN_RE,
             _NUM_UNIT_PRESPLIT_RE,
@@ -1529,6 +1535,7 @@ def inspect_video(
                             and not cur_has_transcript_punct
                             and not any(plain_cur[:-1].endswith(k) for k in _PRON_TAIL_KEEP_PREV)
                             and not plain_nxt.startswith(("的", "嘅", "哋", "们", "自己", "也", "都"))
+                            and not plain_nxt.startswith(_CLAUSE_CONJ_STARTERS)
                         ):
                             issues.append(f"{eid} 句尾误挂下句主语代词「{plain_cur[-1]}」：「{plain_cur}｜{plain_nxt}」")
                         elif (
@@ -1854,6 +1861,14 @@ def inspect_video(
                                     and pos_c < cut_k < nxt_c
                                     and tk[0] not in _BAD_SUB_HEAD_AUX
                                     and tk[-1] not in _BAD_SUB_HEAD_AUX
+                                    and not (
+                                        # 豁免口语顶真修辞（如「做得好｜好在哪里呢」），避免误判为腰斩叠词「好好」
+                                        len(tk) == 2
+                                        and tk[0] == tk[1]
+                                        and plain_cur[-1] == plain_nxt[0]
+                                        and len(plain_nxt) >= 2
+                                        and plain_nxt[1] in "在是的有什哪怎为就也都要能会"
+                                    )
                                 ):
                                     if (
                                         len(tk) >= 3

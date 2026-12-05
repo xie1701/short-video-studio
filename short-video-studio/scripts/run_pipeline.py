@@ -55,6 +55,7 @@ from common import (
     maybe_reexec_in_venv,
     media_duration_sec,
     parse_fps,
+    pick_preferred_audio_stream,
     read_json,
     resolve_workspace_paths,
     run_cmd,
@@ -541,6 +542,7 @@ def _generate_hook_variants(pipeline_dir: Path, count: int) -> Optional[Path]:
     fps_int = DEFAULT_FPS
     orig_timescale = 90000
     has_audio = False
+    pref_a_map: Optional[str] = "0:a:0"
     a_sr, a_ch = 48000, 2
     keyframes: List[float] = []
 
@@ -549,7 +551,7 @@ def _generate_hook_variants(pipeline_dir: Path, count: int) -> Optional[Path]:
             meta = ffprobe_media(final_mp4)
             total_dur = media_duration_sec(meta)
             v_stream = next((s for s in (meta.get("streams") or []) if s.get("codec_type") == "video"), {})
-            a_stream = next((s for s in (meta.get("streams") or []) if s.get("codec_type") == "audio"), None)
+            a_stream, pref_a_map = pick_preferred_audio_stream(meta)
             vid_w = int(v_stream.get("width") or CANVAS_WIDTH)
             vid_h = int(v_stream.get("height") or CANVAS_HEIGHT)
             fps_f = parse_fps(str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "30/1"))
@@ -735,7 +737,7 @@ def _generate_hook_variants(pipeline_dir: Path, count: int) -> Optional[Path]:
                         f"[0:v]scale={zw}:{zh},crop={vid_w}:{vid_h}:{cx_px}:{cy_px},fps={fps_int},format=rgba[bg];"
                         f"[bg][1:v]overlay=0:0,format=yuv420p[v]",
                         "-map", "[v]",
-                        *(["-map", "0:a:0"] if has_audio else []),
+                        *(["-map", pref_a_map or "0:a:0"] if has_audio else []),
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
                         "-pix_fmt", "yuv420p", "-r", str(fps_int),
                         "-video_track_timescale", str(body_timescale),
@@ -754,7 +756,7 @@ def _generate_hook_variants(pipeline_dir: Path, count: int) -> Optional[Path]:
                         f"[0:v]scale={vid_w}:{vid_h},boxblur=luma_radius={blur_l}:chroma_radius={blur_c},fps={fps_int},format=rgba[bg];"
                         f"[bg][1:v]overlay=0:0,format=yuv420p[v]",
                         "-map", "[v]",
-                        *(["-map", "0:a:0"] if has_audio else []),
+                        *(["-map", pref_a_map or "0:a:0"] if has_audio else []),
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
                         "-pix_fmt", "yuv420p", "-r", str(fps_int),
                         "-video_track_timescale", str(body_timescale),
