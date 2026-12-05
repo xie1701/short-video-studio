@@ -3462,7 +3462,9 @@ def run_step4(
 
         target_b_sec = total_dur * broll_target_ratio
         max_b_sec = total_dur * max(broll_band[1], broll_target_ratio)
-        cur_b_sec = sum(seg_durs_est[i] for i in matched if roles[i] == "b_roll")
+        # 必须计入全片所有当前非 a_roll 镜头（含 04b_broll_choice / 导演锁定 B-roll），
+        # 避免仅累加 matched 子集导致严重低估已有 B-roll 占比而贪心吞光中段主讲 A-roll。
+        cur_b_sec = sum(seg_durs_est[i] for i in range(n_segs) if roles[i] != "a_roll")
         protected_tail = next(
             (i for i in reversed(range(n_segs)) if roles[i] == "a_roll" and seg_ends_est[i] >= tail_floor),
             None,

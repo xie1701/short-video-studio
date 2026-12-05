@@ -48,6 +48,7 @@ from common import (  # noqa: E402
     media_duration_sec,
     read_json,
     resolve_audio_stems,
+    sha256_file,
     write_json,
 )
 
@@ -645,6 +646,28 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     (draft_dir / "materials" / "video").mkdir(parents=True, exist_ok=True)
     (draft_dir / "materials" / "audio").mkdir(parents=True, exist_ok=True)
 
+    staged_video_files: set = set()
+    staged_audio_files: set = set()
+    staged_src_by_dst: Dict[Path, Path] = {}
+
+    def _sync_media_file(src_path: Path, dst: Path) -> None:
+        """始终同步最新源媒体至草稿目录，绝不静默跳过已过期的同名旧文件。"""
+        if dst.exists():
+            try:
+                if src_path.resolve() == dst.resolve():
+                    return
+            except Exception:
+                pass
+            try:
+                src_st = src_path.stat()
+                dst_st = dst.stat()
+                if src_st.st_size == dst_st.st_size and sha256_file(src_path) == sha256_file(dst):
+                    return
+            except Exception:
+                pass
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_path, dst)
+
     root_uuid = _uid()
     total_sec = float(edl.get("total_duration_sec") or 0.0)
 
@@ -666,8 +689,9 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
                 cand_name = f"{src_path.stem}_{len(media_seen) + 1}{src_path.suffix}"
             used_dst_names.add(cand_name)
             dst = draft_dir / "materials" / "video" / cand_name
-            if not dst.exists():
-                shutil.copy2(src_path, dst)
+            _sync_media_file(src_path, dst)
+            staged_video_files.add(dst.name)
+            staged_src_by_dst[dst] = src_path
             media_seen[src_key] = cand_name
         if src_key not in media_phys_dur_us:
             phys_sec = 0.0
@@ -788,13 +812,16 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
                 ov_used_names.add(cand_name)
                 dst_m = res_motion_dir / cand_name
                 dst_o = res_overlays_dir / cand_name
-                if not dst_m.exists():
-                    shutil.copy2(ov_src, dst_m)
-                if not dst_o.exists():
+                _sync_media_file(ov_src, dst_m)
+                if dst_o.exists():
                     try:
-                        dst_o.hardlink_to(dst_m)
-                    except OSError:
-                        shutil.copy2(dst_m, dst_o)
+                        dst_o.unlink()
+                    except Exception:
+                        pass
+                try:
+                    dst_o.hardlink_to(dst_m)
+                except OSError:
+                    shutil.copy2(dst_m, dst_o)
                 ov_seen[ov_key] = cand_name
             if ov_key not in ov_phys_dur_us:
                 phys_s = 0.0
@@ -988,12 +1015,41 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
         if not p.is_file():
             continue
         dst = draft_dir / "materials" / "audio" / p.name
-        if not dst.exists():
-            shutil.copy2(p, dst)
+        _sync_media_file(p, dst)
+        staged_audio_files.add(dst.name)
+        staged_src_by_dst[dst] = p
         dur = max(0.1, total_sec)
         mat = build_audio_material(dst, dur, root_uuid, p.stem, cat)
         audios.append(mat)
         audio_tracks.append([build_audio_segment(mat["id"], dur, 0.0, 1.0)])
+
+    # 清理草稿目录中不再被引用的历史残留媒体，并校验全部已同步媒体的完整性与新鲜度
+    removed_orphans = 0
+    for mat_sub, keep_names in (
+        (draft_dir / "materials" / "video", staged_video_files),
+        (draft_dir / "materials" / "audio", staged_audio_files),
+    ):
+        if not mat_sub.is_dir():
+            continue
+        for existing in list(mat_sub.iterdir()):
+            if existing.is_file() and existing.name not in keep_names:
+                try:
+                    existing.unlink()
+                    removed_orphans += 1
+                except Exception:
+                    pass
+
+    missing_media = 0
+    stale_media = 0
+    for dst_p, src_p in staged_src_by_dst.items():
+        if not dst_p.is_file():
+            missing_media += 1
+            continue
+        try:
+            if dst_p.stat().st_size != src_p.stat().st_size:
+                stale_media += 1
+        except Exception:
+            stale_media += 1
 
     tracks: List[Dict[str, Any]] = []
     # 严格按 render_index 升序铺轨：主视频底图(0) -> 人后展示字/花字(10) -> 前景抠像叠加人像视频(20) -> 常规前景文字/字幕(30) -> 音频轨
@@ -1198,6 +1254,13 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
             "audio_tracks": len(audios),
         },
         "source_font_family": sub_spec.get("source_font_family") or sub_spec.get("font_family"),
+        "media_integrity": {
+            "video_files": len(staged_video_files),
+            "audio_files": len(staged_audio_files),
+            "missing_media": missing_media,
+            "stale_media": stale_media,
+            "removed_orphans": removed_orphans,
+        },
         "message": export_msg,
     }
     write_json(pipeline_dir / "jianying_native_status.json", status)

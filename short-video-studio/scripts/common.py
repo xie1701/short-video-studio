@@ -741,6 +741,54 @@ def ffprobe_media(media_path: Path) -> Dict[str, Any]:
     return json.loads(_probe_media_json(str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
 
 
+_UNSUPPORTED_SPATIAL_AUDIO_MARKERS = ("apac", "apple_apac")
+_PREFERRED_STANDARD_AUDIO_CODECS = ("aac", "pcm", "mp3", "alac", "flac", "opus", "vorbis")
+
+
+def is_unsupported_spatial_audio_stream(stream: Dict[str, Any]) -> bool:
+    """判定是否为 FFmpeg 默认不可正常解码的专有空间音频流（如 iPhone 录制的 Apple APAC）。"""
+    if not isinstance(stream, dict):
+        return False
+    codec = str(stream.get("codec_name") or "").strip().lower()
+    tag = str(stream.get("codec_tag_string") or "").strip().lower()
+    profile = str(stream.get("profile") or "").strip().lower()
+    return any(m in codec or m in tag or m in profile for m in _UNSUPPORTED_SPATIAL_AUDIO_MARKERS)
+
+
+def pick_preferred_audio_stream(meta: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """挑选首个可被 FFmpeg 正常解码的标准音频流，自动绕开 Apple APAC 空间音频流。
+
+    返回 ``(stream_dict, ffmpeg_map_spec)``，例如单音轨文件返回 ``(s, "0:a:0")``；
+    iPhone 16 Pro 双音轨（``0:a:0`` 为 ``apple_apac``，``0:a:1`` 为双声道 AAC）返回 ``(s1, "0:a:1")``。
+    无音频流时返回 ``(None, None)``。
+    """
+    if not isinstance(meta, dict):
+        return None, None
+    audio_streams: List[Tuple[int, Dict[str, Any]]] = []
+    for s in (meta.get("streams") or []):
+        if isinstance(s, dict) and s.get("codec_type") == "audio":
+            audio_streams.append((len(audio_streams), s))
+    if not audio_streams:
+        return None, None
+    if len(audio_streams) == 1:
+        return audio_streams[0][1], "0:a:0"
+
+    decodable = [(idx, s) for idx, s in audio_streams if not is_unsupported_spatial_audio_stream(s)]
+    if not decodable:
+        return audio_streams[0][1], "0:a:0"
+
+    def _rank(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, int]:
+        idx, s = item
+        codec = str(s.get("codec_name") or "").strip().lower()
+        ch = int(s.get("channels") or 0)
+        is_std = 0 if any(codec.startswith(p) for p in _PREFERRED_STANDARD_AUDIO_CODECS) else 1
+        is_stereo_or_mono = 0 if (1 <= ch <= 2) else 1
+        return (is_std, is_stereo_or_mono, idx)
+
+    best_idx, best_s = min(decodable, key=_rank)
+    return best_s, f"0:a:{best_idx}"
+
+
 def media_duration_sec(meta: Dict[str, Any]) -> float:
     """从 `ffprobe_media()` 的原始返回里取时长（秒）。
 
@@ -753,14 +801,14 @@ def media_duration_sec(meta: Dict[str, Any]) -> float:
     if not isinstance(meta, dict):
         return 0.0
     streams = meta.get("streams") or []
-    v_dur = a_dur = None
+    v_dur = None
     for s in streams:
         if not isinstance(s, dict):
             continue
         if s.get("codec_type") == "video" and v_dur is None:
             v_dur = s.get("duration")
-        elif s.get("codec_type") == "audio" and a_dur is None:
-            a_dur = s.get("duration")
+    pref_a, _ = pick_preferred_audio_stream(meta)
+    a_dur = pref_a.get("duration") if isinstance(pref_a, dict) else None
     fmt = meta.get("format") or {}
     for cand in (fmt.get("duration"), v_dur, a_dur):
         try:

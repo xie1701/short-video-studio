@@ -284,6 +284,12 @@ python3 scripts/inventory_media.py --input-dir <原素材目录> --output <项�
   - 随主技能分发 `subskills/audio-tools/README.md`（包含 `audio-mixing` 多轨混音、`sfx-sources` 免版权音效检索、`procedural-audio` 离线程序化声音），全仓短视频成片统一对齐 `-14.0 ±1.5 LUFS`、真峰值 `≤ -0.5 dBTP` 硬门禁（母带 WAV 预留 `≤ -1.7 dBTP` 防 AAC 真峰回抬）。
 - **片尾防断尾收口与台词五格体检（`scripts/ending_plan.py`）**：现成素材末句常停在半截事实上。`step6` 自动执行三件事：① 评估末三句落 `closed` / `soft` / `none` 三档并原样引出未说完的末句；② 确实未收住且未传 `--no-flower-text` 时，在片尾挂 1.4–2.2 秒克制转化尾卡（用账号店名、城市、主打服务填实，不写“点赞关注”空话，标记 `deviation_from_style_source: true` 可删）；③ 对照五格结构（开篇钩子 / 细节展示 / 人格化表达 / 价值说明 / 转化指令）点名缺格，并将三句候选收尾词写入 `09_publish_copy_pack.md` 供下次拍摄参考。`qa_inspector.py` 同步校验 `ending_complete`（`PASS / WARN / FAIL`）。
 - **合规门禁与诚实基线**：`scripts/compliance_guard.py` 拦截广告法 `must` 级违禁词（排除「最近/最后/最怕/第一口」零误杀），配音模式温和改写，**真人口播模式整句弃用并留痕**（禁止仅改字幕遮掩原声）；`warn` 级支持账号 `compliance_whitelist.json` 凭证核销。未导入真实客户记录时诚实声明「未经真实顾客提问验证」；复盘样本不足前绝不盲调参数。
+- **iPhone 杜比视界 Profile 8.4 原生还原、APAC 音轨绕过与实拍防串音硬护栏（2026-12-05 实战回灌）**：
+  - **杜比视界（DOVI Profile 8.4 / HLG + RPU）**：`step1_normalize.py` 自动探测视频流 Dolby Vision 元数据；macOS 优先按源码哈希按需编译内置 `scripts/avf_dovi_to_sdr.swift`（缓存至 `~/.short-video-studio/bin/`，零仓库二进制污染），走 Apple AVFoundation / ColorSync 10-bit SDR BT.709 解码并内置 **5 帧 RPU 预热**防首帧闪色，根治静态 HLG LUT 吹爆人物肤色发白问题；非 macOS 自动优雅降级至 `zscale + tonemap=bt2390`（可设 `SVS_DISABLE_AVF_DOVI=1` 强制走降级路径）。
+  - **Apple APAC 空间音轨绕过**：`common.pick_preferred_audio_stream(meta)` 自动跳过 iPhone 录制的 `apple_apac` 专有空间音轨并优先选择标准双声道 AAC/PCM 流，`inventory_media.py`、`step1_normalize.py`、`run_pipeline.py` 全链路复用。
+  - **B-roll 现场人声闲聊拦截**：`step8_mix_audio.py` 先尊重 `00_visual_index.json` / EDL 的 `talking_face_detected=true` 与 `has_usable_nat_sound=false` 禁混标记，再由 `assess_nat_sound_quality()` 结合 300–3400Hz 语音频带集中度与 2–8Hz 音节包络调制识别背景人声对话（`speech_chatter_detected`）拦截防串音；视觉建库阶段亦建议扫出 `talking_face_detected=true` 片段，防止漏掉被文件名掩盖的现场口播素材。
+  - **剪映原生草稿防旧媒体残留**：`export_jianying_native.py` 导出时比对源文件大小与 SHA-256 强制覆盖过期同名素材、清理不再被引用的历史残留文件，并在 `jianying_native_status.json` 记录 `media_integrity`（`missing_media` / `stale_media` / `removed_orphans`）。
+  - **发布文案零 MUST 与节奏口径统一**：`step9_title_cover.py` 对自动生成的 `09_publish_copy_pack.md/.json` 接入 `compliance_guard` 兜底净化并过滤空泛时间/虚词锚点；`step4_build_edl.py` L3465 补全统计全片所有非 A-roll 时长防贪心吞主讲；`qa_inspector.py` 与 `step4` 共享 `calm_pacing` 前 3 秒刀数口径与动宾代词/顶真豁免边界。
 
 ---
 

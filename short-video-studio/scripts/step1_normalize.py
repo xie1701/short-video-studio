@@ -14,10 +14,13 @@ v6 升级：
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
 import sys
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -51,6 +54,7 @@ from common import (
     map_norm_bbox_to_crop,
     maybe_reexec_in_venv,
     parse_video_stream_geometry,
+    pick_preferred_audio_stream,
     read_json,
     read_wav_as_48k_stereo,
     rescue_stereo_channels,
@@ -60,6 +64,10 @@ from common import (
 )
 
 CST_LUT_DIR = ASSETS_DIR / "luts" / "cst"
+AVF_DOVI_SWIFT_PATH = SCRIPTS_ROOT / "avf_dovi_to_sdr.swift"
+_AVF_DOVI_COMPILE_LOCK = threading.Lock()
+_AVF_DOVI_BIN_CACHE: Optional[Path] = None
+_AVF_DOVI_TRIED = False
 
 # 标准相机 Log / HLG -> 内置 CC0 Camera CST .cube 映射
 CST_PROFILE_FILES: Dict[str, str] = {
@@ -349,6 +357,86 @@ def _bt709_encode_args(bit_depth: int = 8) -> List[str]:
     return list(BT709_FFMPEG_ARGS)
 
 
+def detect_dolby_vision(meta: Dict[str, Any]) -> bool:
+    """识别视频流是否携带 Dolby Vision (Profile 8.4/5/8.1 等) 或 Apple HLG HDR 元数据/标签。"""
+    if not isinstance(meta, dict):
+        return False
+    v_stream = next(
+        (s for s in (meta.get("streams") or []) if isinstance(s, dict) and s.get("codec_type") == "video"),
+        None,
+    )
+    if not isinstance(v_stream, dict):
+        return False
+    tag = str(v_stream.get("codec_tag_string") or "").strip().lower()
+    if tag in {"dvh1", "dvhe", "dva1", "dvav"}:
+        return True
+    has_amve = False
+    for sd in (v_stream.get("side_data_list") or []):
+        if not isinstance(sd, dict):
+            continue
+        sd_type = str(sd.get("side_data_type") or "").strip().lower()
+        if "dovi" in sd_type or "dolby vision" in sd_type or "dv_profile" in sd:
+            return True
+        if "ambient viewing environment" in sd_type:
+            has_amve = True
+    # 兜底覆盖被 ffmpeg -c copy 预切剥离 DOVI side_data、但保留 Apple HLG(arib-std-b67 + amve/Apple make) 的素材
+    trc = str(v_stream.get("color_transfer") or "").strip().lower()
+    if "arib-std-b67" in trc:
+        fmt_tags = (meta.get("format") or {}).get("tags") or {}
+        make_val = str(fmt_tags.get("com.apple.quicktime.make") or fmt_tags.get("make") or "").strip().lower()
+        if has_amve or make_val == "apple":
+            return True
+    return False
+
+
+def _ensure_avf_dovi_binary() -> Optional[Path]:
+    """macOS 下按源码哈希按需编译原生 AVFoundation 杜比视界解码器到用户缓存目录；非 macOS 返回 None。"""
+    global _AVF_DOVI_BIN_CACHE, _AVF_DOVI_TRIED
+    if sys.platform != "darwin" or os.environ.get("SVS_DISABLE_AVF_DOVI", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if _AVF_DOVI_BIN_CACHE is not None and _AVF_DOVI_BIN_CACHE.is_file():
+        return _AVF_DOVI_BIN_CACHE
+    with _AVF_DOVI_COMPILE_LOCK:
+        if _AVF_DOVI_BIN_CACHE is not None and _AVF_DOVI_BIN_CACHE.is_file():
+            return _AVF_DOVI_BIN_CACHE
+        if _AVF_DOVI_TRIED:
+            return None
+        _AVF_DOVI_TRIED = True
+        if not AVF_DOVI_SWIFT_PATH.is_file():
+            return None
+        swiftc = find_bin("swiftc")
+        if not swiftc:
+            return None
+        try:
+            src_hash = hashlib.sha256(AVF_DOVI_SWIFT_PATH.read_bytes()).hexdigest()[:12]
+        except Exception:
+            return None
+        cache_dirs = [
+            Path.home() / ".short-video-studio" / "bin",
+            Path(tempfile.gettempdir()) / "svs_bin",
+        ]
+        for cdir in cache_dirs:
+            try:
+                cdir.mkdir(parents=True, exist_ok=True)
+                target = cdir / f"avf_dovi_to_sdr_{src_hash}"
+                if target.is_file() and os.access(target, os.X_OK):
+                    _AVF_DOVI_BIN_CACHE = target
+                    return target
+                tmp_out = cdir / f".avf_dovi_to_sdr_{src_hash}.{os.getpid()}.{threading.get_ident()}.tmp"
+                res = run_cmd([swiftc, "-O", str(AVF_DOVI_SWIFT_PATH), "-o", str(tmp_out)], check=False)
+                if res.returncode == 0 and tmp_out.is_file():
+                    os.replace(tmp_out, target)
+                    _AVF_DOVI_BIN_CACHE = target
+                    return target
+                try:
+                    tmp_out.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            except Exception:
+                continue
+        return None
+
+
 def build_normalize_vf_chain(
     crop_tx: Dict[str, Any],
     *,
@@ -357,6 +445,8 @@ def build_normalize_vf_chain(
     bit_depth: int = 8,
     cst_dir: Optional[Path] = None,
     prefer_bt2390: bool = True,
+    is_dolby_vision: bool = False,
+    use_avf_dovi: bool = False,
 ) -> Dict[str, Any]:
     """构建 Step 1 完整色彩管理 + 高位深中间管线 + 缩放裁切 + 封装滤镜链。"""
     eff_bit_depth = 10 if int(bit_depth) == 10 else 8
@@ -370,7 +460,17 @@ def build_normalize_vf_chain(
     intermediate_bit_depth = 10
     color_prefix = "format=yuv420p10le,"
 
-    if canon_log in _NON_HLG_CAMERA_LOGS:
+    if is_dolby_vision and use_avf_dovi:
+        # macOS 原生 AVFoundation 已解析 Dolby Vision RPU -> 10-bit SDR BT.709，滤镜链仅保持 10-bit 直通
+        color_prefix = "format=yuv420p10le,"
+        cst_method = "avf_dovi_sdr"
+        hdr_tonemapped = True
+    elif is_dolby_vision:
+        # 非 macOS 或 AVF 不可用降级：避开静态 3.60x HLG LUT 吹爆人物肤色，优先走 zscale + tonemap=bt2390
+        color_prefix = _build_hdr_prefix(prefer_bt2390=prefer_bt2390)
+        cst_method = "dovi_zscale_tonemap" if ffmpeg_has_filter("zscale") else "dovi_colorspace_fallback"
+        hdr_tonemapped = bool(ffmpeg_has_filter("zscale"))
+    elif canon_log in _NON_HLG_CAMERA_LOGS:
         # 显式相机 Log 优先走内置白皮书 Camera CST .cube（32-bit 浮点 RGB 喂给四面体 lut3d，按 BT.709 矩阵回 10-bit YUV）
         if cst_lut is not None and has_lut3d:
             esc = _escape_ffmpeg_filter_path(cst_lut)
@@ -418,6 +518,7 @@ def build_normalize_vf_chain(
         "cst_lut_applied": cst_lut_applied,
         "cst_method": cst_method,
         "hdr_tonemapped": hdr_tonemapped,
+        "is_dolby_vision": bool(is_dolby_vision),
         "intermediate_bit_depth": intermediate_bit_depth,
         "output_bit_depth": eff_bit_depth,
     }
@@ -471,7 +572,7 @@ def normalize_single_media(
     meta = ffprobe_media(src)
     streams = meta.get("streams", [])
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    a_stream, audio_map = pick_preferred_audio_stream(meta)
     if not v_stream:
         raise ValueError(f"文件不含视频流: {src}")
 
@@ -486,6 +587,7 @@ def normalize_single_media(
 
     vh = detect_vfr_hdr(meta)
     r_fps, is_vfr, was_hdr = vh["r_fps"], vh["is_vfr"], vh["was_hdr"]
+    is_dolby_vision = detect_dolby_vision(meta)
     log_profile = detect_camera_log_profile(meta, vh=vh, src=src, shot_meta=shot_meta)
     color_transfer = vh["color_transfer"] or "unknown"
     color_primaries = vh["color_primaries"] or "unknown"
@@ -494,6 +596,8 @@ def normalize_single_media(
     out_mp4 = out_dir / f"{stem}.mp4"
     out_wav = out_dir / f"{stem}.wav"
     has_audio = a_stream is not None
+    avf_dovi_bin = _ensure_avf_dovi_binary() if is_dolby_vision else None
+    use_avf_dovi = bool(is_dolby_vision and avf_dovi_bin is not None)
 
     vf_plan = build_normalize_vf_chain(
         crop_tx,
@@ -502,18 +606,22 @@ def normalize_single_media(
         bit_depth=eff_bit_depth,
         cst_dir=cst_dir,
         prefer_bt2390=True,
+        is_dolby_vision=is_dolby_vision,
+        use_avf_dovi=use_avf_dovi,
     )
     vf_chain = vf_plan["vf_chain"]
     bt709_tail = vf_plan["bt709_tail"]
     encode_color_args = _bt709_encode_args(eff_bit_depth)
 
-    # 跨项目共享缓存硬链接复用：相同原素材+相同裁切/色彩/位深方案零重复转码、零额外占盘
+    # 跨项目共享缓存硬链接复用：相同原素材+相同裁切/色彩/位深/音轨方案零重复转码、零额外占盘
     fp_sig: Optional[str] = None
     cache_mp4: Optional[Path] = None
     cache_wav: Optional[Path] = None
     reused_from_cache = False
     if shared_norm_cache is not None:
-        fp_sig = fast_media_fingerprint(src, salt=f"v4|{eff_bit_depth}bit|{vf_chain}|{int(has_audio)}")
+        dovi_tag = f"avf" if use_avf_dovi else ("dovi" if is_dolby_vision else "std")
+        aud_tag = audio_map or "none"
+        fp_sig = fast_media_fingerprint(src, salt=f"v5|{dovi_tag}|{aud_tag}|{eff_bit_depth}bit|{vf_chain}|{int(has_audio)}")
         cache_mp4 = shared_norm_cache / f"{fp_sig}.mp4"
         cache_wav = shared_norm_cache / f"{fp_sig}.wav"
         if cache_mp4.is_file() and (not has_audio or cache_wav.is_file()):
@@ -522,10 +630,21 @@ def normalize_single_media(
                 _hardlink_or_symlink(cache_wav, out_wav)
             reused_from_cache = True
 
-    def _build_norm_cmd(vf_str: str, include_wav: bool, color_args: Optional[List[str]] = None) -> List[str]:
+    def _build_norm_cmd(
+        vf_str: str,
+        include_wav: bool,
+        color_args: Optional[List[str]] = None,
+        video_src: Optional[Path] = None,
+    ) -> List[str]:
+        v_in = video_src if video_src is not None else src
         cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(src),
+            "-i", str(v_in),
+        ]
+        separate_audio_input = include_wav and (video_src is not None)
+        if separate_audio_input:
+            cmd.extend(["-i", str(src)])
+        cmd.extend([
             "-map", "0:v:0",
             "-vf", vf_str,
             "-an",
@@ -533,10 +652,13 @@ def normalize_single_media(
             "-r", str(DEFAULT_FPS),
             "-c:v", "libx264", *(color_args if color_args is not None else encode_color_args), "-preset", "fast", "-crf", "18",
             str(out_mp4),
-        ]
+        ])
         if include_wav:
+            a_spec = audio_map or "0:a:0"
+            if separate_audio_input and a_spec.startswith("0:"):
+                a_spec = "1:" + a_spec[2:]
             cmd.extend([
-                "-map", "0:a:0",
+                "-map", a_spec,
                 "-vn", "-af", "aresample=async=1:first_pts=0",
                 "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
                 str(out_wav),
@@ -550,7 +672,31 @@ def normalize_single_media(
     stereo_diag = "ok"
 
     if not reused_from_cache:
-        res = run_cmd(_build_norm_cmd(vf_chain, has_audio), check=False)
+        res = None
+        if use_avf_dovi and avf_dovi_bin is not None:
+            with tempfile.TemporaryDirectory(prefix="svs_avf_dovi_") as avf_td:
+                avf_sdr_mov = Path(avf_td) / "dovi_sdr.mov"
+                avf_res = run_cmd([str(avf_dovi_bin), str(src), str(avf_sdr_mov)], check=False)
+                if avf_res.returncode == 0 and avf_sdr_mov.is_file() and avf_sdr_mov.stat().st_size > 0:
+                    res = run_cmd(_build_norm_cmd(vf_chain, has_audio, video_src=avf_sdr_mov), check=False)
+                else:
+                    # AVF 失败时立即自动切回跨平台杜比视界 zscale/tonemap 链路
+                    fb_dovi_plan = build_normalize_vf_chain(
+                        crop_tx,
+                        was_hdr=was_hdr,
+                        log_profile=log_profile,
+                        bit_depth=eff_bit_depth,
+                        cst_dir=cst_dir,
+                        prefer_bt2390=True,
+                        is_dolby_vision=True,
+                        use_avf_dovi=False,
+                    )
+                    vf_chain = fb_dovi_plan["vf_chain"]
+                    cst_method = str(fb_dovi_plan["cst_method"])
+                    hdr_tonemapped = bool(fb_dovi_plan["hdr_tonemapped"])
+                    res = run_cmd(_build_norm_cmd(vf_chain, has_audio), check=False)
+        else:
+            res = run_cmd(_build_norm_cmd(vf_chain, has_audio), check=False)
         if res.returncode != 0:
             # 分级安全降级（兼容 FFmpeg 9.0.2 不同 tonemap/zscale/lut3d 编译组合），绝不崩溃
             plain_10_vf = (
@@ -669,6 +815,7 @@ def normalize_single_media(
         "crop_transform": crop_tx,
         "was_vfr": is_vfr,
         "was_hdr": was_hdr,
+        "is_dolby_vision": is_dolby_vision,
         "hdr_tonemapped": hdr_tonemapped,
         "source_log_profile": log_profile,
         "cst_lut_applied": cst_lut_applied,
@@ -676,6 +823,7 @@ def normalize_single_media(
         "intermediate_bit_depth": intermediate_bit_depth,
         "output_bit_depth": eff_bit_depth,
         "stereo_diag": stereo_diag,
+        "audio_stream_map": audio_map,
         "source_color_transfer": color_transfer,
         "source_color_primaries": color_primaries,
         "original_r_fps": round(r_fps, 2),
@@ -804,8 +952,7 @@ def normalize_audio_only(
         raise RuntimeError("未找到 ffmpeg。")
 
     meta = ffprobe_media(src)
-    streams = meta.get("streams", [])
-    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    a_stream, audio_map = pick_preferred_audio_stream(meta)
     if not a_stream:
         raise ValueError(f"独立音频文件不含有效音轨: {src}")
 
@@ -815,7 +962,7 @@ def normalize_audio_only(
     cache_wav: Optional[Path] = None
     reused_from_cache = False
     if shared_norm_cache is not None:
-        fp_sig = fast_media_fingerprint(src, salt="audio_v1|48k_stereo")
+        fp_sig = fast_media_fingerprint(src, salt=f"audio_v2|48k_stereo|{audio_map or '0:a:0'}")
         cache_wav = shared_norm_cache / f"{fp_sig}.wav"
         if cache_wav.is_file():
             _hardlink_or_symlink(cache_wav, out_wav)
@@ -826,6 +973,7 @@ def normalize_audio_only(
         run_cmd([
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(src),
+            "-map", audio_map or "0:a:0",
             "-vn", "-af", "aresample=async=1:first_pts=0",
             "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
             str(out_wav),
