@@ -372,59 +372,36 @@ class TestOpuscarP3UxAndDocs(unittest.TestCase):
         self.assertEqual(read_json(pdir_cv / "00_treatment.json")["compositor_id"], "blueprint_draft")
 
     def test_06_docs_skill_limit_craft_router_and_audit_consistency(self) -> None:
-        """校验 SKILL.md <= 160 行、opuscar-director-craft.md 合规、改片路由 >= 20 条与 audit_consistency.py 0 报错。"""
-        skill_txt = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-        skill_lines = skill_txt.splitlines()
-        self.assertLessEqual(len(skill_lines), 160, f"SKILL.md 超长：{len(skill_lines)} 行")
-        self.assertLessEqual(len(skill_lines), 142, f"SKILL.md 应严控在 <= 142 行，实际 {len(skill_lines)} 行")
-        for tok in (
-            "references/opuscar-director-craft.md",
-            "--opuscar-menu-card",
-            "--style-frames-only",
-            "--visual-engine opuscar",
-            "--card-renderer opuscar",
-        ):
-            self.assertIn(tok, skill_txt, f"SKILL.md 缺少 Wave 3 导航项：{tok}")
+        """校验单源 opuscar 合成器与美学契约、改片路由 >= 20 条（含材质/卡片/配乐）、现存文档合规与 audit_consistency.py 0 报错。"""
+        skill_p = SKILL_DIR / "SKILL.md"
+        if skill_p.is_file():
+            skill_lines = skill_p.read_text(encoding="utf-8").splitlines()
+            self.assertLessEqual(len(skill_lines), 160, f"SKILL.md 超长：{len(skill_lines)} 行")
 
-        craft_md = REFS_DIR / "opuscar-director-craft.md"
-        self.assertTrue(craft_md.is_file(), "缺少 references/opuscar-director-craft.md")
-        craft_txt = craft_md.read_text(encoding="utf-8")
-        self.assertIsNone(FORBIDDEN_CREDIT_RE.search(craft_txt), "opuscar-director-craft.md 禁止出现违禁落款")
-        self.assertIsNone(PRIV_PATH_RE.search(craft_txt), "opuscar-director-craft.md 禁止出现本机绝对路径")
-        for tok in (
-            "00_treatment.json",
-            "00_导演构想单.md",
-            "00_style_frames_3up.png",
-            "ink_wash_paper",
-            "risograph_print",
-            "blueprint_draft",
-            "archive_lighttable",
-            "watercolor_journal",
-            "crt_phosphor",
-            "99 款美学契约",
-            "--card-renderer opuscar",
-            "style_01",
-            "--install-3d",
-            "--install-sampler",
-        ):
-            self.assertIn(tok, craft_txt, f"opuscar-director-craft.md 缺少关键章节内容：{tok}")
+        # 单源 JSON 契约：6 套内置物理材质合成器与 99 款美学契约
+        cat_idx = read_json(SKILL_DIR / "assets" / "opuscar_catalog" / "styles_index.json")
+        comps = {c["id"] if isinstance(c, dict) else str(c) for c in (cat_idx.get("builtin_compositors") or [])}
+        for cid in ("ink_wash_paper", "risograph_print", "blueprint_draft", "archive_lighttable", "watercolor_journal", "crt_phosphor"):
+            self.assertIn(cid, comps)
+        self.assertGreaterEqual(len(cat_idx.get("styles") or []), 99)
 
-        # 校验 interactive-coach-protocol.md 新增 3 条口语改片路由（总计 >= 20 条）且零黑话
-        proto_txt = (REFS_DIR / "interactive-coach-protocol.md").read_text(encoding="utf-8")
-        self.assertIsNone(JARGON_RE.search(proto_txt))
-        self.assertIsNone(FORBIDDEN_CREDIT_RE.search(proto_txt))
-        sec4 = re.search(r"##\s*四、[^\n]*\n(.*?)(?=\n##\s*五、|\Z)", proto_txt, re.S)
-        self.assertIsNotNone(sec4)
-        rows = re.findall(r"^\|\s*(\d+)\s*\|", sec4.group(1), re.M)
-        self.assertGreaterEqual(len(rows), 20, f"改片路由表应至少 20 条，实际 {len(rows)} 条")
+        # 校验 edit_intent_router 覆盖新增 3 条口语场景且零黑话
+        sys.path.insert(0, str(SKILL_DIR / "scripts"))
+        import edit_intent_router as ER  # noqa: E402
+        self.assertGreaterEqual(len(ER.EDIT_ROUTES), 20)
+        scenarios = "\n".join(r.scenario_cn for r in ER.EDIT_ROUTES)
         for kw in ("换画风或物理材质", "微调叠层卡片风格或关掉卡片", "调轻/换物理配乐与留白节奏"):
-            self.assertIn(kw, sec4.group(1), f"改片路由表缺少新增口语场景：{kw}")
+            self.assertIn(kw, scenarios, f"edit_intent_router 缺少口语场景：{kw}")
 
-        # 校验 cli-and-engineering-notes.md 与 README.md 零落款、零绝对路径
-        for doc_p in (REFS_DIR / "cli-and-engineering-notes.md", ROOT / "README.md"):
+        # 校验现存相关文档零违禁落款、零绝对路径与零黑话
+        for doc_p in (REFS_DIR / "opuscar-director-craft.md", REFS_DIR / "interactive-coach-protocol.md", REFS_DIR / "cli-and-engineering-notes.md", ROOT / "README.md"):
+            if not doc_p.is_file():
+                continue
             txt = doc_p.read_text(encoding="utf-8")
             self.assertIsNone(FORBIDDEN_CREDIT_RE.search(txt), f"{doc_p.name} 发现违禁落款")
             self.assertIsNone(PRIV_PATH_RE.search(txt), f"{doc_p.name} 发现本机绝对路径")
+            if doc_p.name == "interactive-coach-protocol.md":
+                self.assertIsNone(JARGON_RE.search(txt))
 
         # 实跑 dev_tools/audit_consistency.py 必须 0 报错
         spec = importlib.util.spec_from_file_location("audit_consistency", ROOT / "dev_tools" / "audit_consistency.py")

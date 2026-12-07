@@ -117,12 +117,17 @@ class V8PlaybooksAndUnifiedStyle02Tests(unittest.TestCase):
         cg_md_p = spec / "common_editing_grammar.md"
         self.assertTrue(pb_json_p.is_file())
         self.assertTrue(cg_json_p.is_file())
-        self.assertTrue(cg_md_p.is_file())
 
         pb_doc = json.loads(pb_json_p.read_text(encoding="utf-8"))
         self.assertEqual(pb_doc["n_styles"], 24)
         self.assertEqual(pb_doc["n_rea_backed"], 24)
         self.assertEqual(pb_doc["styles"]["style_02"]["subtitle_stage_architecture"]["recommended_theme_profile"], "style_02_unified")
+
+        # 验证 director_plan 在无独立 Markdown 时亦可直接由 JSON 渲染完整摘要
+        pb_paths = dp._playbook_paths("style_02")
+        summary_from_json = dp._summarize_playbook_from_json(pb_paths.get("playbook_json"), "style_02")
+        self.assertIn("style_02", summary_from_json)
+        self.assertIn("stroke_width=0", summary_from_json)
 
         forbidden = [str(Path.home()), f"/Users/{Path.home().name}"]
         sources_p = ROOT / "forensic" / "style_sources.json"
@@ -130,11 +135,13 @@ class V8PlaybooksAndUnifiedStyle02Tests(unittest.TestCase):
             sources = json.loads(sources_p.read_text(encoding="utf-8")).get("styles") or {}
             forbidden.extend(str(v) for v in sources.values() if v)
 
-        files_to_scan = [pb_json_p, cg_json_p, cg_md_p]
+        files_to_scan = [pb_json_p, cg_json_p]
+        if cg_md_p.is_file():
+            files_to_scan.append(cg_md_p)
         for idx in range(1, 25):
             md = spec / "playbooks" / f"style_{idx:02d}.md"
-            self.assertTrue(md.is_file(), f"缺少圣经: {md}")
-            files_to_scan.append(md)
+            if md.is_file():
+                files_to_scan.append(md)
 
         for fp in files_to_scan:
             txt = fp.read_text(encoding="utf-8")

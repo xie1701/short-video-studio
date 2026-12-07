@@ -254,10 +254,56 @@ def _playbook_paths(style_id: str) -> Dict[str, Optional[Path]]:
     spectrum_dir = scripts_dir.parent / "assets" / "style_spectrum"
     pb = spectrum_dir / "playbooks" / f"{style_id}.md"
     cg = spectrum_dir / "common_editing_grammar.md"
+    pb_json = spectrum_dir / "style_playbooks.json"
+    cg_json = spectrum_dir / "common_editing_grammar.json"
     return {
         "playbook": pb if pb.is_file() else None,
         "common_grammar": cg if cg.is_file() else None,
+        "playbook_json": pb_json if pb_json.is_file() else None,
+        "common_grammar_json": cg_json if cg_json.is_file() else None,
     }
+
+
+def _summarize_playbook_from_json(pb_json_path: Optional[Path], style_id: str) -> str:
+    """当独立 Markdown 圣经文件不存在时，直接从单源 style_playbooks.json 提取结构化圣经摘要。"""
+    if pb_json_path is None or not pb_json_path.is_file():
+        return f"（未找到 {style_id} 独立圣经或 JSON 真值）"
+    try:
+        doc = json.loads(pb_json_path.read_text(encoding="utf-8"))
+        entry = (doc.get("styles") or {}).get(style_id)
+        if not isinstance(entry, dict):
+            return f"（style_playbooks.json 中未找到 {style_id}）"
+        typo = entry.get("typography_and_palette") or {}
+        edit = entry.get("editing_and_broll_rhythm") or {}
+        pkg = entry.get("packaging_and_visual_grammar") or {}
+        aud = entry.get("audio_and_sfx_design") or {}
+        lines = [
+            f"- 风格定位：`{style_id}` ({entry.get('label_cn', '')}) | 原型 `{entry.get('archetype_id', '')}`",
+            f"- 字体与色盘：主字体 `{typo.get('font_family', '')}` | 主字 `{typo.get('primary_color', '')}` | 高光 `{typo.get('keyword_color', '')}` | stroke_width={typo.get('stroke_width', 0)}",
+            f"- 节奏与 B-roll：中位镜长 {edit.get('median_shot_sec', '')}s | B-roll 目标 {edit.get('broll_ratio_target', '')} | 转场 {edit.get('transition_mode', 'none')}",
+            f"- 包装与抠像：{pkg.get('cutout_rule', '')}",
+            f"- 音频与音效：目标响度 {aud.get('target_lufs', -14.0)} LUFS | 音效密度 {aud.get('sfx_per_min', '')}/min",
+        ]
+        return "\n".join(lines)
+    except Exception:
+        return f"（读取 {style_id} JSON 真值失败）"
+
+
+def _summarize_common_grammar_from_json(cg_json_path: Optional[Path]) -> str:
+    """当 common_editing_grammar.md 不存在时，从 common_editing_grammar.json 提取跨风格共性红线。"""
+    if cg_json_path is None or not cg_json_path.is_file():
+        return ""
+    try:
+        doc = json.loads(cg_json_path.read_text(encoding="utf-8"))
+        stats = doc.get("corpus_statistics") or {}
+        principles = (doc.get("teaching_grammar") or {}).get("typography_four_principles") or []
+        lines = [
+            f"- 宏观共性：零转场风格 {stats.get('zero_transition_styles', 24)}/{stats.get('n_styles', 24)}，中位镜长均值 {stats.get('median_shot_avg_sec', 2.98)}s，SFX 事件锚定率 {stats.get('avg_sfx_anchored_share', 0.984):.1%}",
+            *[f"- {p}" for p in principles[:4]],
+        ]
+        return "\n".join(lines)
+    except Exception:
+        return ""
 
 
 def _style_truth_summary(style_id: str) -> Dict[str, Any]:
@@ -295,10 +341,18 @@ def _render_director_prompt_md(
     profile: Optional[Dict[str, Any]],
     pb_paths: Dict[str, Optional[Path]],
 ) -> str:
-    pb_text = pb_paths["playbook"].read_text(encoding="utf-8") if pb_paths["playbook"] else ""
-    cg_text = pb_paths["common_grammar"].read_text(encoding="utf-8") if pb_paths["common_grammar"] else ""
-    pb_excerpt = "\n".join(pb_text.splitlines()[:55]) if pb_text else f"（未找到 {style_id} 独立圣经文件）"
-    cg_excerpt = "\n".join(cg_text.splitlines()[:28]) if cg_text else ""
+    pb_text = pb_paths["playbook"].read_text(encoding="utf-8") if pb_paths.get("playbook") else ""
+    cg_text = pb_paths["common_grammar"].read_text(encoding="utf-8") if pb_paths.get("common_grammar") else ""
+    pb_excerpt = (
+        "\n".join(pb_text.splitlines()[:55])
+        if pb_text
+        else _summarize_playbook_from_json(pb_paths.get("playbook_json"), style_id)
+    )
+    cg_excerpt = (
+        "\n".join(cg_text.splitlines()[:28])
+        if cg_text
+        else _summarize_common_grammar_from_json(pb_paths.get("common_grammar_json"))
+    )
     truth_summary = _style_truth_summary(style_id)
 
     lines = [
@@ -815,8 +869,8 @@ def build_director_tasks(
         "recommended_theme_profile": "style_02_unified" if style_id == "style_02" else None,
         "locked_duration_sec": total,
         "director_prompt_md": str(prompt_path.name),
-        "playbook_file": str(pb_paths["playbook"].relative_to(Path(__file__).resolve().parents[1])) if pb_paths["playbook"] else None,
-        "common_grammar_file": str(pb_paths["common_grammar"].relative_to(Path(__file__).resolve().parents[1])) if pb_paths["common_grammar"] else None,
+        "playbook_file": str((pb_paths.get("playbook") or pb_paths.get("playbook_json")).relative_to(Path(__file__).resolve().parents[1])) if (pb_paths.get("playbook") or pb_paths.get("playbook_json")) else None,
+        "common_grammar_file": str((pb_paths.get("common_grammar") or pb_paths.get("common_grammar_json")).relative_to(Path(__file__).resolve().parents[1])) if (pb_paths.get("common_grammar") or pb_paths.get("common_grammar_json")) else None,
         "style_visual_truth": _style_truth_summary(style_id),
         "gbro_styles": list(GBRO_STYLES),
         "sentences": [{

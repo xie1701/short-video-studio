@@ -2768,8 +2768,7 @@ def build_gbro_cover_handoff(
     """
     pipeline_dir = Path(pipeline_dir)
     gbro_dir = SUBSKILLS_DIR / "gbro-cover-design"
-    if not (gbro_dir / "SKILL.md").is_file():
-        return None
+    gbro_skill_md = gbro_dir / "SKILL.md"
 
     if dir_plan is None:
         dp_p = pipeline_dir / "03b_director_plan.json"
@@ -2948,7 +2947,7 @@ def build_gbro_cover_handoff(
         "agent": (agent_info or {}).get("agent", "antigravity"),
         "signal": (agent_info or {}).get("signal", "universal"),
         "aspect_ratio": "3:4",
-        "subskill_skill_md": str((gbro_dir / "SKILL.md").resolve()),
+        "subskill_skill_md": str(gbro_skill_md.resolve()) if gbro_skill_md.is_file() else "builtin:gbro_10_styles",
         "recommended_style_id": rec_key,
         "recommended_style_name": style_cn,
         "recommended_style_template": str(style_ref_path.resolve()) if style_ref_path.is_file() else None,

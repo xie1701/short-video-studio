@@ -352,13 +352,12 @@ class TestW02DistributionAndTreatmentPolicy(unittest.TestCase):
 
             missing_before = install_skill.missing_distributable_assets(src)
             self.assertIn("assets/style_spectrum/style_trigger_rules_visual.json", missing_before)
-            self.assertIn("references/element-causality.md", missing_before)
+            self.assertIn("assets/style_spectrum/style_element_causality.json", missing_before)
 
             for rel in install_skill.REQUIRED_DISTRIBUTABLE_ASSETS:
                 fp = src / rel
                 fp.parent.mkdir(parents=True, exist_ok=True)
-                if rel != "SKILL.md":
-                    fp.write_text("{}" if fp.suffix == ".json" else "# doc\n", encoding="utf-8")
+                fp.write_text("{}" if fp.suffix == ".json" else "# doc\n", encoding="utf-8")
 
             self.assertEqual(install_skill.missing_distributable_assets(src), [])
             skills_dir = root / "skills"
@@ -383,13 +382,10 @@ class TestW02DistributionAndTreatmentPolicy(unittest.TestCase):
             doc = TP.load_rules_doc()
             self.assertEqual(len(doc.get("styles") or {}), 24)
 
-        bundled_causality = SKILL_DIR / "references" / "element-causality.md"
-        root_causality = ROOT / "references" / "element-causality.md"
-        if bundled_causality.is_file() and root_causality.is_file():
-            self.assertEqual(
-                common.sha256_file(bundled_causality),
-                common.sha256_file(root_causality),
-            )
+        bundled_causality_json = SKILL_DIR / "assets" / "style_spectrum" / "style_element_causality.json"
+        self.assertTrue(bundled_causality_json.is_file())
+        c_doc = common.read_json(bundled_causality_json)
+        self.assertEqual(len(c_doc.get("styles") or {}), 24)
 
 
 class TestW03CreativeModesAndPresets(unittest.TestCase):
