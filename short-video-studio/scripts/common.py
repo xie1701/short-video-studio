@@ -1717,6 +1717,31 @@ def link_or_copy(src: Path, dst: Path) -> Path:
     return dst
 
 
+IMMUTABLE_MEDIA_EXTS = frozenset({
+    ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi",
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg",
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp",
+})
+
+
+def sync_deliverable_or_tree_file(src: str | Path, dst: str | Path) -> Path:
+    """不可变二进制媒体优先同卷硬链接（0额外占盘），文本/JSON/HTML/字幕保持独立副本以防原地修改串改源盘。"""
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if src_p.suffix.lower() in IMMUTABLE_MEDIA_EXTS:
+        try:
+            if dst_p.exists() and not dst_p.is_symlink() and os.path.samestat(src_p.resolve().stat(), dst_p.stat()):
+                return dst_p
+        except OSError:
+            pass
+        return link_or_copy(src_p, dst_p)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if dst_p.exists() or dst_p.is_symlink():
+        dst_p.unlink()
+    shutil.copy2(src_p.resolve(), dst_p)
+    return dst_p
+
+
 def resolve_audio_stems(
     pipeline_dir: Path,
     audio_events: Optional[Dict[str, Any]] = None,

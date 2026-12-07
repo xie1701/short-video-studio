@@ -30,6 +30,7 @@ def _jy_os_value() -> str:
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -44,6 +45,7 @@ from common import (  # noqa: E402
     CANVAS_WIDTH,
     DEFAULT_FPS,
     ffprobe_media,
+    link_or_copy,
     maybe_reexec_in_venv,
     media_duration_sec,
     read_json,
@@ -651,22 +653,16 @@ def export_native_draft(pipeline_dir: Path, out_dir: Optional[Path] = None) -> D
     staged_src_by_dst: Dict[Path, Path] = {}
 
     def _sync_media_file(src_path: Path, dst: Path) -> None:
-        """始终同步最新源媒体至草稿目录，绝不静默跳过已过期的同名旧文件。"""
-        if dst.exists():
+        """始终同步最新源媒体至草稿目录，同卷优先零占用硬链接，跨卷自动回退拷贝，绝不保留过期旧文件。"""
+        if dst.exists() and not dst.is_symlink():
             try:
-                if src_path.resolve() == dst.resolve():
+                src_resolved = src_path.resolve()
+                dst_resolved = dst.resolve()
+                if src_resolved == dst_resolved or os.path.samestat(src_resolved.stat(), dst_resolved.stat()):
                     return
             except Exception:
                 pass
-            try:
-                src_st = src_path.stat()
-                dst_st = dst.stat()
-                if src_st.st_size == dst_st.st_size and sha256_file(src_path) == sha256_file(dst):
-                    return
-            except Exception:
-                pass
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_path, dst)
+        link_or_copy(src_path, dst)
 
     root_uuid = _uid()
     total_sec = float(edl.get("total_duration_sec") or 0.0)
