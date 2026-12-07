@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "short-video-studio"
 sys.path.insert(0, str(SKILL / "scripts"))
 
-def get_existing_docs() -> list[Path]:
+def _discover_existing_docs() -> list[Path]:
     candidates = [
         ROOT / "README.md",
         ROOT / "BRIEF.md",
@@ -25,7 +25,11 @@ def get_existing_docs() -> list[Path]:
     return [p for p in candidates if p.is_file()]
 
 
-DOCS = get_existing_docs()
+DOCS = _discover_existing_docs()
+
+
+def get_existing_docs() -> list[Path]:
+    return [p for p in DOCS if p.is_file()]
 
 # 已知会误导 agent/用户的漂移写法：v3→v4 把 style_01 与 style_14 的名字整体互换后留下的旧口径。
 BAD_PATTERNS = [

@@ -2212,6 +2212,257 @@ def summarize_broll_semantic(clips: List[Dict[str, Any]]) -> Dict[str, Any]:
     return broll_match.summarize_choices(rows)
 
 
+def _is_finite_real(val: Any) -> bool:
+    """严格判断有限实数（排除 bool、None 与 NaN/Inf）。"""
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _as_strict_int(val: Any) -> Optional[int]:
+    """严格解析整数帧下标（排除 bool 与非整数小数）。"""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return int(val)
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    return None
+
+
+def audit_edl_clip_windows(
+    clips_or_edl: Any,
+    audio_events: Optional[Dict[str, Any]] = None,
+    fps: Any = DEFAULT_FPS,
+) -> Dict[str, Any]:
+    """核验 EDL 镜头窗口连续性、音画切点对齐、安全窗口与过度定格（兼容 clips+audio_events 与整包 edl dict 两种调用）。"""
+    violations: List[Dict[str, Any]] = []
+
+    if isinstance(clips_or_edl, dict) and audio_events is None:
+        raw_clips = clips_or_edl.get("clips")
+        eff_fps_raw = clips_or_edl.get("fps", fps)
+    else:
+        raw_clips = clips_or_edl
+        eff_fps_raw = fps
+
+    fps_val: Optional[float] = (
+        float(eff_fps_raw)
+        if _is_finite_real(eff_fps_raw) and float(eff_fps_raw) > 0.0
+        else None
+    )
+    if fps_val is None:
+        violations.append({
+            "clip_index": -1,
+            "kind": "timeline_gap_or_overlap",
+            "reason": "invalid_fps",
+            "detail": f"非法帧率 fps={eff_fps_raw!r}",
+        })
+
+    if not isinstance(raw_clips, list):
+        violations.append({
+            "clip_index": -1,
+            "kind": "timeline_gap_or_overlap",
+            "reason": "clips_not_list",
+            "detail": "clips 必须是 list",
+        })
+        return {
+            "ok": False,
+            "passed": False,
+            "total_clips": 0,
+            "clip_count": 0,
+            "checked_clips": 0,
+            "violation_count": len(violations),
+            "violations": violations,
+        }
+
+    event_frames: List[int] = []
+    if isinstance(audio_events, dict):
+        raw_ev_list = audio_events.get("cut_events")
+        if not isinstance(raw_ev_list, list) or not raw_ev_list:
+            raw_ev_list = audio_events.get("events")
+        if isinstance(raw_ev_list, list):
+            for ev in raw_ev_list:
+                if not isinstance(ev, dict):
+                    continue
+                ef = _as_strict_int(ev.get("frame"))
+                if ef is not None:
+                    event_frames.append(ef)
+
+    checked_clips = 0
+    prev_tl_out: Optional[int] = None
+    first_valid_seen = False
+
+    for clip_idx, clip in enumerate(raw_clips):
+        if not isinstance(clip, dict):
+            violations.append({
+                "clip_index": clip_idx,
+                "kind": "timeline_gap_or_overlap",
+                "reason": "clip_not_dict",
+                "detail": "镜头条目不是 dict",
+            })
+            prev_tl_out = None
+            continue
+
+        checked_clips += 1
+        cid = str(clip.get("clip_id") or f"clip_{clip_idx + 1}")
+        role = str(clip.get("track_role") or clip.get("role") or "").strip().lower()
+
+        src_in_raw = clip.get("source_in_sec")
+        src_out_raw = clip.get("source_out_sec")
+        src_valid = False
+        src_in = 0.0
+        src_out = 0.0
+        if not (_is_finite_real(src_in_raw) and _is_finite_real(src_out_raw)):
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "excessive_freeze_or_invalid_source",
+                "reason": "invalid_source_window",
+                "detail": f"缺少或非法源区间: {src_in_raw!r}..{src_out_raw!r}",
+            })
+        else:
+            src_in = float(src_in_raw)
+            src_out = float(src_out_raw)
+            if src_in < -1e-6 or src_out <= src_in + 1e-6:
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "excessive_freeze_or_invalid_source",
+                    "reason": "invalid_source_window",
+                    "detail": f"源区间非正或为负: {src_in}..{src_out}",
+                })
+            else:
+                src_valid = True
+
+        # 3) safe_window_exceeded
+        safe_in_raw = clip.get("safe_in_sec")
+        safe_out_raw = clip.get("safe_out_sec")
+        if safe_in_raw is not None and not _is_finite_real(safe_in_raw):
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "safe_window_exceeded",
+                "reason": "invalid_safe_window",
+                "detail": f"非法 safe_in_sec={safe_in_raw!r}",
+            })
+        if safe_out_raw is not None and not _is_finite_real(safe_out_raw):
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "safe_window_exceeded",
+                "reason": "invalid_safe_window",
+                "detail": f"非法 safe_out_sec={safe_out_raw!r}",
+            })
+        if src_valid:
+            if _is_finite_real(safe_in_raw) and src_in < float(safe_in_raw) - 1e-3:
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "safe_window_exceeded",
+                    "reason": "safe_window_exceeded",
+                    "detail": f"source_in_sec={src_in} 早于 safe_in_sec={float(safe_in_raw)}",
+                })
+            if _is_finite_real(safe_out_raw) and src_out > float(safe_out_raw) + 1e-3:
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "safe_window_exceeded",
+                    "reason": "safe_window_exceeded",
+                    "detail": f"source_out_sec={src_out} 晚于 safe_out_sec={float(safe_out_raw)}",
+                })
+
+        # 1) timeline_gap_or_overlap
+        tl_in = _as_strict_int(clip.get("timeline_in_frame"))
+        tl_out = _as_strict_int(clip.get("timeline_out_frame"))
+        if tl_in is None or tl_out is None:
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "timeline_gap_or_overlap",
+                "reason": "invalid_timeline_frames",
+                "detail": f"缺少或非法时间轴帧号: {clip.get('timeline_in_frame')!r}..{clip.get('timeline_out_frame')!r}",
+            })
+            prev_tl_out = None
+            continue
+
+        if tl_in < 0 or tl_out <= tl_in:
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "timeline_gap_or_overlap",
+                "reason": "non_positive_or_negative_timeline_window",
+                "detail": f"时间轴帧区间非法: {tl_in}..{tl_out}",
+            })
+
+        if not first_valid_seen:
+            first_valid_seen = True
+            if tl_in != 0:
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "timeline_gap_or_overlap",
+                    "reason": "timeline_not_starting_at_zero",
+                    "detail": f"首镜 timeline_in_frame={tl_in} != 0",
+                })
+        elif prev_tl_out is not None and tl_in != prev_tl_out:
+            reason_go = "timeline_overlap" if tl_in < prev_tl_out else "timeline_gap"
+            violations.append({
+                "clip_index": clip_idx,
+                "clip_id": cid,
+                "kind": "timeline_gap_or_overlap",
+                "reason": reason_go,
+                "detail": f"期望起始帧 {prev_tl_out}，实际 {tl_in}",
+            })
+        prev_tl_out = tl_out
+
+        # 2) cut_event_misaligned（仅对非首镜且存在切点/事件列表核验）
+        if clip_idx >= 1 and event_frames:
+            j_lead_raw = clip.get("j_cut_lead_frames", 0)
+            if j_lead_raw is None:
+                j_lead_raw = 0
+            if not _is_finite_real(j_lead_raw):
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "cut_event_misaligned",
+                    "reason": "invalid_j_cut_lead_frames",
+                    "detail": f"非法 j_cut_lead_frames={j_lead_raw!r}",
+                })
+            else:
+                anchor_frame = tl_in - int(round(float(j_lead_raw)))
+                min_diff = min(abs(anchor_frame - ef) for ef in event_frames)
+                if min_diff > 1:
+                    violations.append({
+                        "clip_index": clip_idx,
+                        "clip_id": cid,
+                        "kind": "cut_event_misaligned",
+                        "reason": "cut_event_misaligned",
+                        "detail": f"对齐锚点帧 {anchor_frame} 距最近音频事件差 {min_diff} 帧（>1 帧）",
+                    })
+
+        # 4) excessive_freeze_or_invalid_source（仅非 code_broll 核查过度定格补帧）
+        if src_valid and fps_val is not None and role != "code_broll":
+            tl_dur = (tl_out - tl_in) / fps_val
+            src_dur = src_out - src_in
+            if (tl_dur - src_dur) > 0.25 + 1e-3:
+                violations.append({
+                    "clip_index": clip_idx,
+                    "clip_id": cid,
+                    "kind": "excessive_freeze_or_invalid_source",
+                    "reason": "excessive_freeze",
+                    "detail": f"成片窗口 {tl_dur:.3f}s 超出可用源时长 {src_dur:.3f}s 超过 0.25s",
+                })
+
+    ok_flag = len(violations) == 0
+    return {
+        "ok": ok_flag,
+        "passed": ok_flag,
+        "total_clips": len(raw_clips),
+        "clip_count": len(raw_clips),
+        "checked_clips": checked_clips,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+
+
 def run_step4(
     pipeline_dir: Path,
     track: str = "store",
@@ -7910,6 +8161,7 @@ def run_step4(
             "actual": {"shots": len(clips)},
             "notes": ["dynamic 模式：不读刀法真值，保留旧行为（逃生门）"] + grammar_notes,
         }
+    edl["window_audit"] = audit_edl_clip_windows(clips, audio_events, fps=fps)
     write_json(pipeline_dir / "04_edl.json", edl)
 
     md_lines = [

@@ -731,9 +731,10 @@ class TestW0PrivacyGuard(unittest.TestCase):
             SCRIPTS_DIR / "run_pipeline.py",
             SCRIPTS_DIR / "workflow_guard.py",
             ROOT / "install_skill.py",
-            SKILL_DIR / "SKILL.md",
             Path(__file__).resolve(),
         ]
+        if (SKILL_DIR / "SKILL.md").is_file():
+            targets.append(SKILL_DIR / "SKILL.md")
         for fp in targets:
             txt = fp.read_text(encoding="utf-8")
             self.assertNotIn(forbidden, txt, f"{fp.name} 含个人家目录硬编码路径")

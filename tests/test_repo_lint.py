@@ -56,6 +56,32 @@ class RepoLintTests(unittest.TestCase):
             doc_errs = RL.check_existing_markdown_sync(root)
             self.assertTrue(any("--nonexistent-flag" in e for e in doc_errs), doc_errs)
 
+    def test_catches_missing_qa_plain_cn_and_context_bloat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "short-video-studio" / "scripts").mkdir(parents=True)
+            (root / "short-video-studio" / "scripts" / "qa_inspector.py").write_text(
+                "def _mk_check(cid, n, s, m, t):\n"
+                "    return {'id': cid}\n"
+                "def f():\n"
+                "    _check_plain_cn = {'known_id': '已登记'}\n"
+                "    return [_mk_check('known_id', 'n', 'PASS', 'm', 't'), _mk_check('unmapped_id', 'n', 'FAIL', 'm', 't')]\n",
+                encoding="utf-8",
+            )
+            qa_errs = RL.check_qa_plain_cn_coverage(root)
+            self.assertEqual(len(qa_errs), 1)
+            self.assertIn("unmapped_id", qa_errs[0])
+
+            (root / "AGENTS.md").write_text("x" * 1200, encoding="utf-8")
+            (root / "short-video-studio" / "SKILL.md").write_text("# bloat\n", encoding="utf-8")
+            (root / "references").mkdir(parents=True)
+            (root / "references" / "element-causality.md").write_text("# gen\n", encoding="utf-8")
+            bloat_errs = RL.check_context_budget_and_no_bloat(root)
+            joined = "\n".join(bloat_errs)
+            self.assertIn("AGENTS.md", joined)
+            self.assertIn("SKILL.md", joined)
+            self.assertIn("element-causality.md", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

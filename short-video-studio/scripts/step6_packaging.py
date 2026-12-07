@@ -1817,6 +1817,25 @@ def attach_opuscar_card_foley_to_packaging(
     total_dur = float(edl.get("total_duration_sec") or 0.0)
     if total_dur <= 0.0 and edl.get("total_frames"):
         total_dur = float(edl["total_frames"]) / float(eff_fps)
+
+    if _read_brief_no_sfx(pipeline_dir):
+        sfx_wav = pipeline_dir / "06_sfx_track.wav"
+        if total_dur > 0.0:
+            total_samples = max(1, int(round(total_dur * SR)))
+            save_stereo_wav_np(sfx_wav, np.zeros((total_samples, 2), dtype=np.float32), SR)
+        elif sfx_wav.is_file():
+            save_stereo_wav_np(sfx_wav, np.zeros((max(1, int(round(0.5 * SR))), 2), dtype=np.float32), SR)
+        if pkg_p.is_file() and isinstance(pkg, dict):
+            pkg["sfx_cues"] = []
+            pkg["no_sfx_enforced"] = True
+            pkg["sfx_disabled_reason"] = "creative_brief:no_sfx"
+            pkg["opuscar_foley_applied"] = False
+            pkg["opuscar_foley_count"] = 0
+            if isinstance(pkg.get("budget"), dict):
+                pkg["budget"]["used_sfx_cues"] = 0
+            write_json(pkg_p, pkg)
+        return {"applied": False, "count": 0, "cues": [], "no_sfx_enforced": True}
+
     if total_dur <= 0.0:
         return {"applied": False, "count": 0, "cues": []}
 
@@ -2184,6 +2203,27 @@ _BRIEF_RESTRAINT_KWS = (
     "节奏放慢",
     "不要太急",
 )
+_BRIEF_NO_SFX_KWS = (
+    "不要音效",
+    "别加音效",
+    "不加音效",
+    "去掉音效",
+    "关掉音效",
+    "关闭音效",
+    "禁用音效",
+    "禁止音效",
+    "无音效",
+    "零音效",
+    "清净无音效",
+    "禁音效",
+    "不要提示音",
+    "别加提示音",
+    "不加提示音",
+    "去掉提示音",
+    "无提示音",
+    "不要叮咚",
+    "别配音效",
+)
 
 
 def _load_creative_brief_for_packaging(pipeline_dir: Path) -> Optional[Dict[str, Any]]:
@@ -2204,16 +2244,25 @@ def _load_creative_brief_for_packaging(pipeline_dir: Path) -> Optional[Dict[str,
     taboos = [str(x).strip() for x in (raw_taboos if isinstance(raw_taboos, list) else []) if str(x).strip()]
 
     matched_no_flower = [tb for tb in taboos if any(k in tb for k in _BRIEF_NO_FLOWER_KWS)]
+    matched_no_sfx = [tb for tb in taboos if any(k in tb for k in _BRIEF_NO_SFX_KWS)]
     matched_restraint = [tb for tb in taboos if any(k in tb for k in _BRIEF_RESTRAINT_KWS)]
     no_flower = bool(dc.get("no_flower_text")) or bool(matched_no_flower)
+    no_sfx = bool(dc.get("no_sfx")) or bool(matched_no_sfx)
     calm_pacing = bool(dc.get("calm_pacing")) or (tone == "warm_story") or bool(matched_restraint)
     return {
         "source_file": brief_p.name,
         "tone": tone,
         "no_flower_text": no_flower,
+        "no_sfx": no_sfx,
         "calm_pacing": calm_pacing,
-        "taboos_matched": list(dict.fromkeys(matched_no_flower + matched_restraint)),
+        "taboos_matched": list(dict.fromkeys(matched_no_flower + matched_no_sfx + matched_restraint)),
     }
+
+
+def _read_brief_no_sfx(pipeline_dir: Path) -> bool:
+    """读取 00_creative_brief.json 是否约定禁用全片提示音与卡片拟音。"""
+    brief = _load_creative_brief_for_packaging(pipeline_dir)
+    return bool(brief and brief.get("no_sfx"))
 
 
 def run_step6(
@@ -2291,6 +2340,7 @@ def run_step6(
     brief_pkg = _load_creative_brief_for_packaging(pipeline_dir)
     creative_brief_applied: Optional[Dict[str, Any]] = None
     _brief_calm_visual_cap: Optional[int] = None
+    no_sfx_enforced = bool((brief_pkg and brief_pkg.get("no_sfx")) or _read_brief_no_sfx(pipeline_dir))
     if brief_pkg is not None:
         _vb_before = int(max_visual_budget)
         _sb_before = int(max_sfx_budget)
@@ -2303,15 +2353,19 @@ def run_step6(
             max_visual_budget = min(max_visual_budget, _brief_calm_visual_cap)
             max_sfx_budget = max(3, int(round(max_sfx_budget * 0.70)))
             _bf_actions.append("calm_pacing_reduce_visual_density")
+        if no_sfx_enforced:
+            max_sfx_budget = 0
+            _bf_actions.append("suppress_sfx")
         creative_brief_applied = {
             "source_file": brief_pkg["source_file"],
             "tone": brief_pkg.get("tone") or "",
             "no_flower_text_enforced": bool(brief_pkg["no_flower_text"]),
+            "no_sfx_enforced": bool(no_sfx_enforced),
             "calm_pacing_enforced": bool(brief_pkg["calm_pacing"] and not brief_pkg["no_flower_text"]),
             "visual_budget_before": _vb_before,
             "visual_budget_after": 0 if brief_pkg["no_flower_text"] else int(max_visual_budget),
             "sfx_budget_before": _sb_before,
-            "sfx_budget_after": int(max_sfx_budget),
+            "sfx_budget_after": 0 if no_sfx_enforced else int(max_sfx_budget),
             "taboos_matched": list(brief_pkg.get("taboos_matched") or []),
             "applied_actions": _bf_actions,
         }
@@ -2462,61 +2516,75 @@ def run_step6(
         )
         if director_stage_kept and isinstance(kinetic_stage_plan, dict) and kinetic_stage_plan.get("sfx_budget") is not None:
             max_sfx_budget = int(kinetic_stage_plan["sfx_budget"])
-        if eff_sfx_mode == "editorial":
-            sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
-                pipeline_dir=pipeline_dir,
-                style_id=style_id,
-                fps=fps,
-                total_dur=total_dur,
-                edl=edl,
-                audio_events=audio_events,
-                visual_elements=visual_elements,
-                kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
-                eff_palette=eff_palette,
-            )
-            sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
+        if no_sfx_enforced:
+            max_sfx_budget = 0
+            sfx_cues = []
+            sfx_res = {
+                "rules_used": ["creative_brief:no_sfx"],
+                "n_candidates": 0,
+                "n_accepted": 0,
+                "dropped": [],
+                "rows": [],
+            }
+            sfx_disabled_reason = "creative_brief:no_sfx"
+            sfx_track = np.zeros((max(1, total_samples), 2), dtype=np.float32)
+            opuscar_foley_cues: List[Dict[str, Any]] = []
         else:
-            sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+            if eff_sfx_mode == "editorial":
+                sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
+                    pipeline_dir=pipeline_dir,
+                    style_id=style_id,
+                    fps=fps,
+                    total_dur=total_dur,
+                    edl=edl,
+                    audio_events=audio_events,
+                    visual_elements=visual_elements,
+                    kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
+                    eff_palette=eff_palette,
+                )
+                sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
+            else:
+                sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+                    pipeline_dir=pipeline_dir,
+                    style_id=style_id,
+                    fps=fps,
+                    total_dur=total_dur,
+                    visual_elements=visual_elements,
+                    cut_events=cut_events,
+                    cut_times_list=cut_times_list,
+                    line_starts=line_starts,
+                    beat_times=beat_times,
+                    sent_spans=sent_spans,
+                    sfx_pool=sfx_pool,
+                    sfx_files=sfx_files,
+                    sfx_truth=sfx_truth,
+                    truth_count=truth_count,
+                    max_sfx_budget=max_sfx_budget,
+                    base_gain_db=base_gain_db,
+                    kinetic_stage_mode=kinetic_stage_mode,
+                    kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
+                    director_stage=director_stage_kept,
+                    kinetic_choreographer=kinetic_choreographer,
+                    sfx_disabled_reason=sfx_disabled_reason,
+                )
+                sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
+
+            opuscar_foley_cues = []
+            opuscar_events = collect_opuscar_card_foley_events(
                 pipeline_dir=pipeline_dir,
-                style_id=style_id,
+                edl=edl,
+                visual_elements=visual_elements,
                 fps=fps,
                 total_dur=total_dur,
-                visual_elements=visual_elements,
-                cut_events=cut_events,
-                cut_times_list=cut_times_list,
-                line_starts=line_starts,
-                beat_times=beat_times,
-                sent_spans=sent_spans,
-                sfx_pool=sfx_pool,
-                sfx_files=sfx_files,
-                sfx_truth=sfx_truth,
-                truth_count=truth_count,
-                max_sfx_budget=max_sfx_budget,
-                base_gain_db=base_gain_db,
-                kinetic_stage_mode=kinetic_stage_mode,
-                kinetic_stage_plan=kinetic_stage_plan if isinstance(kinetic_stage_plan, dict) else None,
-                director_stage=director_stage_kept,
-                kinetic_choreographer=kinetic_choreographer,
-                sfx_disabled_reason=sfx_disabled_reason,
+                rendered_motion_assets=prev_pkg.get("rendered_motion_assets") or [],
             )
-            sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
-
-        opuscar_foley_cues: List[Dict[str, Any]] = []
-        opuscar_events = collect_opuscar_card_foley_events(
-            pipeline_dir=pipeline_dir,
-            edl=edl,
-            visual_elements=visual_elements,
-            fps=fps,
-            total_dur=total_dur,
-            rendered_motion_assets=prev_pkg.get("rendered_motion_assets") or [],
-        )
-        if opuscar_events:
-            opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
-            sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
-            sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
-            for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
-                cue_fc["id"] = f"sfx_{idx_fc:03d}"
-            sfx_disabled_reason = None
+            if opuscar_events:
+                opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
+                sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
+                sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
+                for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
+                    cue_fc["id"] = f"sfx_{idx_fc:03d}"
+                sfx_disabled_reason = None
 
         sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
         save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
@@ -2528,6 +2596,7 @@ def run_step6(
             "step": "06_packaging",
             "style_id": style_id,
             "sfx_mode": eff_sfx_mode,
+            "no_sfx_enforced": bool(no_sfx_enforced),
             "sfx_track_wav": str(sfx_wav_path.resolve()),
             "sfx_disabled_reason": sfx_disabled_reason,
             "sfx_per_min_target": round(float(sfx_per_min_tgt), 1),
@@ -2542,7 +2611,10 @@ def run_step6(
                 "rows": sfx_res.get("rows"),
             },
         })
-        if opuscar_foley_cues:
+        if no_sfx_enforced:
+            packaging["opuscar_foley_applied"] = False
+            packaging["opuscar_foley_count"] = 0
+        elif opuscar_foley_cues:
             packaging["opuscar_foley_applied"] = True
             packaging["opuscar_foley_count"] = len(opuscar_foley_cues)
         if eff_sfx_mode == "editorial" or audio_palette:
@@ -3800,60 +3872,74 @@ def run_step6(
             if not overlaps_code(int(ve.get("start_frame") or 0), max(int(ve.get("start_frame") or 0) + 1, int(ve.get("end_frame") or 0)))
         ]
 
-    if eff_sfx_mode == "editorial":
-        sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
-            pipeline_dir=pipeline_dir,
-            style_id=style_id,
-            fps=fps,
-            total_dur=total_dur,
-            edl=edl,
-            audio_events=audio_events,
-            visual_elements=visual_elements,
-            kinetic_stage_plan=kinetic_stage_plan,
-            eff_palette=eff_palette,
-        )
-        sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
+    if no_sfx_enforced:
+        max_sfx_budget = 0
+        sfx_cues = []
+        sfx_res = {
+            "rules_used": ["creative_brief:no_sfx"],
+            "n_candidates": 0,
+            "n_accepted": 0,
+            "dropped": [],
+            "rows": [],
+        }
+        sfx_disabled_reason = "creative_brief:no_sfx"
+        sfx_track = np.zeros((max(1, total_samples), 2), dtype=np.float32)
+        opuscar_foley_cues: List[Dict[str, Any]] = []
     else:
-        sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+        if eff_sfx_mode == "editorial":
+            sfx_cues, sfx_res, sfx_disabled_reason, max_sfx_budget = _pick_editorial_sfx_cues(
+                pipeline_dir=pipeline_dir,
+                style_id=style_id,
+                fps=fps,
+                total_dur=total_dur,
+                edl=edl,
+                audio_events=audio_events,
+                visual_elements=visual_elements,
+                kinetic_stage_plan=kinetic_stage_plan,
+                eff_palette=eff_palette,
+            )
+            sfx_track = _render_editorial_sfx_track(sfx_cues, total_dur=total_dur, total_samples=total_samples, fps=fps)
+        else:
+            sfx_cues, sfx_res, sfx_disabled_reason = _select_legacy_sfx_cues(
+                pipeline_dir=pipeline_dir,
+                style_id=style_id,
+                fps=fps,
+                total_dur=total_dur,
+                visual_elements=visual_elements,
+                cut_events=cut_events,
+                cut_times_list=cut_times_list,
+                line_starts=line_starts,
+                beat_times=beat_times,
+                sent_spans=sent_spans,
+                sfx_pool=sfx_pool,
+                sfx_files=sfx_files,
+                sfx_truth=sfx_truth,
+                truth_count=truth_count,
+                max_sfx_budget=max_sfx_budget,
+                base_gain_db=base_gain_db,
+                kinetic_stage_mode=kinetic_stage_mode,
+                kinetic_stage_plan=kinetic_stage_plan,
+                director_stage=director_stage,
+                kinetic_choreographer=kinetic_choreographer,
+                sfx_disabled_reason=sfx_disabled_reason,
+            )
+            sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
+
+        opuscar_foley_cues = []
+        opuscar_events = collect_opuscar_card_foley_events(
             pipeline_dir=pipeline_dir,
-            style_id=style_id,
+            edl=edl,
+            visual_elements=visual_elements,
             fps=fps,
             total_dur=total_dur,
-            visual_elements=visual_elements,
-            cut_events=cut_events,
-            cut_times_list=cut_times_list,
-            line_starts=line_starts,
-            beat_times=beat_times,
-            sent_spans=sent_spans,
-            sfx_pool=sfx_pool,
-            sfx_files=sfx_files,
-            sfx_truth=sfx_truth,
-            truth_count=truth_count,
-            max_sfx_budget=max_sfx_budget,
-            base_gain_db=base_gain_db,
-            kinetic_stage_mode=kinetic_stage_mode,
-            kinetic_stage_plan=kinetic_stage_plan,
-            director_stage=director_stage,
-            kinetic_choreographer=kinetic_choreographer,
-            sfx_disabled_reason=sfx_disabled_reason,
         )
-        sfx_track = _render_legacy_sfx_track(sfx_cues, total_samples=total_samples, sfx_per_min_tgt=sfx_per_min_tgt)
-
-    opuscar_foley_cues: List[Dict[str, Any]] = []
-    opuscar_events = collect_opuscar_card_foley_events(
-        pipeline_dir=pipeline_dir,
-        edl=edl,
-        visual_elements=visual_elements,
-        fps=fps,
-        total_dur=total_dur,
-    )
-    if opuscar_events:
-        opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
-        sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
-        sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
-        for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
-            cue_fc["id"] = f"sfx_{idx_fc:03d}"
-        sfx_disabled_reason = None
+        if opuscar_events:
+            opuscar_foley_cues = synthesize_opuscar_foley_cues(pipeline_dir, opuscar_events, fps=fps, total_dur=total_dur)
+            sfx_track = mix_opuscar_foley_into_track(sfx_track, opuscar_foley_cues, total_dur=total_dur, total_samples=total_samples)
+            sfx_cues = sorted(sfx_cues + opuscar_foley_cues, key=lambda x: (int(x.get("frame") or 0), float(x.get("time_sec") or 0.0)))
+            for idx_fc, cue_fc in enumerate(sfx_cues, start=1):
+                cue_fc["id"] = f"sfx_{idx_fc:03d}"
+            sfx_disabled_reason = None
 
     sfx_wav_path = pipeline_dir / "06_sfx_track.wav"
     save_stereo_wav_np(sfx_wav_path, sfx_track, SR)
@@ -3863,6 +3949,7 @@ def run_step6(
         "style_id": style_id,
         "sfx_mode": eff_sfx_mode,
         "no_flower_text": bool(no_flower_text),
+        "no_sfx_enforced": bool(no_sfx_enforced),
         "sfx_track_wav": str(sfx_wav_path.resolve()),
         "sfx_disabled_reason": sfx_disabled_reason,
         "sfx_per_min_target": round(float(sfx_per_min_tgt), 1),

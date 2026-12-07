@@ -132,6 +132,28 @@ _BROLL_BOOST_PATTERNS: Tuple[str, ...] = (
     "多展示产品",
 )
 
+_NO_SFX_PATTERNS: Tuple[str, ...] = (
+    "不要音效",
+    "别加音效",
+    "不加音效",
+    "去掉音效",
+    "关掉音效",
+    "关闭音效",
+    "禁用音效",
+    "禁止音效",
+    "无音效",
+    "零音效",
+    "清净无音效",
+    "禁音效",
+    "不要提示音",
+    "别加提示音",
+    "不加提示音",
+    "去掉提示音",
+    "无提示音",
+    "不要叮咚",
+    "别配音效",
+)
+
 _MAX_DURATION_RE = re.compile(
     r"(?:不超过|别超过|别超|不要超过|最多|控制在|限制在|以内不超|小于|短于)\s*(\d{1,3})\s*(?:秒|s|S)"
     r"|(\d{1,3})\s*(?:秒|s|S)\s*(?:以内|之内|以下|封顶)"
@@ -187,13 +209,28 @@ def derive_constraints(
     target_duration_band: str = "35-60s",
     face_mode: str = "mixed_broll",
     taboos: Optional[List[str]] = None,
+    overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """从 6 锚点与自然语言雷区自动派生结构化制作约束，供 apply_style_spectrum / step4 / step6 消费。"""
     taboo_list = normalize_taboos(taboos)
     joined = " ".join(taboo_list)
+    ovr = overrides if isinstance(overrides, dict) else {}
 
-    no_flower_text = any(pat in joined for pat in _NO_FLOWER_PATTERNS)
-    calm_pacing = (tone == "warm_story") or any(pat in joined for pat in _CALM_PACING_PATTERNS)
+    no_flower_text = (
+        bool(ovr["no_flower_text"])
+        if isinstance(ovr.get("no_flower_text"), bool)
+        else any(pat in joined for pat in _NO_FLOWER_PATTERNS)
+    )
+    no_sfx = (
+        bool(ovr["no_sfx"])
+        if isinstance(ovr.get("no_sfx"), bool)
+        else any(pat in joined for pat in _NO_SFX_PATTERNS)
+    )
+    calm_pacing = (
+        bool(ovr["calm_pacing"])
+        if isinstance(ovr.get("calm_pacing"), bool)
+        else ((tone == "warm_story") or any(pat in joined for pat in _CALM_PACING_PATTERNS))
+    )
 
     band_max = int(DURATION_BAND_MAX_SEC.get(target_duration_band, 60))
     explicit_caps: List[int] = []
@@ -206,10 +243,15 @@ def derive_constraints(
                     explicit_caps.append(val)
     max_duration_sec = min([band_max, *explicit_caps]) if explicit_caps else band_max
 
-    prefer_broll_boost = (face_mode == "faceless") or any(pat in joined for pat in _BROLL_BOOST_PATTERNS)
+    prefer_broll_boost = (
+        bool(ovr["prefer_broll_boost"])
+        if isinstance(ovr.get("prefer_broll_boost"), bool)
+        else ((face_mode == "faceless") or any(pat in joined for pat in _BROLL_BOOST_PATTERNS))
+    )
 
     return {
         "no_flower_text": bool(no_flower_text),
+        "no_sfx": bool(no_sfx),
         "calm_pacing": bool(calm_pacing),
         "max_duration_sec": int(max_duration_sec),
         "prefer_broll_boost": bool(prefer_broll_boost),
@@ -276,11 +318,13 @@ def normalize_creative_brief(
     ).strip()
 
     taboos = normalize_taboos(src.get("taboos"))
+    raw_dc = src.get("derived_constraints") if isinstance(src.get("derived_constraints"), dict) else None
     derived = derive_constraints(
         tone=tone,
         target_duration_band=target_duration_band,
         face_mode=face_mode,
         taboos=taboos,
+        overrides=raw_dc,
     )
 
     explicit_track = str(src.get("track") or "").strip().lower()
@@ -333,6 +377,8 @@ def render_creative_brief_md(brief: Dict[str, Any]) -> str:
     constraint_notes: List[str] = []
     if dc["no_flower_text"]:
         constraint_notes.append("画面不叠花字和多余弹字，保持干净克制")
+    if dc.get("no_sfx"):
+        constraint_notes.append("全程不加提示音和转场小音效，只保留干净人声与背景音乐")
     if dc["calm_pacing"]:
         constraint_notes.append("镜头停留更稳、不乱快切，让观众舒服看完")
     constraint_notes.append(f"成片总时长建议控制在 {dc['max_duration_sec']} 秒以内")

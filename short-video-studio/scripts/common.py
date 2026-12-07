@@ -428,6 +428,7 @@ DELIVERABLE_META_LEAK_PATTERNS = [
     r"(?<![A-Za-z0-9_])(?:sampling_complete|hero_ratio_passed|exact_copy_matched)(?![A-Za-z0-9_])",
     r"(?:python3?\s+|scripts/)[A-Za-z0-9_./-]*\.py",
     r"(?:workflow_guard|content_log_review|qa_inspector|independent_verifier|step\d+_[a-z0-9_]+)\.py",
+    r"(?<![A-Za-z0-9_])(?:no_sfx|no_flower_text|sfx_cues|flower_text|giant_text|persistent_top_bar|end_card_cta|opening_profile_card|brief_constraints_honored|derived_constraints)(?![A-Za-z0-9_])",
     r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s`\"')>]+)*",
     r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s`\"')>]+",
 ]

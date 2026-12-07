@@ -8,7 +8,9 @@
 3. check_existing_markdown_sync : 仅针对当前仍存在的 Markdown 检查 CLI flag、相对路径断链与旧口径
 4. check_test_integrity_ast     : AST 静态扫描测试文件，拦截空测试与无条件 @unittest.skip
 5. check_user_facing_plain_cn   : 校验改片路由器与沟通单面向用户字段零内部黑话
-6. check_branch_guard           : 传 --forbid-main 时禁止直接在 main 分支作业
+6. check_qa_plain_cn_coverage     : AST 校验 qa_inspector 所有 _mk_check ID 均有 _check_plain_cn 大白话映射
+7. check_context_budget_and_no_bloat : 校验 AGENTS.md <= 1024 B 且禁止已裁撤冗余/生成型 Markdown 回潮
+8. check_branch_guard           : 传 --forbid-main 时禁止直接在 main 分支作业
 """
 
 from __future__ import annotations
@@ -290,6 +292,78 @@ def check_user_facing_plain_cn() -> List[str]:
     return errors
 
 
+def check_qa_plain_cn_coverage(repo_root: Path = ROOT) -> List[str]:
+    """用 AST 校验 qa_inspector.py 所有静态 _mk_check ID 均已登记在 _check_plain_cn 大白话映射表中。"""
+    qa_path = repo_root / "short-video-studio" / "scripts" / "qa_inspector.py"
+    if not qa_path.is_file():
+        return [f"缺失核心质检脚本: {qa_path.relative_to(repo_root).as_posix()}"]
+    try:
+        tree = ast.parse(qa_path.read_text(encoding="utf-8"))
+    except SyntaxError as exc:
+        return [f"qa_inspector.py:{exc.lineno}: 语法错误 ({exc.msg})"]
+
+    mk_ids: set[str] = set()
+    plain_keys: set[str] = set()
+    found_map = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_mk_check" and node.args:
+            a0 = node.args[0]
+            if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                mk_ids.add(a0.value)
+        dict_node = None
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_check_plain_cn" for t in node.targets
+        ):
+            dict_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "_check_plain_cn":
+            dict_node = node.value
+        if isinstance(dict_node, ast.Dict):
+            found_map = True
+            for k in dict_node.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    plain_keys.add(k.value)
+
+    if not found_map:
+        return ["qa_inspector.py: 未找到 _check_plain_cn 大白话映射字典"]
+    missing = sorted(mk_ids - plain_keys)
+    if missing:
+        return [f"qa_inspector.py: 以下 _mk_check ID 缺少 _check_plain_cn 大白话映射: {', '.join(missing)}"]
+    return []
+
+
+_RETIRED_CONTEXT_BLOAT_RELPATHS = (
+    "BRIEF.md",
+    "references/element-causality.md",
+    "references/element-causality-schema.md",
+    "short-video-studio/SKILL.md",
+    "short-video-studio/references/element-causality.md",
+    "short-video-studio/assets/style_spectrum/STYLE_SPECTRUM_REPORT.md",
+    "short-video-studio/assets/style_spectrum/common_editing_grammar.md",
+)
+
+
+def check_context_budget_and_no_bloat(repo_root: Path = ROOT, max_agents_bytes: int = 1024) -> List[str]:
+    """限制根 AGENTS.md 字节预算并禁止消融裁撤掉的冗余/生成型 Markdown 文件回潮。"""
+    errors: List[str] = []
+    agents_md = repo_root / "AGENTS.md"
+    if not agents_md.is_file():
+        errors.append("AGENTS.md: 缺少根级指令文件")
+    else:
+        size = agents_md.stat().st_size
+        if size > max_agents_bytes:
+            errors.append(f"AGENTS.md: 上下文预算超标（{size} B > {max_agents_bytes} B）")
+
+    for rel in _RETIRED_CONTEXT_BLOAT_RELPATHS:
+        if (repo_root / rel).exists():
+            errors.append(f"{rel}: 已裁撤冗余/生成型文档禁止回潮")
+
+    pb_dir = repo_root / "short-video-studio" / "assets" / "style_spectrum" / "playbooks"
+    if pb_dir.is_dir():
+        for md_p in sorted(pb_dir.glob("*.md")):
+            errors.append(f"{md_p.relative_to(repo_root).as_posix()}: 已裁撤生成型分册文档禁止回潮")
+    return errors
+
+
 def check_branch_guard(repo_root: Path = ROOT) -> List[str]:
     try:
         cur = subprocess.check_output(["git", "branch", "--show-current"], cwd=str(repo_root), text=True).strip()
@@ -307,6 +381,8 @@ def run_all_checks(repo_root: Path = ROOT, forbid_main: bool = False) -> Dict[st
         "existing_markdown_sync": check_existing_markdown_sync(repo_root),
         "test_integrity_ast": check_test_integrity_ast(repo_root / "tests"),
         "user_facing_plain_cn": check_user_facing_plain_cn(),
+        "qa_plain_cn_coverage": check_qa_plain_cn_coverage(repo_root),
+        "context_budget_and_no_bloat": check_context_budget_and_no_bloat(repo_root),
     }
     if forbid_main:
         res["branch_guard"] = check_branch_guard(repo_root)

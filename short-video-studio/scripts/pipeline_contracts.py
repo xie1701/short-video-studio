@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 class DerivedConstraintsDoc(TypedDict, total=False):
     no_flower_text: bool
+    no_sfx: bool
     calm_pacing: bool
     max_duration_sec: int
     prefer_broll_boost: bool
@@ -213,7 +214,7 @@ def validate_stage_artifact(stage: str, payload: Any) -> List[str]:
         if dc is not None and not isinstance(dc, dict):
             errors.append("00_creative_brief: derived_constraints 必须是 dict")
         elif isinstance(dc, dict):
-            for bkey in ("no_flower_text", "calm_pacing", "prefer_broll_boost"):
+            for bkey in ("no_flower_text", "no_sfx", "calm_pacing", "prefer_broll_boost"):
                 if bkey in dc and not isinstance(dc[bkey], bool):
                     errors.append(f"00_creative_brief: derived_constraints.{bkey} 必须是 bool")
             if "max_duration_sec" in dc and not _is_number(dc["max_duration_sec"]):

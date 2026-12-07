@@ -125,7 +125,240 @@ _QA_PLAIN_REPLACEMENTS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bblackbox_geometry_drift_detected\b", re.IGNORECASE), "字幕位置漂移检出"),
     (re.compile(r"\blip_flap_violation\b", re.IGNORECASE), "画外音对嘴穿帮"),
     (re.compile(r"\bmouth_open_ratio\b", re.IGNORECASE), "嘴部张合度"),
+    (re.compile(r"\bflower_text\b", re.IGNORECASE), "画面花字"),
+    (re.compile(r"\bgiant_text\b", re.IGNORECASE), "重点大字"),
+    (re.compile(r"\bno_flower_text\b", re.IGNORECASE), "画面无花字约定"),
+    (re.compile(r"\bno_sfx\b", re.IGNORECASE), "全程静音无提示音约定"),
+    (re.compile(r"\bsfx_cues\b", re.IGNORECASE), "提示音清单"),
+    (re.compile(r"\bpersistent_top_bar\b", re.IGNORECASE), "常驻主题顶栏"),
+    (re.compile(r"\bend_card_cta\b", re.IGNORECASE), "结尾行动引导卡"),
+    (re.compile(r"\bopening_profile_card\b", re.IGNORECASE), "开篇人物名片卡"),
+    (re.compile(r"\bbrief_constraints_honored\b", re.IGNORECASE), "开工前约定落实核验"),
+    (re.compile(r"\bderived_constraints\b", re.IGNORECASE), "沟通单约束"),
 )
+
+
+_BRIEF_FLOWER_ELEMENT_KINDS = frozenset({
+    "flower_text",
+    "giant_text",
+    "sticker",
+    "pop_word",
+    "emphasis_word",
+    "kinetic_burst",
+    "floating_badge",
+    "danmaku_tag",
+})
+_BRIEF_NO_SFX_KWS = (
+    "不要音效",
+    "别加音效",
+    "不加音效",
+    "去掉音效",
+    "关掉音效",
+    "关闭音效",
+    "禁用音效",
+    "禁止音效",
+    "无音效",
+    "零音效",
+    "清净无音效",
+    "禁音效",
+    "不要提示音",
+    "别加提示音",
+    "不加提示音",
+    "去掉提示音",
+    "无提示音",
+    "不要叮咚",
+    "别配音效",
+)
+_BRIEF_NO_FLOWER_KWS = (
+    "不要花字",
+    "别加花字",
+    "不加花字",
+    "别用花字",
+    "禁用花字",
+    "禁花字",
+    "无花字",
+    "去掉花字",
+    "别放花字",
+    "不要弹花字",
+    "不要大字",
+    "别加醒目大字",
+    "不要贴纸",
+)
+
+
+def _measure_wav_peak_abs(wav_path: Path) -> Optional[float]:
+    """测算 WAV 音轨的最大归一化绝对振幅 [0.0, 1.0+]，损坏时返回 None。"""
+    import wave
+    import numpy as np
+
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sw = wf.getsampwidth()
+            raw = wf.readframes(wf.getnframes())
+    except Exception:
+        return None
+    if not raw:
+        return 0.0
+    if sw == 2:
+        arr = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    elif sw == 4:
+        arr = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+    elif sw == 1:
+        arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8)
+        n_samp = len(b) // 3
+        if n_samp <= 0:
+            return 0.0
+        b = b[: n_samp * 3].reshape(-1, 3)
+        vals = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
+        vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+        arr = vals.astype(np.float64) / 8388608.0
+    else:
+        return None
+    return float(np.max(np.abs(arr))) if arr.size else 0.0
+
+
+def _is_finite_qa_number(val: Any) -> bool:
+    """严格判断有限实数（排除 bool、None 与 NaN/Inf）。"""
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _evaluate_brief_constraints_honored(pipeline_dir: Path) -> Dict[str, Any]:
+    """按沟通单约定核验无花字、无提示音与时长上限要求是否落实；文案全程纯中文大白话。"""
+    brief_p = pipeline_dir / "00_creative_brief.json"
+    if not brief_p.is_file():
+        return _mk_check(
+            "brief_constraints_honored",
+            "开工前画面与声音约定落实核验",
+            "PASS",
+            "未设置额外创作限制，按标准流程核验通过",
+            "严格兑现你在开工前定的画面与声音偏好",
+        )
+    try:
+        brief_doc = read_json(brief_p)
+    except Exception:
+        return _mk_check(
+            "brief_constraints_honored",
+            "开工前画面与声音约定落实核验",
+            "FAIL",
+            "沟通单记录无法读取核验",
+            "严格兑现你在开工前定的画面与声音偏好",
+        )
+    if not isinstance(brief_doc, dict):
+        return _mk_check(
+            "brief_constraints_honored",
+            "开工前画面与声音约定落实核验",
+            "FAIL",
+            "沟通单记录格式异常，无法核验约定",
+            "严格兑现你在开工前定的画面与声音偏好",
+        )
+
+    dc = brief_doc.get("derived_constraints") if isinstance(brief_doc.get("derived_constraints"), dict) else {}
+    raw_taboos = brief_doc.get("taboos")
+    taboos = [str(x).strip() for x in (raw_taboos if isinstance(raw_taboos, list) else []) if str(x).strip()]
+    need_no_flower = bool(dc.get("no_flower_text")) or any(k in tb for tb in taboos for k in _BRIEF_NO_FLOWER_KWS)
+    need_no_sfx = bool(dc.get("no_sfx")) or any(k in tb for tb in taboos for k in _BRIEF_NO_SFX_KWS)
+    has_max_dur = "max_duration_sec" in dc and dc.get("max_duration_sec") is not None
+
+    if not (need_no_flower or need_no_sfx or has_max_dur):
+        return _mk_check(
+            "brief_constraints_honored",
+            "开工前画面与声音约定落实核验",
+            "PASS",
+            "沟通单未开启额外禁用项，按标准流程核验通过",
+            "严格兑现你在开工前定的画面与声音偏好",
+        )
+
+    issues: List[str] = []
+    ok_notes: List[str] = []
+
+    if need_no_flower or need_no_sfx:
+        pkg_p = pipeline_dir / "06_packaging.json"
+        pkg: Optional[Dict[str, Any]] = None
+        if not pkg_p.is_file():
+            issues.append("未生成画面与声音打包记录，无法确认约定是否落实")
+        else:
+            try:
+                loaded_pkg = read_json(pkg_p)
+                pkg = loaded_pkg if isinstance(loaded_pkg, dict) else {}
+            except Exception:
+                issues.append("画面与声音打包记录无法读取核验")
+
+        if pkg is not None:
+            if need_no_flower:
+                bad_flower_count = 0
+                for ve in (pkg.get("visual_elements") or []):
+                    if not isinstance(ve, dict):
+                        continue
+                    if ve.get("disabled") or ve.get("suppressed") or str(ve.get("status") or "").strip().lower() == "suppressed":
+                        continue
+                    kind = str(ve.get("kind") or "").strip().lower()
+                    if kind in _BRIEF_FLOWER_ELEMENT_KINDS:
+                        bad_flower_count += 1
+                if bad_flower_count > 0:
+                    issues.append(f"约定不叠花字，仍检出 {bad_flower_count} 处画面装饰字")
+                else:
+                    ok_notes.append("画面干净未叠装饰花字")
+
+            if need_no_sfx:
+                cues = pkg.get("sfx_cues") or []
+                sfx_issue = False
+                if isinstance(cues, list) and len(cues) > 0:
+                    issues.append(f"约定不要提示音，仍检出 {len(cues)} 处提示音")
+                    sfx_issue = True
+                sfx_wav = pipeline_dir / "06_sfx_track.wav"
+                if sfx_wav.is_file():
+                    peak = _measure_wav_peak_abs(sfx_wav)
+                    if peak is None:
+                        issues.append("提示音音轨文件损坏或无法读取核验")
+                        sfx_issue = True
+                    elif peak > 1e-4:
+                        issues.append("提示音音轨仍检测到非静音波动")
+                        sfx_issue = True
+                if not sfx_issue:
+                    ok_notes.append("全程提示音为零且音轨完全静音")
+
+    if has_max_dur:
+        raw_max_dur = dc.get("max_duration_sec")
+        if not _is_finite_qa_number(raw_max_dur) or float(raw_max_dur) <= 0.0:
+            issues.append("沟通单时长上限格式异常，无法核验成片时长")
+        else:
+            max_dur_sec = float(raw_max_dur)
+            actual_dur: Optional[float] = None
+            ae_p = pipeline_dir / "03_audio_events.json"
+            if ae_p.is_file():
+                try:
+                    ae_doc = read_json(ae_p)
+                    if isinstance(ae_doc, dict) and _is_finite_qa_number(ae_doc.get("locked_duration_sec")):
+                        actual_dur = float(ae_doc["locked_duration_sec"])
+                except Exception:
+                    actual_dur = None
+            if actual_dur is None:
+                edl_p = pipeline_dir / "04_edl.json"
+                if edl_p.is_file():
+                    try:
+                        edl_doc = read_json(edl_p)
+                        if isinstance(edl_doc, dict) and _is_finite_qa_number(edl_doc.get("total_duration_sec")):
+                            actual_dur = float(edl_doc["total_duration_sec"])
+                    except Exception:
+                        actual_dur = None
+            if actual_dur is None:
+                issues.append("缺少成片锁定总时长记录，无法核验是否超时")
+            elif actual_dur > max_dur_sec + 0.5:
+                issues.append(f"成片总时长超出约定上限（实测 {actual_dur:.1f} 秒，约定不超过 {max_dur_sec:.0f} 秒）")
+            else:
+                ok_notes.append(f"成片时长已控制在 {max_dur_sec:.0f} 秒以内")
+
+    status = "PASS" if not issues else "FAIL"
+    measured = "；".join(issues if issues else ok_notes)
+    return _mk_check(
+        "brief_constraints_honored",
+        "开工前画面与声音约定落实核验",
+        status,
+        measured,
+        "严格兑现你在开工前定的画面与声音偏好",
+    )
 
 
 def _plain_cn_qa_text(raw: Any) -> str:
@@ -2563,6 +2796,8 @@ def inspect_video(
             f"<= {stop_audit['budget']} 次且同停点不重复",
         ))
 
+    checks.append(_evaluate_brief_constraints_honored(pipeline_dir))
+
     provenance_path = pipeline_dir / "04_source_review.json"
     provenance = source_review_status(read_json(provenance_path)) if provenance_path.is_file() else "NOT_REQUESTED"
     if provenance == "FAIL":
@@ -2776,6 +3011,7 @@ def inspect_video(
         "bb_cross_shot_color_continuity": "相邻同场切镜色彩衔接一致性与自然肤色体检",
         "bb_voiceover_lip_flap": "画外配音穿插画面零正面张嘴穿帮核验",
         "bb_first_frame_cover": "成片开头第 0 帧已成功压入设定封面图",
+        "brief_constraints_honored": "按约定关掉花字或提示音已严格落实",
         "interrupt_budget": (
             "引导共创预期已充分对齐（同阶段可自由细磨）"
             if stop_mode == "guided"

@@ -98,8 +98,15 @@ def main() -> None:
     add("")
     add("- 校验脚本：`dev_tools/verify_style_parity.py`，逐字段比对库 ↔ 源 manifest，任何一项不符即非零退出；脱敏机器可读矩阵见 `reports/style_parity_matrix.csv`。")
     add("")
-    OUT.write_text("\n".join(lines), encoding="utf-8")
-    print(f"wrote {OUT.relative_to(ROOT)} ({len(lines)} lines)")
+    import argparse
+    ap = argparse.ArgumentParser(description="从风格库生成人类可选阅读报告（默认不落盘覆盖仓库，加 --emit-markdown 写出）")
+    ap.add_argument("--emit-markdown", action="store_true", help="将 STYLE_SPECTRUM_REPORT.md 写入资产目录")
+    args = ap.parse_args()
+    if args.emit_markdown:
+        OUT.write_text("\n".join(lines), encoding="utf-8")
+        print(f"wrote {OUT.relative_to(ROOT)} ({len(lines)} lines)")
+    else:
+        print(f"[gen_style_report] rendered {len(lines)} lines (use --emit-markdown to write file)")
 
 
 if __name__ == "__main__":
