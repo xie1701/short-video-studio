@@ -29,7 +29,7 @@ SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_ROOT))
 
-from common import read_json, sha256_file, write_json
+from common import http_request_bytes, read_json, sha256_file, write_json
 
 try:
     import vision_backend  # type: ignore
@@ -341,13 +341,12 @@ def _call_vlm_proof_extract(
         "max_tokens": 400,
     }).encode("utf-8")
     url = endpoint.rstrip("/") + "/chat/completions"
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
+    req_headers: Dict[str, str] = {"Content-Type": "application/json"}
     if api_key:
-        req.add_header("Authorization", f"Bearer {api_key}")
+        req_headers["Authorization"] = f"Bearer {api_key}"
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_bytes = http_request_bytes(url, data=body, headers=req_headers, method="POST", timeout=30)
+        doc = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         msg = (doc.get("choices") or [{}])[0].get("message") or {}
         txt = str(msg.get("content") or "").strip()
         return (txt, "ok") if txt else ("", "empty")

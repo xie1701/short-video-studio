@@ -28,6 +28,7 @@ from common import (
     ASSETS_DIR,
     find_bin,
     get_wav_duration_sec,
+    http_request_bytes,
     local_assets_dir,
     maybe_reexec_in_venv,
     resolve_asset_path,
@@ -188,15 +189,7 @@ def _build_beat_grid(dur_sec: float, bpm: float) -> Tuple[List[float], List[floa
 
 
 def _fetch(url: str, timeout: int = 60, tries: int = 3) -> bytes:
-    for n in range(tries):
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
-                return r.read()
-        except Exception as e:
-            if n == tries - 1:
-                raise e if isinstance(e, OSError) else OSError(repr(e))
-            time.sleep(1 + n)
-    return b""
+    return http_request_bytes(url, headers=UA, timeout=timeout, max_retries=max(0, int(tries) - 1))
 
 
 def search_freesound(query: str, license_mode: str = "cc0", limit: int = 8, pages: int = 2) -> List[Dict[str, Any]]:

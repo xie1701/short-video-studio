@@ -44,6 +44,7 @@ from common import (
     export_selection,
     SAFE_ZONE,
     SUBTITLE_CENTER_X,
+    apply_polite_process_priority,
     detect_browser_renderer,
     estimate_task_eta,
     ffprobe_media,
@@ -5301,6 +5302,8 @@ def resolve_runtime_modes(
 
 
 def main() -> None:
+    if os.environ.get("SVS_POLITE_MODE") == "1":
+        apply_polite_process_priority()
     parser = build_argument_parser()
     args = parser.parse_args()
     runtime_modes = resolve_runtime_modes(args)

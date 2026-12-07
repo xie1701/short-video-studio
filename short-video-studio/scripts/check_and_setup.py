@@ -42,6 +42,7 @@ from common import (
     find_bin,
     find_cached_whisper_model,
     find_commercial_font,
+    http_download_resumable,
     is_verified_commercial_font,
     list_non_system_drives_windows,
     read_json,
@@ -214,9 +215,7 @@ def _download_sensevoice_model(target_dir: Path) -> bool:
                 tmp_tok = Path(td) / "tokens.txt"
                 tmp_onnx = Path(td) / "model.int8.onnx"
                 for url, dst in ((tok_url, tmp_tok), (onnx_url, tmp_onnx)):
-                    req = urllib.request.Request(url, headers=ua)
-                    with urllib.request.urlopen(req, timeout=25) as resp, dst.open("wb") as fh:
-                        shutil.copyfileobj(resp, fh)
+                    http_download_resumable(url, dst, headers=ua, timeout=25)
                 if tmp_onnx.stat().st_size > 10_000_000 and tmp_tok.stat().st_size > 100:
                     shutil.move(str(tmp_tok), str(tok_dst))
                     shutil.move(str(tmp_onnx), str(onnx_dst))
@@ -229,9 +228,7 @@ def _download_sensevoice_model(target_dir: Path) -> bool:
         print("[setup] 尝试从 GitHub Releases 拉取 SenseVoice 压缩包...")
         with tempfile.TemporaryDirectory(prefix="svs_sv_tbz_", dir=target_dir.parent) as td:
             arc_p = Path(td) / "sv.tar.bz2"
-            req = urllib.request.Request(tbz_url, headers=ua)
-            with urllib.request.urlopen(req, timeout=30) as resp, arc_p.open("wb") as fh:
-                shutil.copyfileobj(resp, fh)
+            http_download_resumable(tbz_url, arc_p, headers=ua, timeout=30)
             with tarfile.open(arc_p, "r:bz2") as tf:
                 for member in tf.getmembers():
                     bn = Path(member.name).name
@@ -484,9 +481,7 @@ def _download_audio_onnx_file(
             print(f"[setup] 正在按需拉取 {label} ({dst.name}) ...")
             with tempfile.TemporaryDirectory(prefix="svs_onnx_dl_", dir=dst.parent) as td:
                 tmp_p = Path(td) / dst.name
-                req = urllib.request.Request(url, headers=ua)
-                with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_p.open("wb") as fh:
-                    shutil.copyfileobj(resp, fh)
+                http_download_resumable(url, tmp_p, headers=ua, timeout=timeout)
                 sz = tmp_p.stat().st_size if tmp_p.is_file() else 0
                 if sz < int(min_bytes):
                     last_err = f"file_too_small ({sz} < {min_bytes} bytes)"

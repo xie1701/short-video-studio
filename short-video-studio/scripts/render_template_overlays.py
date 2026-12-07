@@ -34,7 +34,7 @@ import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCRIPTS_ROOT = Path(__file__).resolve().parent
 if str(SCRIPTS_ROOT) not in sys.path:
@@ -1929,29 +1929,23 @@ def _capture_spring_alpha(
         return False
 
 
-def _render_spring_overlay(
-    elem: Dict[str, Any], base: Image.Image, out_mov: Path,
-    ffmpeg_bin: str, fps: int, n_frames: int,
-) -> Optional[Tuple[Path, int, int]]:
-    base = base.convert("RGBA")
-    pad_x = max(4, min(50, (CANVAS_WIDTH - base.width) // 2))
-    cw = (base.width + 2 * pad_x + 1) & ~1
-    ch = (base.height + 57) & ~1
+def _prepare_spring_overlay_spec(
+    elem: Dict[str, Any], base: Image.Image, fps: int, n_frames: int,
+) -> Tuple[str, str, int, int, List[Tuple[float, float, float, float]]]:
+    """构建弹簧 SVG HTML 规格与确定性缓存名（供单渲染与单实例批量预热共享）。"""
+    base_rgba = base.convert("RGBA")
+    pad_x = max(4, min(50, (CANVAS_WIDTH - base_rgba.width) // 2))
+    cw = (base_rgba.width + 2 * pad_x + 1) & ~1
+    ch = (base_rgba.height + 57) & ~1
     transforms = _spring_frames(elem, fps, n_frames)
-    renderer = detect_browser_renderer()
-    with tempfile.TemporaryDirectory(prefix="spring-", dir=out_mov.parent) as directory:
-        temporary = Path(directory).resolve()
-        rendered = temporary / "overlay.mov"
-        if renderer.get("available"):
-            image_buffer = io.BytesIO()
-            base.save(image_buffer, format="PNG")
-            encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
-            # Use the existing glyph fallback to shape the local sprite, then transform it in the SVG.
-            html = f"""<!doctype html><meta charset="utf-8">
+    image_buffer = io.BytesIO()
+    base_rgba.save(image_buffer, format="PNG")
+    encoded = base64.b64encode(image_buffer.getvalue()).decode("ascii")
+    html = f"""<!doctype html><meta charset="utf-8">
 <style>html,body{{margin:0;background:transparent;overflow:hidden}}</style>
 <svg width="{cw}" height="{ch}" xmlns="http://www.w3.org/2000/svg">
-<image id="sprite" x="{-base.width / 2}" y="{-base.height / 2}"
- width="{base.width}" height="{base.height}" href="data:image/png;base64,{encoded}"/>
+<image id="sprite" x="{-base_rgba.width / 2}" y="{-base_rgba.height / 2}"
+ width="{base_rgba.width}" height="{base_rgba.height}" href="data:image/png;base64,{encoded}"/>
 </svg>
 <script>
 window.DUR = {max(0.1, float(n_frames) / max(1, int(fps))):.4f};
@@ -1964,8 +1958,22 @@ window.seek = function(t) {{
 }};
 window.READY = true;
 </script>"""
-            key = hashlib.sha256(html.encode("utf-8")).hexdigest()
-            cache = out_mov.parent / f".web-spring-{key}.mov"
+    key = hashlib.sha256(html.encode("utf-8")).hexdigest()
+    return html, f".web-spring-{key}.mov", cw, ch, transforms
+
+
+def _render_spring_overlay(
+    elem: Dict[str, Any], base: Image.Image, out_mov: Path,
+    ffmpeg_bin: str, fps: int, n_frames: int,
+) -> Optional[Tuple[Path, int, int]]:
+    base = base.convert("RGBA")
+    html, cache_name, cw, ch, transforms = _prepare_spring_overlay_spec(elem, base, fps, n_frames)
+    renderer = detect_browser_renderer()
+    with tempfile.TemporaryDirectory(prefix="spring-", dir=out_mov.parent) as directory:
+        temporary = Path(directory).resolve()
+        rendered = temporary / "overlay.mov"
+        if renderer.get("available"):
+            cache = out_mov.parent / cache_name
             if cache.is_file():
                 shutil.copyfile(cache, rendered)
                 rendered.replace(out_mov)
@@ -2601,10 +2609,11 @@ window.READY = true;
     return "".join(parts)
 
 
-def _render_element_choreo(
-    elem: Dict[str, Any], choreo: str, out_mov: Path, ffmpeg_bin: str, fps: int,
+def _prepare_element_choreo_spec(
+    elem: Dict[str, Any], choreo: str, fps: int,
     n_frames: int, duration: float, font_candidates: Optional[List[str]],
-) -> Optional[Tuple[Path, int, int]]:
+) -> Optional[Tuple[str, str, int, int, Dict[str, Any], List[Dict[str, Any]]]]:
+    """构建元素级编舞 HTML 规格与确定性缓存名（供单渲染与单实例批量预热共享）。"""
     layout = _element_layout(elem, choreo, font_candidates, duration)
     if layout is None:
         return None
@@ -2614,6 +2623,19 @@ def _render_element_choreo(
         layout["out"] = (start, max(start + 1.0 / fps, (n_frames - 1) / float(fps)))
     cw, ch = layout["canvas"]
     frames = _element_frames(layout, fps, n_frames)
+    html = _element_html(layout, frames, fps)
+    key = hashlib.sha256(html.encode("utf-8")).hexdigest()
+    return html, f".web-element-{key}.mov", cw, ch, layout, frames
+
+
+def _render_element_choreo(
+    elem: Dict[str, Any], choreo: str, out_mov: Path, ffmpeg_bin: str, fps: int,
+    n_frames: int, duration: float, font_candidates: Optional[List[str]],
+) -> Optional[Tuple[Path, int, int]]:
+    spec = _prepare_element_choreo_spec(elem, choreo, fps, n_frames, duration, font_candidates)
+    if spec is None:
+        return None
+    html, cache_name, cw, ch, layout, frames = spec
     out_mov = Path(out_mov)
     out_mov.parent.mkdir(parents=True, exist_ok=True)
     renderer = detect_browser_renderer()
@@ -2621,9 +2643,7 @@ def _render_element_choreo(
         temporary = Path(directory).resolve()
         rendered = temporary / "overlay.mov"
         if renderer.get("available"):
-            html = _element_html(layout, frames, fps)
-            key = hashlib.sha256(html.encode("utf-8")).hexdigest()
-            cache = out_mov.parent / f".web-element-{key}.mov"
+            cache = out_mov.parent / cache_name
             if cache.is_file():
                 shutil.copyfile(cache, rendered)
                 rendered.replace(out_mov)
@@ -2640,6 +2660,103 @@ def _render_element_choreo(
             rendered.replace(out_mov)
             return out_mov, cw, ch
     return None
+
+
+def prewarm_web_overlays_batch(
+    specs: Sequence[Dict[str, Any]],
+    cache_dir: Path,
+    *,
+    fps: int = DEFAULT_FPS,
+    default_font_candidates: Optional[List[str]] = None,
+) -> int:
+    """将多个未命中缓存的网页透明动效合并到单浏览器实例 `--batch-json` 一次渲染并落盘缓存。"""
+    if len(specs) < 2:
+        return 0
+    ffmpeg_bin = find_bin("ffmpeg")
+    renderer = detect_browser_renderer()
+    if not ffmpeg_bin or not renderer.get("available"):
+        return 0
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pending: Dict[Path, Tuple[str, int, int, int]] = {}
+    for item in specs:
+        elem = item.get("elem")
+        if not isinstance(elem, dict):
+            continue
+        dur = max(0.35, float(item.get("duration_sec") or 2.0))
+        n_frames = max(10, int(round(dur * fps)))
+        fonts = item.get("font_candidates") or default_font_candidates
+        choreo = str(elem.get("element_choreo") or "").strip()
+        if choreo in ELEMENT_CHOREO_MODES:
+            prepared = _prepare_element_choreo_spec(elem, choreo, fps, n_frames, dur, fonts)
+            if prepared is not None:
+                html, cname, cw, ch, _, _ = prepared
+                cpath = cache_dir / cname
+                if not cpath.is_file():
+                    pending.setdefault(cpath, (html, cw, ch, n_frames))
+            continue
+        if elem.get("variant") in V6_CARD_VARIANTS or (
+            elem.get("render_backend") == "web_spring" and elem.get("variant") != "bridge_bar"
+        ):
+            base = item.get("fallback_static_img")
+            if base is None:
+                base = render_kinetic_stage_item_png(elem, font_candidates=fonts)
+            if base is not None:
+                html, cname, cw, ch, _ = _prepare_spring_overlay_spec(elem, base, fps, n_frames)
+                cpath = cache_dir / cname
+                if not cpath.is_file():
+                    pending.setdefault(cpath, (html, cw, ch, n_frames))
+
+    if len(pending) < 2:
+        return 0
+
+    warmed = 0
+    with tempfile.TemporaryDirectory(prefix="batch-web-ov-", dir=cache_dir) as tmpdir:
+        tmp_root = Path(tmpdir).resolve()
+        manifest_tasks: List[Dict[str, Any]] = []
+        staged_pairs: List[Tuple[Path, Path]] = []
+        for idx, (cpath, (html, cw, ch, n_frames)) in enumerate(pending.items()):
+            sub_dir = tmp_root / f"job_{idx:03d}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            (sub_dir / "index.html").write_text(html, encoding="utf-8")
+            tmp_out = sub_dir / "overlay.mov"
+            manifest_tasks.append({
+                "projectDir": str(sub_dir),
+                "page": "index.html",
+                "alpha": True,
+                "out": str(tmp_out),
+                "size": f"{cw}x{ch}",
+                "fps": int(fps),
+                "dur": round(max(0.1, float(n_frames) / max(1, int(fps))), 4),
+                "frames": int(n_frames),
+            })
+            staged_pairs.append((tmp_out, cpath))
+        manifest_path = tmp_root / "batch_manifest.json"
+        manifest_path.write_text(json.dumps({"tasks": manifest_tasks}, ensure_ascii=False), encoding="utf-8")
+        env = {
+            **os.environ,
+            "FFMPEG_BIN": ffmpeg_bin,
+            "SVS_CHROME_PATH": renderer["chrome_bin"],
+            "SVS_PLAYWRIGHT_DIR": str(Path(renderer["playwright_core"]).parent.parent),
+        }
+        try:
+            subprocess.run(
+                [renderer["node_bin"], renderer["bridge_script"], "--batch-json", str(manifest_path)],
+                env=env,
+                capture_output=True,
+                timeout=max(45, 25 * len(manifest_tasks)),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return 0
+        for tmp_out, cpath in staged_pairs:
+            if tmp_out.is_file() and tmp_out.stat().st_size > 0 and not cpath.is_file():
+                tmp_stage = cpath.with_name(f".stage-{os.getpid()}-{cpath.name}")
+                shutil.copyfile(tmp_out, tmp_stage)
+                tmp_stage.replace(cpath)
+                warmed += 1
+    return warmed
 
 
 def render_animated_overlay_mov(

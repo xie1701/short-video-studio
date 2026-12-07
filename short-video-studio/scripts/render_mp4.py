@@ -17,12 +17,13 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -547,13 +548,87 @@ SUBTITLE_ENHANCE_LADDER: Tuple[Tuple[float, int], ...] = (
 SUBTITLE_BRIGHT_BG_LUM = 0.18  # 环带背景亮度低于此值视为「暗底」，不启动增强
 
 
+def _read_pipe_exact(stream: Any, n_bytes: int) -> bytes:
+    """从管道精确读取 n_bytes（防止 macOS 64KB PIPE 缓冲分片短读导致帧错位）；遇 EOF 返回已读片段。"""
+    buf = bytearray(n_bytes)
+    mv = memoryview(buf)
+    got = 0
+    while got < n_bytes:
+        chunk = stream.read(n_bytes - got)
+        if not chunk:
+            break
+        n = len(chunk)
+        mv[got : got + n] = chunk
+        got += n
+    return bytes(mv[:got]) if got == n_bytes else bytes(mv[:got])
+
+
+def _extract_subtitle_bg_strips_streaming(
+    ffmpeg_bin: str,
+    video_path: Path,
+    queries: Sequence[Tuple[int, float, int, int]],
+    fps_sample: float = 2.0,
+) -> Dict[int, np.ndarray]:
+    """流式逐帧抽样并只驻留每条字幕对应的局部条带，像素 100% 等价于全画幅批缓存而内存降至 1/15+。"""
+    if not queries or not video_path.is_file():
+        return {}
+    norm_queries: List[Tuple[int, float, int, int]] = []
+    for sub_idx, at_sec, y0, y1 in queries:
+        cy0 = max(0, min(CANVAS_HEIGHT - 8, int(y0)))
+        cy1 = max(cy0 + 8, min(CANVAS_HEIGHT, int(y1)))
+        norm_queries.append((int(sub_idx), float(at_sec), cy0, cy1))
+
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+        "-i", str(video_path),
+        "-vf", f"fps={fps_sample:g},scale={CANVAS_WIDTH}:{CANVAS_HEIGHT}:flags=fast_bilinear",
+        "-pix_fmt", "rgb24",
+        "-f", "rawvideo",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    frame_bytes = CANVAS_WIDTH * CANVAS_HEIGHT * 3
+    best_dist: List[float] = [float("inf")] * len(norm_queries)
+    best_strips: Dict[int, np.ndarray] = {}
+    frame_idx = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = _read_pipe_exact(proc.stdout, frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            t_frame = round((frame_idx + 0.5) / fps_sample, 3)
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((CANVAS_HEIGHT, CANVAS_WIDTH, 3))
+            for q_i, (sub_idx, at_sec, cy0, cy1) in enumerate(norm_queries):
+                dist = abs(t_frame - at_sec)
+                # 严格小于以保证等距时保留较早帧，与 min(cached_frames, ...) 完全等价
+                if dist < best_dist[q_i]:
+                    best_dist[q_i] = dist
+                    best_strips[sub_idx] = frame[cy0:cy1, :, :].copy()
+            frame_idx += 1
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0 or frame_idx <= 0:
+            return {}
+        return best_strips
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        return {}
+
+
 def _extract_subtitle_bg_frames_batch(
     ffmpeg_bin: str,
     video_path: Path,
     fps_sample: float = 2.0,
 ) -> List[Tuple[float, np.ndarray]]:
-    """一次 ffmpeg 进程以 fps_sample 抽全片底图至内存缓存，供全部字幕毫秒级裁切亮底横条（替代 60 次独立 ffmpeg seek 启动）。"""
-    import subprocess
+    """流式 Popen 逐帧抽取全片底图至内存缓存（避免 subprocess.run 双份 rawvideo 峰值拷贝，向后兼容既有签名）。"""
     if not video_path.is_file():
         return []
     cmd = [
@@ -564,15 +639,33 @@ def _extract_subtitle_bg_frames_batch(
         "-f", "rawvideo",
         "-",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
-    if res.returncode != 0 or not res.stdout:
-        return []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     frame_bytes = CANVAS_WIDTH * CANVAS_HEIGHT * 3
-    n_frames = len(res.stdout) // frame_bytes
-    if n_frames <= 0:
+    frames: List[Tuple[float, np.ndarray]] = []
+    frame_idx = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = _read_pipe_exact(proc.stdout, frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape((CANVAS_HEIGHT, CANVAS_WIDTH, 3)).copy()
+            frames.append((round((frame_idx + 0.5) / fps_sample, 3), arr))
+            frame_idx += 1
+        proc.stdout.close()
+        if proc.wait() != 0:
+            return []
+        return frames
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait()
+        except Exception:
+            pass
         return []
-    arr = np.frombuffer(res.stdout[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, CANVAS_HEIGHT, CANVAS_WIDTH, 3))
-    return [(round((i + 0.5) / fps_sample, 3), arr[i]) for i in range(n_frames)]
 
 
 def _subtitle_bg_strip_from_cache(
@@ -3999,6 +4092,48 @@ def render_mp4(
         except Exception as _v11_co_exc:
             print(f"[render] [WARN] V11 HTML 前景花字批渲染降级: {_v11_co_exc}")
 
+    if (not preview) and (pkg_data.get("visual_elements")):
+        try:
+            from render_template_overlays import (
+                ELEMENT_CHOREO_MODES,
+                V6_CARD_VARIANTS,
+                prewarm_web_overlays_batch,
+            )
+            pkg_prewarm_specs: List[Dict[str, Any]] = []
+            pkg_fallback_cache: Dict[int, Any] = {}
+            for _p_i, _p_el in enumerate(pkg_data.get("visual_elements") or []):
+                _st = max(0.0, frames_to_sec(int(_p_el.get("start_frame", 0)), fps))
+                _et = min(exact_dur, frames_to_sec(int(_p_el.get("end_frame", 0)), fps))
+                if _et <= _st or (_et - _st) > 12.0:
+                    continue
+                _ek = str(_p_el.get("kind") or _p_el.get("type") or "")
+                if _ek in ("persistent_top_bar", "opening_profile_card"):
+                    continue
+                _is_web_el = (
+                    str(_p_el.get("element_choreo") or "").strip() in ELEMENT_CHOREO_MODES
+                    or _p_el.get("variant") in V6_CARD_VARIANTS
+                    or (_p_el.get("render_backend") == "web_spring" and _p_el.get("variant") != "bridge_bar")
+                )
+                if not _is_web_el:
+                    continue
+                if str(_p_el.get("element_choreo") or "").strip() not in ELEMENT_CHOREO_MODES:
+                    _fb_im = render_packaging_png(_p_el, style_id=style_id, color_plan=color_plan, font_candidates=tpl.get("font_candidates"))
+                    pkg_fallback_cache[_p_i] = _fb_im
+                else:
+                    _fb_im = None
+                pkg_prewarm_specs.append({
+                    "elem": _p_el,
+                    "duration_sec": max(0.4, _et - _st),
+                    "font_candidates": tpl.get("font_candidates"),
+                    "fallback_static_img": _fb_im,
+                })
+            if len(pkg_prewarm_specs) >= 2:
+                prewarm_web_overlays_batch(pkg_prewarm_specs, work_dir, fps=fps, default_font_candidates=tpl.get("font_candidates"))
+        except Exception:
+            pkg_fallback_cache = {}
+    else:
+        pkg_fallback_cache = {}
+
     # 先预渲染包装图层，以便把与全屏分层抠像（layered_cutout_over_broll）重叠的大字/巨字压进「人物背后 4 层纵深」
     prepared_pkg_ovs: List[Tuple[int, Dict[str, Any], Path, int, int, float, float, Optional[Tuple[int, int, int, int]], bool, bool]] = []
     pkg_motion_persist_records: List[Dict[str, Any]] = []
@@ -4109,7 +4244,9 @@ def render_mp4(
             try:
                 from render_template_overlays import render_animated_overlay_mov
                 mov_p = work_dir / f"pkg_{idx:03d}.mov"
-                fallback_img = render_packaging_png(elem, style_id=style_id, color_plan=color_plan, font_candidates=tpl.get("font_candidates"))
+                fallback_img = pkg_fallback_cache.get(idx)
+                if fallback_img is None:
+                    fallback_img = render_packaging_png(elem, style_id=style_id, color_plan=color_plan, font_candidates=tpl.get("font_candidates"))
                 anim_res = render_animated_overlay_mov(
                     elem=elem,
                     out_mov=mov_p,
@@ -4254,16 +4391,20 @@ def render_mp4(
     # 动态花字舞台图层（style_02 等启用 kinetic_stage 时，一并接入舞台动画、压暗留底与人后弹幕夹层）
     ks_block = pkg_data.get("kinetic_stage") or {}
     if ks_block.get("enabled"):
-        from render_template_overlays import render_kinetic_stage_item_png, render_animated_overlay_mov
+        from render_template_overlays import (
+            prewarm_web_overlays_batch,
+            render_animated_overlay_mov,
+            render_kinetic_stage_item_png,
+        )
         ks_items = list(ks_block.get("items") or [])
         ks_base_idx = len(prepared_pkg_ovs) + 1000
+        ks_prepared: List[Tuple[int, Dict[str, Any], float, float, bool, Optional[List[str]], Any]] = []
+        ks_prewarm_specs: List[Dict[str, Any]] = []
         for k_i, k_elem in enumerate(ks_items):
             s_t = max(0.0, float(k_elem.get("start_sec") or 0.0))
             e_t = min(exact_dur, float(k_elem.get("end_sec") or (s_t + 0.5)))
             if e_t <= s_t:
                 continue
-            ov_path_k: Optional[Path] = None
-            is_vid_k = False
             needs_mov_k = bool(
                 (not preview)
                 and (
@@ -4281,6 +4422,20 @@ def render_mp4(
             static_im = render_kinetic_stage_item_png(k_elem, font_candidates=k_font_cands)
             if static_im is None:
                 continue
+            ks_prepared.append((k_i, k_elem, s_t, e_t, needs_mov_k, k_font_cands, static_im))
+            if needs_mov_k:
+                ks_prewarm_specs.append({
+                    "elem": k_elem,
+                    "duration_sec": max(0.35, e_t - s_t),
+                    "font_candidates": k_font_cands,
+                    "fallback_static_img": static_im,
+                })
+        if (not preview) and len(ks_prewarm_specs) >= 2:
+            prewarm_web_overlays_batch(ks_prewarm_specs, work_dir, fps=fps)
+
+        for k_i, k_elem, s_t, e_t, needs_mov_k, k_font_cands, static_im in ks_prepared:
+            ov_path_k: Optional[Path] = None
+            is_vid_k = False
             pw, ph = static_im.size
             if needs_mov_k:
                 mov_kp = work_dir / f"ks_{k_i:03d}.mov"
@@ -4457,14 +4612,29 @@ def render_mp4(
             fps=fps, preview=preview, audio_in=None, dur=exact_dur, tag="a",
         )
 
-    bg_frame_cache: List[Tuple[float, np.ndarray]] = (
-        _extract_subtitle_bg_frames_batch(ffmpeg_bin, probe_src, fps_sample=2.0)
-        if (subtitles_present and not preview)
-        else []
+    sub_entries = subs_data.get("entries") or []
+    sub_queries: List[Tuple[int, float, int, int]] = []
+    if subtitles_present and not preview:
+        for idx, sub in enumerate(sub_entries):
+            if sub.get("suppressed"):
+                continue
+            s_t = max(0.0, float(sub.get("start_sec", 0.0)))
+            e_t = min(exact_dur, float(sub.get("end_sec", s_t + 0.5)))
+            if e_t <= s_t:
+                continue
+            fb = sub.get("final_bbox") or sub.get("bbox") or {}
+            if fb:
+                bg_y0 = max(0, int(fb.get("y", 0)) - 40)
+                bg_y1 = min(CANVAS_HEIGHT, int(fb.get("y", 0)) + int(fb.get("h", 0)) + 40)
+                sub_queries.append((idx, (s_t + e_t) / 2.0, bg_y0, bg_y1))
+    bg_strip_map: Dict[int, np.ndarray] = (
+        _extract_subtitle_bg_strips_streaming(ffmpeg_bin, probe_src, sub_queries, fps_sample=2.0)
+        if sub_queries
+        else {}
     )
     subtitle_render_log: List[Dict[str, Any]] = []
     rendered_sub_count = 0
-    for idx, sub in enumerate(subs_data.get("entries") or []):
+    for idx, sub in enumerate(sub_entries):
         if sub.get("suppressed"):
             continue
         s_t = max(0.0, float(sub.get("start_sec", 0.0)))
@@ -4488,8 +4658,8 @@ def render_mp4(
         if fb:
             bg_y0 = max(0, int(fb.get("y", 0)) - 40)
             bg_y1 = min(CANVAS_HEIGHT, int(fb.get("y", 0)) + int(fb.get("h", 0)) + 40)
-            if bg_frame_cache:
-                bg_strip = _subtitle_bg_strip_from_cache(bg_frame_cache, (s_t + e_t) / 2.0, bg_y0, bg_y1)
+            if idx in bg_strip_map:
+                bg_strip = bg_strip_map[idx]
             else:
                 bg_strip = _subtitle_bg_strip(
                     ffmpeg_bin, probe_src, (s_t + e_t) / 2.0, bg_y0, bg_y1, work_dir, f"{idx:03d}"
