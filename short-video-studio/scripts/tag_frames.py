@@ -49,6 +49,7 @@ from common import (
     ensure_image_decodable,
     ffprobe_media,
     find_bin,
+    http_request_bytes,
     maybe_reexec_in_venv,
     media_duration_sec,
     write_json,
@@ -828,13 +829,12 @@ def _vlm_describe(cfg: Dict[str, str], images: List[Path], hint: str) -> Optiona
         "max_tokens": 80,
     }).encode("utf-8")
     url = cfg["endpoint"].rstrip("/") + "/chat/completions"
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
+    req_headers: Dict[str, str] = {"Content-Type": "application/json"}
     if cfg.get("key"):
-        req.add_header("Authorization", f"Bearer {cfg['key']}")
+        req_headers["Authorization"] = f"Bearer {cfg['key']}"
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
+        raw_bytes = http_request_bytes(url, data=body, headers=req_headers, method="POST", timeout=90)
+        doc = json.loads(raw_bytes.decode("utf-8"))
         msg = (doc.get("choices") or [{}])[0].get("message") or {}
         txt = str(msg.get("content") or "").strip()
         return re.sub(r"\s+", "", txt)[:60] or None
@@ -874,13 +874,12 @@ def _vlm_describe_subsegment(
         "max_tokens": 180,
     }).encode("utf-8")
     url = cfg["endpoint"].rstrip("/") + "/chat/completions"
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
+    req_headers_sub: Dict[str, str] = {"Content-Type": "application/json"}
     if cfg.get("key"):
-        req.add_header("Authorization", f"Bearer {cfg['key']}")
+        req_headers_sub["Authorization"] = f"Bearer {cfg['key']}"
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
+        raw_bytes = http_request_bytes(url, data=body, headers=req_headers_sub, method="POST", timeout=90)
+        doc = json.loads(raw_bytes.decode("utf-8"))
         msg = (doc.get("choices") or [{}])[0].get("message") or {}
         raw_txt = str(msg.get("content") or "").strip()
     except Exception as exc:

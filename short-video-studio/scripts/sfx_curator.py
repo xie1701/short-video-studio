@@ -27,6 +27,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from common import (
     ASSETS_DIR,
+    http_request_bytes,
     maybe_reexec_in_venv,
     read_json,
     read_wav_as_48k_stereo,
@@ -77,9 +78,7 @@ def _default_fetch(url: str, timeout: int = 30) -> bytes:
             return resp.content
         except ImportError:
             pass
-    req = urllib.request.Request(url, headers=_HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    return http_request_bytes(url, headers=_HTTP_HEADERS, timeout=timeout)
 
 
 def is_commercial_license(license_name: str, commercial_ok_flag: Optional[bool] = None) -> bool:

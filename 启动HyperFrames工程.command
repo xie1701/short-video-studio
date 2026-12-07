@@ -80,15 +80,40 @@ check_environment() {
   if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "[WARN] 未检测到 ffmpeg：预览可打开，但渲染导出 MP4 时需先执行 brew install ffmpeg。"
   fi
+  HF_CMD=()
   if [ -n "${SVS_HYPERFRAMES_CLI:-}" ]; then
     HF_CMD=("${SVS_HYPERFRAMES_CLI}")
   elif command -v hyperframes >/dev/null 2>&1; then
     HF_CMD=(hyperframes)
-  elif command -v npx >/dev/null 2>&1; then
-    HF_CMD=(npx --yes --prefer-offline hyperframes@0.9.72)
   else
-    echo "[ERROR] 未检测到 npx，请重新安装 Node.js >= 22。"
-    return 1
+    local hf_cache="${HOME}/.short-video-studio/cache/hf_mjs_0.9.72.path"
+    local hf_mjs=""
+    if [ -s "${hf_cache}" ]; then
+      hf_mjs="$(cat "${hf_cache}" 2>/dev/null || true)"
+    fi
+    if [ -n "${hf_mjs}" ] && [ -f "${hf_mjs}" ]; then
+      HF_CMD=(node "${hf_mjs}")
+    else
+      local pkg
+      for pkg in "${npm_config_cache:-$HOME/.npm}"/_npx/*/node_modules/hyperframes/package.json; do
+        [ -f "${pkg}" ] || continue
+        if [ "$(node -p 'require(process.argv[1]).version' "${pkg}" 2>/dev/null || true)" = "0.9.72" ] && [ -f "${pkg%/*}/bin/hyperframes.mjs" ]; then
+          hf_mjs="${pkg%/*}/bin/hyperframes.mjs"
+          mkdir -p "$(dirname "${hf_cache}")" 2>/dev/null || true
+          printf '%s' "${hf_mjs}" > "${hf_cache}" 2>/dev/null || true
+          HF_CMD=(node "${hf_mjs}")
+          break
+        fi
+      done
+    fi
+    if [ -z "${HF_CMD[0]:-}" ]; then
+      if command -v npx >/dev/null 2>&1; then
+        HF_CMD=(npx --yes --prefer-offline hyperframes@0.9.72)
+      else
+        echo "[ERROR] 未检测到 npx，请重新安装 Node.js >= 22。"
+        return 1
+      fi
+    fi
   fi
   echo "[OK] Node $(node -v) | 启动命令: ${HF_CMD[*]}"
   return 0

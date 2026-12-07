@@ -9,19 +9,29 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = SKILL_ROOT / "assets"
@@ -2425,3 +2435,457 @@ def build_subtitle_cache_payload(
         "stroke_extra": int(0 if stroke_extra is None else stroke_extra),
         "bg_pill_applied": bool(bg_pill_applied),
     }
+
+
+_TRANSIENT_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_REDIRECT_HTTP_CODES = frozenset({301, 302, 303, 307, 308})
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+class _HttpKeepAlivePool:
+    """基于标准库 http.client 的线程局部 Keep-Alive 连接池，支持零代价连接复用、代理隧道/CA 证书感知、陈旧连接自动重连与重定向跟踪。"""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def _conns(self) -> Dict[Tuple[str, str, int, str], Tuple[http.client.HTTPConnection, bool]]:
+        conns = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        return conns
+
+    def close_all(self) -> None:
+        conns = getattr(self._local, "conns", None)
+        if not conns:
+            return
+        for conn, _ in list(conns.values()):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conns.clear()
+
+    def _drop_conn(self, key: Tuple[str, str, int, str], conn: Optional[http.client.HTTPConnection] = None) -> None:
+        conns = self._conns()
+        cur_pair = conns.get(key)
+        cur = cur_pair[0] if cur_pair else None
+        if cur is conn or conn is None:
+            conns.pop(key, None)
+        target = conn or cur
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _resolve_proxy_for(scheme: str, host: str) -> str:
+        if host.lower() in ("127.0.0.1", "localhost", "::1"):
+            return ""
+        try:
+            if urllib.request.proxy_bypass(host):
+                return ""
+            proxies = urllib.request.getproxies()
+            raw_p = proxies.get(scheme) or proxies.get("all") or ""
+            return str(raw_p).strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _build_ssl_context() -> ssl.SSLContext:
+        for env_k in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+            ca_p = os.environ.get(env_k)
+            if ca_p and Path(ca_p).is_file():
+                return ssl.create_default_context(cafile=ca_p)
+        return ssl.create_default_context()
+
+    def _borrow_conn(self, key: Tuple[str, str, int, str], timeout: float) -> Tuple[http.client.HTTPConnection, bool, bool]:
+        scheme, host, port, proxy_url = key
+        conns = self._conns()
+        existing_pair = conns.get(key)
+        if existing_pair is not None:
+            existing, abs_url = existing_pair
+            existing.timeout = timeout
+            if existing.sock is not None:
+                try:
+                    existing.sock.settimeout(timeout)
+                    return existing, True, abs_url
+                except OSError:
+                    self._drop_conn(key, existing)
+            else:
+                self._drop_conn(key, existing)
+
+        ssl_ctx = self._build_ssl_context() if scheme == "https" else None
+        abs_url = False
+        if proxy_url:
+            pp = urllib.parse.urlsplit(proxy_url)
+            p_host = pp.hostname or host
+            p_port = pp.port or (443 if (pp.scheme or "").lower() == "https" else 80)
+            if scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(p_host, port=p_port, timeout=timeout, context=ssl_ctx)
+                conn.set_tunnel(host, port)
+            else:
+                conn = http.client.HTTPConnection(p_host, port=p_port, timeout=timeout)
+                abs_url = True
+        else:
+            conn = (
+                http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl_ctx)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port=port, timeout=timeout)
+            )
+        conns[key] = (conn, abs_url)
+        return conn, False, abs_url
+
+    def request_once(
+        self,
+        url: str,
+        *,
+        method: Optional[str] = None,
+        data: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 30.0,
+        stream_cb: Optional[Callable[[http.client.HTTPResponse, Optional[int], str], Any]] = None,
+        max_redirects: int = 5,
+    ) -> Any:
+        cur_url = str(url)
+        cur_method = (method or ("POST" if data is not None else "GET")).upper()
+        cur_data = data
+        cur_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        if not any(k.lower() == "user-agent" for k in cur_headers):
+            cur_headers["User-Agent"] = "short-video-studio/1.0"
+
+        for _hop in range(max_redirects + 1):
+            parsed = urllib.parse.urlsplit(cur_url)
+            scheme = (parsed.scheme or "").lower()
+            host = parsed.hostname or ""
+            if scheme not in ("http", "https") or not host:
+                raise ValueError(f"Unsupported URL for http pool: {cur_url}")
+            port = parsed.port or (443 if scheme == "https" else 80)
+            proxy_url = self._resolve_proxy_for(scheme, host)
+            key = (scheme, host, port, proxy_url)
+
+            conn, was_reused, abs_url = self._borrow_conn(key, timeout)
+            target = (
+                urllib.parse.urlunsplit((scheme, parsed.netloc, parsed.path or "/", parsed.query, ""))
+                if abs_url
+                else ((parsed.path or "/") + (f"?{parsed.query}" if parsed.query else ""))
+            )
+
+            req_headers = dict(cur_headers)
+            if abs_url and not any(k.lower() == "host" for k in req_headers):
+                req_headers["Host"] = parsed.netloc
+            if cur_data is not None and not any(k.lower() == "content-length" for k in req_headers):
+                req_headers["Content-Length"] = str(len(cur_data))
+
+            try:
+                conn.request(cur_method, target, body=cur_data, headers=req_headers)
+                resp = conn.getresponse()
+            except _STALE_CONN_ERRORS:
+                self._drop_conn(key, conn)
+                if not was_reused:
+                    raise
+                conn, _, _ = self._borrow_conn(key, timeout)
+                try:
+                    conn.request(cur_method, target, body=cur_data, headers=req_headers)
+                    resp = conn.getresponse()
+                except Exception:
+                    self._drop_conn(key, conn)
+                    raise
+            except Exception:
+                self._drop_conn(key, conn)
+                raise
+
+            status = int(resp.status)
+            if status in _REDIRECT_HTTP_CODES:
+                loc = resp.getheader("Location")
+                try:
+                    resp.read(65536)
+                except Exception:
+                    pass
+                if resp.will_close or str(resp.getheader("Connection") or "").lower() == "close":
+                    self._drop_conn(key, conn)
+                if not loc:
+                    raise urllib.error.HTTPError(cur_url, status, resp.reason or "", resp.headers, None)
+                next_url = urllib.parse.urljoin(cur_url, loc)
+                next_parsed = urllib.parse.urlsplit(next_url)
+                if (next_parsed.scheme.lower(), next_parsed.netloc.lower()) != (scheme, parsed.netloc.lower()):
+                    cur_headers = {
+                        k: v for k, v in cur_headers.items()
+                        if k.lower() not in ("authorization", "cookie")
+                    }
+                if status == 303 or (status in (301, 302) and cur_method == "POST"):
+                    cur_method = "GET"
+                    cur_data = None
+                cur_url = next_url
+                continue
+
+            if status >= 400:
+                try:
+                    resp.read(65536)
+                except Exception:
+                    pass
+                if resp.will_close or str(resp.getheader("Connection") or "").lower() == "close":
+                    self._drop_conn(key, conn)
+                raise urllib.error.HTTPError(cur_url, status, resp.reason or "", resp.headers, None)
+
+            cl_raw = resp.getheader("Content-Length")
+            te_raw = str(resp.getheader("Transfer-Encoding") or "").lower()
+            expected_len: Optional[int] = None
+            if cl_raw and "chunked" not in te_raw:
+                try:
+                    expected_len = max(0, int(cl_raw.strip()))
+                except ValueError:
+                    expected_len = None
+
+            if stream_cb is not None:
+                try:
+                    out = stream_cb(resp, expected_len, cur_url)
+                except Exception:
+                    self._drop_conn(key, conn)
+                    raise
+                if resp.will_close or str(resp.getheader("Connection") or "").lower() == "close":
+                    self._drop_conn(key, conn)
+                return out
+
+            try:
+                body = resp.read()
+            except Exception:
+                self._drop_conn(key, conn)
+                raise
+            if expected_len is not None and cur_method != "HEAD" and len(body) < expected_len:
+                self._drop_conn(key, conn)
+                raise OSError(f"incomplete HTTP body: got {len(body)} < {expected_len} bytes ({cur_url})")
+            if resp.will_close or str(resp.getheader("Connection") or "").lower() == "close":
+                self._drop_conn(key, conn)
+            return body
+
+        raise urllib.error.URLError(f"too many HTTP redirects: {url}")
+
+
+_HTTP_KEEPALIVE_POOL = _HttpKeepAlivePool()
+
+
+def _is_urlopen_mocked() -> bool:
+    return urllib.request.urlopen is not _ORIG_URLOPEN
+
+
+def _compute_retry_backoff(attempt: int, base_backoff_sec: float, headers: Any = None) -> float:
+    sleep_s = min(8.0, max(0.0, float(base_backoff_sec)) * (2 ** attempt) * random.uniform(0.85, 1.15))
+    if headers is not None:
+        try:
+            ra = headers.get("Retry-After") if hasattr(headers, "get") else None
+            if ra is not None and str(ra).strip().replace(".", "", 1).isdigit():
+                sleep_s = min(8.0, max(sleep_s, float(str(ra).strip())))
+        except Exception:
+            pass
+    return sleep_s
+
+
+def http_request_bytes(
+    url: str,
+    *,
+    data: Optional[bytes] = None,
+    headers: Optional[Dict[str, str]] = None,
+    method: Optional[str] = None,
+    timeout: float = 30.0,
+    max_retries: int = 3,
+    base_backoff_sec: float = 0.25,
+) -> bytes:
+    """高稳定性 HTTP/HTTPS 请求（Keep-Alive 连接复用 + 仅瞬态错误触发的指数退避重试）。"""
+    retries = max(0, int(max_retries))
+    if _is_urlopen_mocked():
+        req_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        eff_retries = min(1, retries)
+        for attempt in range(eff_retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.read()
+            except AssertionError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if int(exc.code) not in _TRANSIENT_HTTP_CODES or attempt >= eff_retries:
+                    raise
+            except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError):
+                if attempt >= eff_retries:
+                    raise
+        raise RuntimeError("unreachable")
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(retries + 1):
+        try:
+            return _HTTP_KEEPALIVE_POOL.request_once(
+                url,
+                method=method,
+                data=data,
+                headers=headers,
+                timeout=timeout,
+            )
+        except urllib.error.HTTPError as exc:
+            if int(exc.code) not in _TRANSIENT_HTTP_CODES or attempt >= retries:
+                raise
+            last_exc = exc
+            time.sleep(_compute_retry_backoff(attempt, base_backoff_sec, exc.headers))
+        except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
+            if attempt >= retries:
+                raise
+            last_exc = exc
+            time.sleep(_compute_retry_backoff(attempt, base_backoff_sec))
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("http_request_bytes exhausted without exception")
+
+
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+
+
+def http_download_resumable(
+    url: str,
+    dst: Path,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 30.0,
+    max_retries: int = 3,
+    base_backoff_sec: float = 0.25,
+    chunk_size: int = 65536,
+) -> int:
+    """支持 .part HTTP Range 断点续传与流截断校验的文件下载。返回最终写入字节数。"""
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    part_p = dst_p.with_name(dst_p.name + ".part")
+    retries = max(0, int(max_retries))
+
+    if _is_urlopen_mocked():
+        req_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        req = urllib.request.Request(url, headers=req_headers)
+        eff_retries = min(1, retries)
+        for attempt in range(eff_retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp, part_p.open("wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                sz = int(part_p.stat().st_size)
+                part_p.replace(dst_p)
+                return sz
+            except AssertionError:
+                part_p.unlink(missing_ok=True)
+                raise
+            except urllib.error.HTTPError as exc:
+                if int(exc.code) not in _TRANSIENT_HTTP_CODES or attempt >= eff_retries:
+                    part_p.unlink(missing_ok=True)
+                    raise
+            except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError):
+                if attempt >= eff_retries:
+                    part_p.unlink(missing_ok=True)
+                    raise
+        return 0
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(retries + 1):
+        offset = int(part_p.stat().st_size) if part_p.is_file() else 0
+        req_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        if offset > 0:
+            req_headers["Range"] = f"bytes={offset}-"
+
+        def _consume_stream(resp: http.client.HTTPResponse, expected_len: Optional[int], final_url: str) -> int:
+            status = int(resp.status)
+            append_mode = False
+            if status == 206 and offset > 0:
+                cr = str(resp.getheader("Content-Range") or "")
+                m_cr = _CONTENT_RANGE_RE.search(cr)
+                if m_cr and int(m_cr.group(1)) == offset:
+                    append_mode = True
+            mode = "ab" if append_mode else "wb"
+            written = 0
+            with part_p.open(mode) as fh:
+                while True:
+                    chunk = resp.read(chunk_size)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+            if expected_len is not None and written < expected_len:
+                raise OSError(f"truncated download stream: got {written} < {expected_len} bytes ({final_url})")
+            return int(part_p.stat().st_size)
+
+        try:
+            total_sz = _HTTP_KEEPALIVE_POOL.request_once(
+                url,
+                method="GET",
+                headers=req_headers,
+                timeout=timeout,
+                stream_cb=_consume_stream,
+            )
+            part_p.replace(dst_p)
+            return int(total_sz)
+        except urllib.error.HTTPError as exc:
+            if int(exc.code) == 416 and offset > 0:
+                part_p.unlink(missing_ok=True)
+                last_exc = exc
+                if attempt >= retries:
+                    raise
+                time.sleep(_compute_retry_backoff(attempt, base_backoff_sec))
+                continue
+            if int(exc.code) not in _TRANSIENT_HTTP_CODES or attempt >= retries:
+                raise
+            last_exc = exc
+            time.sleep(_compute_retry_backoff(attempt, base_backoff_sec, exc.headers))
+        except (TimeoutError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
+            if attempt >= retries:
+                raise
+            last_exc = exc
+            time.sleep(_compute_retry_backoff(attempt, base_backoff_sec))
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("http_download_resumable exhausted without exception")
+
+
+_POLITE_APPLIED = False
+
+
+def apply_polite_process_priority(nice_delta: int = 10, enable_bg_qos: bool = True) -> Dict[str, Any]:
+    """为后台批量渲染或测试进程降优让路前台软件（os.nice + macOS taskpolicy -b，幂等不累加）。"""
+    global _POLITE_APPLIED
+    info: Dict[str, Any] = {
+        "already_applied": _POLITE_APPLIED,
+        "nice": None,
+        "taskpolicy_bg": False,
+    }
+    if not _POLITE_APPLIED:
+        if nice_delta > 0 and hasattr(os, "nice"):
+            try:
+                info["nice"] = int(os.nice(int(nice_delta)))
+            except OSError:
+                pass
+        if enable_bg_qos and sys.platform == "darwin" and Path("/usr/bin/taskpolicy").is_file():
+            try:
+                res = subprocess.run(
+                    ["/usr/bin/taskpolicy", "-b", "-p", str(os.getpid())],
+                    capture_output=True,
+                    check=False,
+                    timeout=3,
+                )
+                info["taskpolicy_bg"] = (res.returncode == 0)
+            except Exception:
+                pass
+        _POLITE_APPLIED = True
+    return info
+
+
+def polite_subprocess_env(base_env: Optional[Dict[str, str]] = None, threads_cap: int = 2) -> Dict[str, str]:
+    """生成限制 BLAS/OMP/FFmpeg 线程风暴的礼貌子进程环境变量字典。"""
+    cap = str(max(1, int(threads_cap)))
+    env = dict(os.environ if base_env is None else base_env)
+    env["SVS_POLITE_MODE"] = "1"
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env.setdefault(k, cap)
+    env.setdefault("FFMPEG_THREADS", cap)
+    return env

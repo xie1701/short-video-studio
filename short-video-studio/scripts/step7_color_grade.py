@@ -569,18 +569,50 @@ def probe_luma_percentiles(path_str: str, start_sec: float = 0.0,
         cmd += ["-t", f"{max(0.2, float(dur_sec)):.3f}"]
     chain = (pre_vf + "," if pre_vf else "") + "fps=2,scale=64:114"
     cmd += ["-i", str(src), "-vf", chain, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
-    try:
-        raw = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
-    except Exception:
-        _LUMA_PCT_CACHE[key] = None
-        return None
     frame_bytes = 64 * 114 * 3
-    n = len(raw) // frame_bytes
-    if n <= 0:
+    chunk_target = frame_bytes * 16
+    luma_chunks: List[np.ndarray] = []
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        carry = bytearray()
+        while True:
+            piece = proc.stdout.read(chunk_target)
+            if not piece:
+                break
+            carry.extend(piece)
+            usable = (len(carry) // frame_bytes) * frame_bytes
+            if usable >= frame_bytes:
+                n_c = usable // frame_bytes
+                arr = (
+                    np.frombuffer(memoryview(carry)[:usable], dtype=np.uint8)
+                    .reshape(n_c, 114, 64, 3)
+                    .astype(np.float32)
+                    / 255.0
+                )
+                luma_c = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).ravel()
+                luma_chunks.append(luma_c)
+                del arr
+                del carry[:usable]
+        proc.stdout.close()
+        proc.wait()
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait()
+            except Exception:
+                pass
         _LUMA_PCT_CACHE[key] = None
         return None
-    arr = np.frombuffer(raw[: n * frame_bytes], dtype=np.uint8).reshape(n, 114, 64, 3).astype(np.float32) / 255.0
-    luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    if not luma_chunks:
+        _LUMA_PCT_CACHE[key] = None
+        return None
+    luma = luma_chunks[0] if len(luma_chunks) == 1 else np.concatenate(luma_chunks)
     p05, p50, p95 = (float(v) for v in np.percentile(luma, [5, 50, 95]))
     out = (_clampf(p05, 0.0, 1.0), _clampf(p50, 0.0, 1.0), _clampf(p95, 0.0, 1.0))
     _LUMA_PCT_CACHE[key] = out

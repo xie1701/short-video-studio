@@ -475,6 +475,13 @@ async function openReadyPage(browser, port, pageName, W, H, scale = 1, queryStr 
 
   await logGpuCapabilitiesOnce(page, gpuMode);
 
+  await page.evaluate(async () => {
+    if (document.fonts && document.fonts.ready) {
+      await document.fonts.ready.catch(() => {});
+    }
+    window.__SVS_FONTS_READY = true;
+  }).catch(() => {});
+
   const pageMeta = await page.evaluate(() => {
     const m = window.__SVS_STAGE_META || {};
     const om = window.OPUSCAR_META && typeof window.OPUSCAR_META === "object" ? window.OPUSCAR_META : null;
@@ -520,8 +527,9 @@ async function checkGlLost(page) {
 async function seekPage(page, t, frameCenterT = null) {
   return await page.evaluate(
     async ([curT, ft]) => {
-      if (document.fonts && document.fonts.ready) {
+      if (!window.__SVS_FONTS_READY && document.fonts && document.fonts.ready) {
         await document.fonts.ready.catch(() => {});
+        window.__SVS_FONTS_READY = true;
       }
       if (typeof window.seek === "function") {
         await window.seek(curT, ft);
@@ -530,8 +538,15 @@ async function seekPage(page, t, frameCenterT = null) {
       } else if (window.__timelines && window.__timelines.main) {
         window.__timelines.main.seek(curT);
       }
-      const imgs = Array.from(document.querySelectorAll("img"));
-      await Promise.all(imgs.map((im) => (im.complete ? Promise.resolve() : im.decode().catch(() => {}))));
+      const rawImgs = document.images;
+      if (rawImgs && rawImgs.length > 0) {
+        const pending = [];
+        for (let i = 0; i < rawImgs.length; i++) {
+          const im = rawImgs[i];
+          if (!im.complete) pending.push(im.decode().catch(() => {}));
+        }
+        if (pending.length > 0) await Promise.all(pending);
+      }
       void (document.body && document.body.offsetHeight);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       return {
