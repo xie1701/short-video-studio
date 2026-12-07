@@ -188,7 +188,7 @@ class W0SingleSourceTruthTests(unittest.TestCase):
 
 
 class W0PlaybooksIntegrityTests(unittest.TestCase):
-    """验收维度 2：24 份 Playbook 无截断乱句、无描边/底框冲突且零隐私路径泄漏。"""
+    """验收维度 2：单源 style_playbooks.json（及可选 playbooks/*.md）无截断乱句、无描边/底框冲突且零隐私路径泄漏。"""
 
     def test_24_playbooks_no_truncation_no_fake_stroke_no_bg_conflict(self) -> None:
         templates = common.load_subtitle_templates()
@@ -202,44 +202,40 @@ class W0PlaybooksIntegrityTests(unittest.TestCase):
 
         pb_doc = json.loads(pb_json_txt)
         for sid in STYLE_IDS:
-            md_p = pb_dir / f"{sid}.md"
-            self.assertTrue(md_p.is_file(), f"缺少 {md_p.name}")
-            txt = md_p.read_text(encoding="utf-8")
+            entry = pb_doc["styles"][sid]
+            typo = entry["typography_and_palette"]
+            tpl = templates[sid]
+            self.assertEqual(int(typo.get("stroke_width", 0)), 0, f"{sid} stroke_width 必须为 0")
+            self.assertEqual(typo["primary_color"], tpl["primary_color"], sid)
+            self.assertEqual(typo["keyword_color"], tpl["keyword_color"], sid)
 
-            # 无截断乱句与隐私泄漏
-            self.assertNotIn("...", txt, f"{sid}.md 仍存在截断省略号")
-            self.assertNotIn("抠不...", txt, f"{sid}.md 仍存在抠像截断残句")
-            self.assertIsNone(PRIVACY_PATH_RE.search(txt), f"{sid}.md 存在路径隐私泄漏")
-
-            # 18 套抠像风格必须有完整收束句（MD 与 JSON 双端一致）
-            cutout_json = pb_doc["styles"][sid]["packaging_and_visual_grammar"]["cutout_rule"]
+            cutout_json = entry["packaging_and_visual_grammar"]["cutout_rule"]
             if sid in CUTOUT_STYLES:
-                self.assertIn(FULL_CUTOUT_CLOSING, txt, f"{sid}.md 缺少完整抠像说明句")
                 self.assertIn(FULL_CUTOUT_CLOSING, cutout_json, f"{sid} JSON 缺少完整抠像说明句")
 
-            # 色盘行必须与 templates.json 真值严格一致
-            palette_lines = [ln for ln in txt.splitlines() if ln.startswith("- **唯一色盘**：")]
-            self.assertEqual(len(palette_lines), 1, f"{sid}.md 唯一色盘行应唯一")
-            pline = palette_lines[0]
-            tpl = templates[sid]
-
-            self.assertNotRegex(pline, r"描边\s*`#", f"{sid}.md 色盘行仍误标有色描边: {pline}")
-            self.assertIn("stroke_width=0", pline, f"{sid}.md 色盘行必须标明无描边: {pline}")
-            self.assertIn(f"主字 `{tpl['primary_color']}`", pline, sid)
-            self.assertIn(f"核心高光 `{tpl['keyword_color']}`", pline, sid)
-
-            if sid in NO_SHADOW_STYLES:
-                self.assertIn("shadow=false", pline, f"{sid}.md 必须标明无阴影: {pline}")
-            else:
-                self.assertIn(f"阴影 `{tpl['shadow_color']}`", pline, f"{sid}.md 阴影色与真值不符: {pline}")
-
-            if sid in BG_BOX_STYLES:
-                self.assertIn("`#000000B2`", pline, f"{sid}.md 应标明实测方角底框 #000000B2: {pline}")
-            else:
-                self.assertIn("底框 无（`#00000000`）", pline, f"{sid}.md 无底框风格不应虚构底框: {pline}")
-                self.assertNotIn("rgba(0,0,0,0.65)", pline, sid)
-                self.assertNotIn("#B91C1C", pline, sid)
-                self.assertNotIn("rgba(18, 14, 12, 0.72)", pline, sid)
+            md_p = pb_dir / f"{sid}.md"
+            if md_p.is_file():
+                txt = md_p.read_text(encoding="utf-8")
+                self.assertNotIn("...", txt, f"{sid}.md 仍存在截断省略号")
+                self.assertNotIn("抠不...", txt, f"{sid}.md 仍存在抠像截断残句")
+                self.assertIsNone(PRIVACY_PATH_RE.search(txt), f"{sid}.md 存在路径隐私泄漏")
+                if sid in CUTOUT_STYLES:
+                    self.assertIn(FULL_CUTOUT_CLOSING, txt, f"{sid}.md 缺少完整抠像说明句")
+                palette_lines = [ln for ln in txt.splitlines() if ln.startswith("- **唯一色盘**：")]
+                self.assertEqual(len(palette_lines), 1, f"{sid}.md 唯一色盘行应唯一")
+                pline = palette_lines[0]
+                self.assertNotRegex(pline, r"描边\s*`#", f"{sid}.md 色盘行仍误标有色描边: {pline}")
+                self.assertIn("stroke_width=0", pline, f"{sid}.md 色盘行必须标明无描边: {pline}")
+                self.assertIn(f"主字 `{tpl['primary_color']}`", pline, sid)
+                self.assertIn(f"核心高光 `{tpl['keyword_color']}`", pline, sid)
+                if sid in NO_SHADOW_STYLES:
+                    self.assertIn("shadow=false", pline, f"{sid}.md 必须标明无阴影: {pline}")
+                else:
+                    self.assertIn(f"阴影 `{tpl['shadow_color']}`", pline, f"{sid}.md 阴影色与真值不符: {pline}")
+                if sid in BG_BOX_STYLES:
+                    self.assertIn("`#000000B2`", pline, f"{sid}.md 应标明实测方角底框 #000000B2: {pline}")
+                else:
+                    self.assertIn("底框 无（`#00000000`）", pline, f"{sid}.md 无底框风格不应虚构底框: {pline}")
 
 
 class W0BypassRemovalAndTamperGateTests(unittest.TestCase):

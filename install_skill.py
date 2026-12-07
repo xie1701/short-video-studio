@@ -19,13 +19,11 @@ if str(SOURCE / "scripts") not in sys.path:
     sys.path.insert(0, str(SOURCE / "scripts"))
 
 REQUIRED_DISTRIBUTABLE_ASSETS: tuple[str, ...] = (
-    "SKILL.md",
     "assets/style_spectrum/style_spectrum_library.json",
     "assets/style_spectrum/style_trigger_rules_visual.json",
     "assets/style_spectrum/style_trigger_rules_sfx_flower.json",
     "assets/style_spectrum/style_element_causality.json",
     "assets/subtitle_templates/templates.json",
-    "references/element-causality.md",
 )
 
 
@@ -36,8 +34,13 @@ def missing_distributable_assets(source: Path = SOURCE) -> list[str]:
 
 def recognized_skill(path: Path) -> bool:
     skill_file = path / "SKILL.md"
-    return skill_file.is_file() and bool(
-        re.search(r"(?m)^name:\s*short-video-studio\s*$", skill_file.read_text(encoding="utf-8"))
+    if skill_file.is_file():
+        return bool(
+            re.search(r"(?m)^name:\s*short-video-studio\s*$", skill_file.read_text(encoding="utf-8"))
+        )
+    return (
+        (path / "scripts" / "run_pipeline.py").is_file()
+        and (path / "assets" / "style_spectrum" / "style_spectrum_library.json").is_file()
     )
 
 

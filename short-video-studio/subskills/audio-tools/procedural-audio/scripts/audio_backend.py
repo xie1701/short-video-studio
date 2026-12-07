@@ -1,6 +1,6 @@
 """Bundled offline renderer; configure downloads via SOUND_* environment variables.
 
-See ../references/setup.md. No separate local_music installation is required.
+No separate local_music installation is required; run --doctor to check plugin and asset paths.
 The plugin-state adapter targets Surge XT 1.3.4, sfizz 1.2.3 and Pedalboard 0.9.26.
 """
 from pathlib import Path
@@ -44,7 +44,9 @@ SFIZZ_PLUGIN = _configured_path("SOUND_SFIZZ_PLUGIN", _first_existing([p / "sfiz
 
 def _plugin_path(path, setting):
     if not path.exists():
-        raise FileNotFoundError(f"Plugin not found: {path}. Install its VST3 download and set {setting}; see references/setup.md.")
+        raise FileNotFoundError(
+            f"Plugin not found: {path}. Install Surge XT / sfizz VST3 and set {setting} (run `python audio_backend.py --doctor` to verify paths)."
+        )
     return str(path)
 
 

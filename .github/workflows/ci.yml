@@ -1,0 +1,31 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches: [main, "feat/**", "agent/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-contracts-and-tests:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run static repo linter & AST test integrity checks
+        run: python3 dev_tools/repo_lint.py
+
+      - name: Check pipeline contracts & element causality schema
+        run: python3 short-video-studio/scripts/pipeline_contracts.py --check-causality
+
+      - name: Check single-source consistency
+        run: python3 dev_tools/audit_consistency.py
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v

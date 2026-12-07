@@ -74,6 +74,11 @@ def _norm_why(el: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只校验不写盘")
+    ap.add_argument(
+        "--emit-markdown",
+        action="store_true",
+        help="同时生成人类阅览用 references/element-causality.md（默认仅生成机器真值 JSON）",
+    )
     args = ap.parse_args()
 
     merged: Dict[str, Any] = {"version": "1.0", "domain": "all",
@@ -151,10 +156,12 @@ def main() -> None:
     OUT.write_text(text, encoding="utf-8")
     RUNTIME.parent.mkdir(parents=True, exist_ok=True)
     RUNTIME.write_text(text, encoding="utf-8")
-    DOC.write_text(render_doc(merged), encoding="utf-8")
     print(f"[merge] 写出 {OUT.relative_to(ROOT)}（{len(text)} B）")
     print(f"[merge] 写出 {RUNTIME.relative_to(ROOT)}")
-    print(f"[merge] 写出 {DOC.relative_to(ROOT)}")
+    if args.emit_markdown:
+        DOC.parent.mkdir(parents=True, exist_ok=True)
+        DOC.write_text(render_doc(merged), encoding="utf-8")
+        print(f"[merge] 写出 {DOC.relative_to(ROOT)}")
 
 
 def _fmt_drivers(el: Dict[str, Any]) -> List[str]:

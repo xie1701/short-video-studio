@@ -59,6 +59,7 @@ from common import (
     read_json,
     resolve_workspace_paths,
     run_cmd,
+    sync_deliverable_or_tree_file,
     write_json,
 )
 
@@ -3419,21 +3420,21 @@ def _run_opuscar_knowledge_animation(
     # 同步 00_style_frames_3up.png、双端可编辑工程（HyperFrames + 剪映原生草稿）与质检报告至 pipeline_dir / out_dir
     sf_src = Path(str(render_res.get("style_frames_3up") or ""))
     if sf_src.is_file():
-        shutil.copy2(sf_src, pipeline_dir / "00_style_frames_3up.png")
+        sync_deliverable_or_tree_file(sf_src, pipeline_dir / "00_style_frames_3up.png")
     ed_res = render_res.get("editables") or {}
     hf_src = Path(str(((ed_res.get("hyperframes") or {}).get("draft_dir")) or ""))
     if hf_src.is_dir():
         hf_dst = pipeline_dir / "hyperframes_draft"
         if hf_dst.exists():
             shutil.rmtree(hf_dst)
-        shutil.copytree(hf_src, hf_dst)
+        shutil.copytree(hf_src, hf_dst, copy_function=sync_deliverable_or_tree_file)
     jy_src = Path(str(((ed_res.get("jianying_native") or {}).get("draft_dir")) or ""))
     if jy_src.is_dir():
         jy_parent_dst = pipeline_dir / "jianying_native" / jy_src.name
         if jy_parent_dst.exists():
             shutil.rmtree(jy_parent_dst)
         jy_parent_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(jy_src, jy_parent_dst)
+        shutil.copytree(jy_src, jy_parent_dst, copy_function=sync_deliverable_or_tree_file)
 
     audit_payload = {
         "engine": "opuscar",
@@ -3506,12 +3507,13 @@ def _run_opuscar_knowledge_animation(
     for extra_name in ("00_treatment.json", "00_导演构想单.md", "00_style_frames_3up.png"):
         ep = pipeline_dir / extra_name
         if ep.is_file():
-            shutil.copy2(ep, out_dir_p / extra_name)
+            sync_deliverable_or_tree_file(ep, out_dir_p / extra_name)
     if (anim_dir / "out" / "editables").is_dir():
         ed_out_dst = out_dir_p / "editables"
         if ed_out_dst.exists():
             shutil.rmtree(ed_out_dst)
-        shutil.copytree(anim_dir / "out" / "editables", ed_out_dst)
+        shutil.copytree(anim_dir / "out" / "editables", ed_out_dst, copy_function=sync_deliverable_or_tree_file)
+    _auto_gc_workspace_tail(ws, args)
 
     print(f"[knowledge-animation/opuscar] 完成 -> {out_dir_p / 'output_final.mp4'}")
     print("\n" + prog_card["markdown_card"])
@@ -4098,7 +4100,7 @@ def _sync_anim_out_deliverables(pipeline_dir: Path, out_dir: Path, cov_4k: Dict[
     for cp in cov_paths:
         target = out_dir / cp.name
         if not target.exists():
-            shutil.copy2(cp, target)
+            sync_deliverable_or_tree_file(cp, target)
     # 兼容生成 09_cover.jpg / 09_cover_3x4.jpg
     for cp in cov_paths:
         is_port = "port" in cp.stem.lower() or "3x4" in cp.stem.lower()
@@ -4115,7 +4117,7 @@ def _sync_anim_out_deliverables(pipeline_dir: Path, out_dir: Path, cov_4k: Dict[
     rp_src = pipeline_dir / "review_pack"
     if rp_src.is_dir():
         rp_dst = out_dir / "review_pack"
-        shutil.copytree(rp_src, rp_dst, dirs_exist_ok=True)
+        shutil.copytree(rp_src, rp_dst, dirs_exist_ok=True, copy_function=sync_deliverable_or_tree_file)
 
     for fname in (
         "output_final.mp4",
@@ -4136,7 +4138,7 @@ def _sync_anim_out_deliverables(pipeline_dir: Path, out_dir: Path, cov_4k: Dict[
         src_f = pipeline_dir / fname
         dst_f = out_dir / fname
         if src_f.is_file() and not dst_f.exists():
-            shutil.copy2(src_f, dst_f)
+            sync_deliverable_or_tree_file(src_f, dst_f)
 
 
 def _finalize_knowledge_animation_qa(
@@ -4667,6 +4669,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--strict-asr", action="store_true", help="无本地 Whisper 模型时阻止 #21 通过")
     g_adv.add_argument("--sync-window", type=float, nargs=2, metavar=("START", "END"), help="可选：实测闪帧/测试音同步检测窗")
     g_adv.add_argument("--keep-temp", action="store_true", help="调试用：完工后保留大体积中间临时文件")
+    g_adv.add_argument("--seal-days", type=float, default=7.0, help="自动温封存超过该天数未活跃的已完结旧项目（默认 7 天）")
+    g_adv.add_argument("--max-cache-gb", type=float, default=15.0, help="账号共享规整缓存物理上限 GB（默认 15 GB，超限按 LRU 清理无引用缓存）")
     g_adv.add_argument("--simulate-jy-fail", action="store_true", help="测试剪映草稿失效降级保护")
     g_adv.add_argument("--simulate-hf-fail", action="store_true", help="测试 HyperFrames 草稿失效降级保护")
     g_adv.add_argument("--anim-title", default="知识讲解动画", help="knowledge-animation 模式：片名")
@@ -5873,6 +5877,7 @@ def main() -> None:
         prog_card = render_progress_card(pipeline_dir, user_type="faceless_visual", track=args.track, write_files=True)
         tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
         _sync_anim_out_deliverables(pipeline_dir, ws["out_dir"], cov_4k)
+        _auto_gc_workspace_tail(ws, args)
         print(f"[knowledge-animation] 完成 -> {ws['out_dir'] / 'output_final.mp4'}")
         print("\n" + prog_card["markdown_card"])
         if not all_ok:
@@ -6487,6 +6492,7 @@ def main() -> None:
             res["jianying_native"] = {"status": "failed", "error": str(exc)}
 
     if not res["qa_report"]["all_passed"]:
+        _cleanup_aborted_temp_dirs(pipeline_dir, keep_temp=args.keep_temp)
         print(f"[ERROR] 必检失败：{res['qa_report']['blocking_checks']}，详见 10_qa_report.md")
         sys.exit(2)
 
@@ -6499,9 +6505,52 @@ def main() -> None:
     record_milestone(pipeline_dir, "stop3_final", res["qa_report"]["approval_status"])
     prog_card = render_progress_card(pipeline_dir, track=args.track, write_files=True)
     tidy_workspace(pipeline_dir, out_dir=ws["out_dir"], keep_temp=args.keep_temp)
+    _auto_gc_workspace_tail(ws, args)
 
     print("\n[OK] 流水线执行完毕。")
     print("\n" + prog_card["markdown_card"])
+
+
+def _cleanup_aborted_temp_dirs(pipeline_dir: Path, keep_temp: bool = False) -> None:
+    """质检失败提前退出前清理纯中间渲染帧临时目录，保留排障所需的 JSON/MD 与锁轨资产。"""
+    if keep_temp:
+        return
+    for dname in ("_render_final", "_render_preview"):
+        dp = pipeline_dir / dname
+        if dp.is_dir():
+            shutil.rmtree(dp, ignore_errors=True)
+    for btmp in pipeline_dir.glob("_bb_tmp*"):
+        if btmp.is_dir():
+            shutil.rmtree(btmp, ignore_errors=True)
+
+
+def _auto_gc_workspace_tail(ws: Dict[str, Any], args: Any) -> None:
+    """仅当项目工作在受管工作区下时，执行轻量级非活跃项目封存与共享缓存水位线巡检。"""
+    if getattr(args, "keep_temp", False) or os.environ.get("SVS_DISABLE_AUTO_GC") == "1":
+        return
+    ws_root = ws.get("workspace_root") if isinstance(ws, dict) else None
+    proj_dir = ws.get("project_dir") if isinstance(ws, dict) else None
+    if not ws_root or not proj_dir:
+        return
+    try:
+        if not Path(proj_dir).resolve().is_relative_to(Path(ws_root).resolve()):
+            return
+        from storage_gc import gc_workspace  # noqa: E402
+        rep = gc_workspace(
+            Path(ws_root),
+            seal_inactive_days=float(getattr(args, "seal_days", 7.0)),
+            max_shared_cache_gb=float(getattr(args, "max_cache_gb", 15.0)),
+            deduplicate=False,
+        )
+        freed_mb = float(rep.get("freed_physical_mb") or 0.0)
+        if freed_mb >= 1.0:
+            print(
+                f"[storage-gc] 自动巡检释放 {freed_mb:.1f} MB"
+                f"（保留 {float(getattr(args, 'seal_days', 7.0)):g} 天内项目，"
+                f"共享缓存上限 {float(getattr(args, 'max_cache_gb', 15.0)):g} GB）"
+            )
+    except Exception as exc:  # noqa: BLE001 - 水位线巡检失败不得阻断出片
+        print(f"[storage-gc] [WARN] 自动巡检跳过（{exc}）")
 
 
 if __name__ == "__main__":

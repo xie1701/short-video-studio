@@ -16,6 +16,7 @@ import html
 import inspect
 import json
 import math
+import os
 import re
 import secrets
 import shutil
@@ -53,6 +54,7 @@ from common import (
     read_json,
     run_cmd,
     sha256_file,
+    sync_deliverable_or_tree_file,
     write_json,
 )
 from platform_probe import fps_mode_args
@@ -178,6 +180,16 @@ DEEP_CLEAN_FILES = (
     "08_bgm_ducked.wav",
     "08_sfx_master.wav",
     "08_mixed_master.wav",
+)
+SEALED_EXTRA_FILES = (
+    "output_final.mp4",
+    "10_audit_preview.mp4",
+    "03_blind_audio.m4a",
+    "09_host_face_ref.png",
+    "09_hook_sample.mp4",
+    "09_hook_v1.mp4",
+    "09_hook_v2.mp4",
+    "09_hook_v3.mp4",
 )
 
 DELIVERABLE_SYNC_FILES = (
@@ -1845,6 +1857,32 @@ def _collect_protected_paths(pipeline_dir: Path) -> Set[Path]:
                 if rel.startswith(("http://", "https://", "data:")):
                     continue
                 protected.add((hf_dir / rel).resolve())
+    jy_native_dir = pipeline_dir / "jianying_native"
+    if jy_native_dir.is_dir():
+        for dc_p in jy_native_dir.rglob("draft_content.json"):
+            try:
+                dc_doc = read_json(dc_p)
+                mats = dc_doc.get("materials") if isinstance(dc_doc, dict) else {}
+                if not isinstance(mats, dict):
+                    continue
+                draft_root = dc_p.parent
+                for bucket in mats.values():
+                    if not isinstance(bucket, list):
+                        continue
+                    for entry in bucket:
+                        if not isinstance(entry, dict):
+                            continue
+                        raw_p = str(entry.get("path") or "").strip()
+                        if not raw_p:
+                            continue
+                        if raw_p.startswith("##_draftpath_placeholder_##"):
+                            rel_p = raw_p.replace("##_draftpath_placeholder_##", "").lstrip("/\\")
+                            protected.add((draft_root / rel_p).resolve())
+                        else:
+                            cand_p = Path(raw_p)
+                            protected.add(cand_p.resolve() if cand_p.is_absolute() else (draft_root / raw_p).resolve())
+            except Exception:
+                pass
     return protected
 
 
@@ -1872,14 +1910,14 @@ def tidy_workspace(
     for fname in DELIVERABLE_SYNC_FILES:
         src = pipeline_dir / fname
         if src.is_file():
-            shutil.copy2(src, target_out / fname)
+            sync_deliverable_or_tree_file(src, target_out / fname)
             synced.append(fname)
     rp_src = pipeline_dir / "review_pack"
     if rp_src.is_dir():
         rp_dst = target_out / "review_pack"
         if rp_dst.exists():
             shutil.rmtree(rp_dst, ignore_errors=True)
-        shutil.copytree(rp_src, rp_dst)
+        shutil.copytree(rp_src, rp_dst, copy_function=sync_deliverable_or_tree_file)
         synced.append("review_pack/")
     write_json(target_out / "archive_receipt.json", {
         "plan_sha256": compute_plan_digest(pipeline_dir),
@@ -1915,7 +1953,14 @@ def tidy_workspace(
                 pass
 
     target_subdirs = TEMP_SUBDIRS + (DEEP_CLEAN_SUBDIRS if deep_clean else ())
-    target_files = TEMP_PROCESS_FILES + (DEEP_CLEAN_FILES if deep_clean else ())
+    target_files = list(TEMP_PROCESS_FILES) + (list(DEEP_CLEAN_FILES) if deep_clean else [])
+    if deep_clean and (target_out / "output_final.mp4").is_file() and target_out.resolve() != pipeline_dir.resolve():
+        for extra_name in SEALED_EXTRA_FILES:
+            if (target_out / extra_name).is_file() and extra_name not in target_files:
+                target_files.append(extra_name)
+        for cref in sorted(pipeline_dir.glob("09_content_ref_*.png")):
+            if cref.name not in target_files:
+                target_files.append(cref.name)
 
     removed_paths: List[str] = []
     freed_bytes = 0
@@ -2630,6 +2675,20 @@ def main() -> None:
     p_ex.add_argument("--end-sec", type=float, default=None, help="可选：标废结束秒")
     p_ex.add_argument("--reason", default="人工标废")
 
+    p_sr = sub.add_parser("storage-report", help="体检工作区真实物理占盘、共享缓存与可回收项目")
+    p_sr.add_argument("--workspace-root", type=Path, default=None, help="可选：工作区根目录（默认 ~/.short-video-studio/workspaces）")
+    p_sr.add_argument("--seal-days", type=float, default=7.0, help="活跃项目保留天数（默认 7 天）")
+    p_sr.add_argument("--max-cache-gb", type=float, default=15.0, help="共享缓存物理上限 GB（默认 15 GB）")
+    p_sr.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
+    p_gc = sub.add_parser("gc", help="执行工作区无损安全瘦身（去重硬链接 + 封存老项目 + 超限共享缓存清理）")
+    p_gc.add_argument("--workspace-root", type=Path, default=None, help="可选：工作区根目录（默认 ~/.short-video-studio/workspaces）")
+    p_gc.add_argument("--seal-days", type=float, default=7.0, help="活跃项目保留天数（默认 7 天）")
+    p_gc.add_argument("--max-cache-gb", type=float, default=15.0, help="共享缓存物理上限 GB（默认 15 GB）")
+    p_gc.add_argument("--dry-run", action="store_true", help="仅预估释放空间，不实际删改文件")
+    p_gc.add_argument("--no-dedup", action="store_true", help="跳过同卷重复媒体硬链接合并")
+    p_gc.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
     args = parser.parse_args()
     if args.cmd == "record-stop":
         fn = record_stop_once if args.once else record_stop
@@ -2775,6 +2834,30 @@ def main() -> None:
         )
         scope = "整条标废" if res["full_clip"] else f"{res['window']['start_sec']}s–{res['window']['end_sec']}s"
         print(f"[workflow] 已持久化标废 {res['filename']} ({scope})，更新文件: {res['updated_files']}")
+    elif args.cmd == "storage-report":
+        from storage_gc import inspect_workspace_storage, render_storage_report_cn  # noqa: E402
+        rep = inspect_workspace_storage(
+            args.workspace_root,
+            seal_inactive_days=args.seal_days,
+            max_shared_cache_gb=args.max_cache_gb,
+        )
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(render_storage_report_cn(rep))
+    elif args.cmd == "gc":
+        from storage_gc import gc_workspace, render_storage_report_cn  # noqa: E402
+        rep = gc_workspace(
+            args.workspace_root,
+            seal_inactive_days=args.seal_days,
+            max_shared_cache_gb=args.max_cache_gb,
+            deduplicate=not args.no_dedup,
+            dry_run=args.dry_run,
+        )
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(render_storage_report_cn(rep))
 
 
 if __name__ == "__main__":

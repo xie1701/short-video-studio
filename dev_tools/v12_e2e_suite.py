@@ -1670,9 +1670,8 @@ def t1_g2_03_zero_frame8_generic_black_card(ctx: SuiteContext) -> CheckResult:
 
 
 def t1_g2_04_gbro_10_style_prompt_contract(ctx: SuiteContext) -> CheckResult:
-    refs_dir = REPO_ROOT / "short-video-studio" / "subskills" / "gbro-cover-design" / "references"
-    ref_files = [list(refs_dir.glob(f"{sid}-*.md")) for sid in GBRO_STYLE_IDS]
-    all_10_exist = all(len(matches) == 1 for matches in ref_files)
+    from step9_title_cover import _GBRO_STYLE_CATALOG
+    all_10_exist = all(sid in _GBRO_STYLE_CATALOG for sid in GBRO_STYLE_IDS)
 
     bad_s03 = "深色背景，图1人物指向「今日招牌」标题，全息投影效果。"
     bad_s08 = "3:4 竖版构图\n四边保留 10% 安全区。\n图1正脸直视镜头，标题「门店升级」。"
@@ -1689,9 +1688,9 @@ def t1_g2_04_gbro_10_style_prompt_contract(ctx: SuiteContext) -> CheckResult:
     return CheckResult(
         "T1-G2-04", 1, "G2", "gbro-cover-design 10套风格与提示词契约",
         "PASS" if ok else "FAIL",
-        f"refs_10={sum(len(m)==1 for m in ref_files)}/10",
-        "10/10 refs & prompt rules PASS",
-        "10 套风格参考模板齐全，style-03 强制图2 与 style-08 背影规则校验准确",
+        f"catalog_10={sum(sid in _GBRO_STYLE_CATALOG for sid in GBRO_STYLE_IDS)}/10",
+        "10/10 catalog & prompt rules PASS",
+        "10 套风格代码目录齐全，style-03 强制图2 与 style-08 背影规则校验准确",
     )
 
 

@@ -15,12 +15,21 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "short-video-studio"
 sys.path.insert(0, str(SKILL / "scripts"))
 
-DOCS = [
-    ROOT / "README.md",
-    ROOT / "BRIEF.md",
-    SKILL / "SKILL.md",
-    *sorted((SKILL / "references").glob("*.md")),
-]
+def _discover_existing_docs() -> list[Path]:
+    candidates = [
+        ROOT / "README.md",
+        ROOT / "BRIEF.md",
+        SKILL / "SKILL.md",
+        *sorted((SKILL / "references").glob("*.md")),
+    ]
+    return [p for p in candidates if p.is_file()]
+
+
+DOCS = _discover_existing_docs()
+
+
+def get_existing_docs() -> list[Path]:
+    return [p for p in DOCS if p.is_file()]
 
 # 已知会误导 agent/用户的漂移写法：v3→v4 把 style_01 与 style_14 的名字整体互换后留下的旧口径。
 BAD_PATTERNS = [
@@ -44,7 +53,7 @@ def load_templates() -> dict:
 
 
 def check_bad_patterns(errors: list[str]) -> None:
-    for doc in DOCS:
+    for doc in get_existing_docs():
         for i, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
             for pattern, why in BAD_PATTERNS:
                 if re.search(pattern, line):
@@ -74,7 +83,7 @@ def check_counts(errors: list[str], library: dict, templates: dict) -> None:
                       if q.is_file() and q.suffix.lower() in (".ttf", ".otf", ".ttc")])
     archetype_count = len(library.get("archetypes") or [])
     rulebook_count = len(library.get("shared_rulebooks") or {})
-    for doc in DOCS:
+    for doc in get_existing_docs():
         for i, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
             for m in re.finditer(r"(\d+)\s*套([^。\n]{0,12}?)风格", line):
                 n = int(m.group(1))
@@ -113,7 +122,7 @@ def check_counts(errors: list[str], library: dict, templates: dict) -> None:
 
 def check_paths(errors: list[str]) -> None:
     token = re.compile(r"`([^`\n]+)`")
-    for doc in DOCS:
+    for doc in get_existing_docs():
         for i, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
             for raw in token.findall(line):
                 path = raw.split(" ")[0].rstrip(".,;:，。；：")
@@ -127,7 +136,7 @@ def check_paths(errors: list[str]) -> None:
 
 def check_cli(errors: list[str]) -> None:
     cmd = re.compile(r"python3?\s+(scripts/[\w_]+\.py)([^\n]*)")
-    for doc in DOCS:
+    for doc in get_existing_docs():
         for i, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
             for match in cmd.finditer(line):
                 script, rest = match.group(1), match.group(2)
@@ -277,7 +286,8 @@ def main() -> int:
     check_hygiene(errors)
     check_opuscar_compliance(errors)
 
-    print(f"[audit] 文档 {len(DOCS)} 篇 · 风格 {len(library['styles'])} 套 · 字幕模板 {len(templates)} 套")
+    active_docs = get_existing_docs()
+    print(f"[audit] 文档 {len(active_docs)} 篇 · 风格 {len(library['styles'])} 套 · 字幕模板 {len(templates)} 套")
     if errors:
         print(f"[audit] FAIL：{len(errors)} 处不一致")
         for e in errors:

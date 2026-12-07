@@ -323,7 +323,7 @@ def _classify_asset_license(path: Path, asset_kind: str, pipeline_dir: Path,
 
     resolved = path.resolve()
     if ASSETS_DIR.resolve() in resolved.parents:
-        lic_desc = "见 assets-attribution.md"
+        lic_desc = "仓库内置 CC0 1.0 / OFL 可商用开源资产"
         try:
             editorial_root_res = (ASSETS_DIR / "audio_editorial").resolve()
             if editorial_root_res in resolved.parents:

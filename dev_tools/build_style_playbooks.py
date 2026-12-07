@@ -421,7 +421,7 @@ def _render_common_markdown(common: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_all(rea_dir: Path, out_spectrum_dir: Path) -> Dict[str, Any]:
+def build_all(rea_dir: Path, out_spectrum_dir: Path, *, emit_markdown: bool = False) -> Dict[str, Any]:
     forbidden = _collect_forbidden_tokens()
     lib = _read_json(out_spectrum_dir / "style_spectrum_library.json")
     bp_doc = _read_json(out_spectrum_dir / "template_blueprints.json")
@@ -593,8 +593,9 @@ def build_all(rea_dir: Path, out_spectrum_dir: Path) -> Dict[str, Any]:
             "blackbox_rea_summary": rea_sum,
         }
         playbooks[sid] = pb
-        md_text = _sanitize_text(_render_style_markdown(pb), forbidden)
-        (playbooks_dir / f"{sid}.md").write_text(md_text, encoding="utf-8")
+        if emit_markdown:
+            md_text = _sanitize_text(_render_style_markdown(pb), forbidden)
+            (playbooks_dir / f"{sid}.md").write_text(md_text, encoding="utf-8")
 
     sorted_med = sorted(median_shots)
     common_grammar = {
@@ -628,10 +629,11 @@ def build_all(rea_dir: Path, out_spectrum_dir: Path) -> Dict[str, Any]:
 
     raw_cm_json = json.dumps(common_grammar, ensure_ascii=False, indent=2)
     (out_spectrum_dir / "common_editing_grammar.json").write_text(_sanitize_text(raw_cm_json, forbidden) + "\n", encoding="utf-8")
-    (out_spectrum_dir / "common_editing_grammar.md").write_text(
-        _sanitize_text(_render_common_markdown(common_grammar), forbidden),
-        encoding="utf-8",
-    )
+    if emit_markdown:
+        (out_spectrum_dir / "common_editing_grammar.md").write_text(
+            _sanitize_text(_render_common_markdown(common_grammar), forbidden),
+            encoding="utf-8",
+        )
     return {
         "n_styles": len(playbooks),
         "n_rea_backed": rea_ok_count,
@@ -643,8 +645,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="构建 24 套双源脱敏风格导演圣经与跨风格共性宪法")
     ap.add_argument("--rea-dir", type=Path, default=DEFAULT_REA_DIR)
     ap.add_argument("--out-dir", type=Path, default=ASSETS_SPECTRUM)
+    ap.add_argument("--emit-markdown", action="store_true", help="可选：额外导出人读 Markdown 圣经（默认仅更新单源 JSON）")
     args = ap.parse_args()
-    res = build_all(args.rea_dir, args.out_dir)
+    res = build_all(args.rea_dir, args.out_dir, emit_markdown=args.emit_markdown)
     print(f"[build_style_playbooks] DONE: {res['n_styles']} 套圣经（含黑盒拆解 {res['n_rea_backed']}/24）-> {res['out_dir']}")
 
 

@@ -242,6 +242,8 @@ CANVAS_HEIGHT = 1920
 DEFAULT_FPS = 30
 TARGET_LUFS = -14.0
 LOUDNESS_TOLERANCE_LUFS = 1.5
+MAX_TRUE_PEAK_DBTP = -0.5
+PODCAST_BROADCAST_REF_LUFS = -16.0
 SCENE_CUT_THRESHOLD = 0.16
 HYPERFRAMES_VERSION = "0.9.72"
 EDITABLE_EXPORTS = ("jianying", "hyperframes")
@@ -426,6 +428,7 @@ DELIVERABLE_META_LEAK_PATTERNS = [
     r"(?<![A-Za-z0-9_])(?:sampling_complete|hero_ratio_passed|exact_copy_matched)(?![A-Za-z0-9_])",
     r"(?:python3?\s+|scripts/)[A-Za-z0-9_./-]*\.py",
     r"(?:workflow_guard|content_log_review|qa_inspector|independent_verifier|step\d+_[a-z0-9_]+)\.py",
+    r"(?<![A-Za-z0-9_])(?:no_sfx|no_flower_text|sfx_cues|flower_text|giant_text|persistent_top_bar|end_card_cta|opening_profile_card|brief_constraints_honored|derived_constraints)(?![A-Za-z0-9_])",
     r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s`\"')>]+)*",
     r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s`\"')>]+",
 ]
@@ -1712,6 +1715,31 @@ def link_or_copy(src: Path, dst: Path) -> Path:
     except OSError:
         shutil.copy2(src.resolve(), dst)
     return dst
+
+
+IMMUTABLE_MEDIA_EXTS = frozenset({
+    ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi",
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg",
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp",
+})
+
+
+def sync_deliverable_or_tree_file(src: str | Path, dst: str | Path) -> Path:
+    """不可变二进制媒体优先同卷硬链接（0额外占盘），文本/JSON/HTML/字幕保持独立副本以防原地修改串改源盘。"""
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if src_p.suffix.lower() in IMMUTABLE_MEDIA_EXTS:
+        try:
+            if dst_p.exists() and not dst_p.is_symlink() and os.path.samestat(src_p.resolve().stat(), dst_p.stat()):
+                return dst_p
+        except OSError:
+            pass
+        return link_or_copy(src_p, dst_p)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if dst_p.exists() or dst_p.is_symlink():
+        dst_p.unlink()
+    shutil.copy2(src_p.resolve(), dst_p)
+    return dst_p
 
 
 def resolve_audio_stems(

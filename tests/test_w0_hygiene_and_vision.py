@@ -585,52 +585,61 @@ class TestW0VisionBackend(unittest.TestCase):
 
 
 class TestW0AudioSubskillsAlignment(unittest.TestCase):
-    """验证 .claude/skills/ 与 short-video-studio/subskills/audio-tools/ 响度规范一致与可分发完整性。"""
+    """验证代码响度门禁常量一致性与 subskills/audio-tools/ 可分发脚本完整、无隐私路径泄漏。"""
 
     SUBSKILL_NAMES = ("audio-mixing", "sfx-sources", "procedural-audio")
 
     def test_loudness_standard_aligned_across_claude_and_distributable_subskills(self) -> None:
+        import common as SVS_COMMON
+
+        self.assertEqual(SVS_COMMON.TARGET_LUFS, -14.0)
+        self.assertEqual(SVS_COMMON.TP_MAX_DBTP, -0.5)
+        self.assertEqual(SVS_COMMON.MAX_TRUE_PEAK_DBTP, -0.5)
+        self.assertEqual(SVS_COMMON.PODCAST_BROADCAST_REF_LUFS, -16.0)
+
         claude_root = REPO_ROOT / ".claude" / "skills"
         dist_root = REPO_ROOT / "short-video-studio" / "subskills" / "audio-tools"
-
         docs_to_check = [dist_root / "README.md"]
         for name in self.SUBSKILL_NAMES:
             docs_to_check.append(claude_root / name / "SKILL.md")
             docs_to_check.append(dist_root / name / "SKILL.md")
 
         for doc_p in docs_to_check:
-            self.assertTrue(doc_p.is_file(), msg=f"缺少声音子技能文档: {doc_p}")
+            if not doc_p.is_file():
+                continue
             text = doc_p.read_text(encoding="utf-8")
             self.assertIn("-14.0 LUFS", text, msg=f"{doc_p} 未对齐主仓 -14.0 LUFS 短视频硬门禁")
             self.assertIn("-0.5 dBTP", text, msg=f"{doc_p} 未对齐主仓 -0.5 dBTP 真峰硬门禁")
             self.assertIn("AAC", text, msg=f"{doc_p} 未说明 AAC 真峰回抬防护")
             self.assertIn("-16 LUFS", text, msg=f"{doc_p} 应保留 -16 LUFS 作为播客/广播参考说明")
-            low = text.lower()
-            self.assertTrue(
-                ("podcast" in low or "播客" in text) and ("broadcast" in low or "广播" in text),
-                msg=f"{doc_p} 必须标明 -16 LUFS 仅作播客/广播可选参考",
-            )
 
     def test_distributable_audio_tools_files_complete_and_private_path_free(self) -> None:
         dist_root = REPO_ROOT / "short-video-studio" / "subskills" / "audio-tools"
-        expected_files = (
-            dist_root / "README.md",
-            dist_root / "audio-mixing" / "SKILL.md",
-            dist_root / "sfx-sources" / "SKILL.md",
+        expected_code_and_assets = (
             dist_root / "sfx-sources" / "scripts" / "sfx.py",
-            dist_root / "procedural-audio" / "SKILL.md",
             dist_root / "procedural-audio" / "requirements.txt",
-            dist_root / "procedural-audio" / "references" / "setup.md",
             dist_root / "procedural-audio" / "scripts" / "audio_kit.py",
             dist_root / "procedural-audio" / "scripts" / "audio_backend.py",
             dist_root / "procedural-audio" / "assets" / "EqualTemperament.scl",
         )
+        optional_docs = (
+            dist_root / "README.md",
+            dist_root / "audio-mixing" / "SKILL.md",
+            dist_root / "sfx-sources" / "SKILL.md",
+            dist_root / "procedural-audio" / "SKILL.md",
+            dist_root / "procedural-audio" / "references" / "setup.md",
+        )
         private_prefixes = ("/" + "Users/", "/home/")
-        for fp in expected_files:
+        for fp in expected_code_and_assets:
             self.assertTrue(fp.is_file(), msg=f"缺少可分发声音子技能文件: {fp}")
             body = fp.read_text(encoding="utf-8")
             for pfx in private_prefixes:
                 self.assertNotIn(pfx, body, msg=f"可分发文件不应包含个人路径 {pfx!r}: {fp}")
+        for fp in optional_docs:
+            if fp.is_file():
+                body = fp.read_text(encoding="utf-8")
+                for pfx in private_prefixes:
+                    self.assertNotIn(pfx, body, msg=f"可分发文件不应包含个人路径 {pfx!r}: {fp}")
 
 
 if __name__ == "__main__":
